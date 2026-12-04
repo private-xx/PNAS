@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import NotificationCenter from '@/components/NotificationCenter.vue'
 import { useSessionStore } from '@/stores/session'
 
 const session = useSessionStore()
@@ -28,6 +29,7 @@ async function logout() {
         <router-link v-if="session.isAdmin" to="/admin/audit">审计</router-link>
       </nav>
       <div class="spacer" />
+      <NotificationCenter v-if="session.isLoggedIn" :key="session.username" />
       <span class="user">{{ session.displayName || session.username }}</span>
       <el-button size="small" text @click="logout">退出</el-button>
     </header>

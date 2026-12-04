@@ -3,8 +3,11 @@ import { computed, h, onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import * as backupApi from '@/api/backup'
 import { errorMessage } from '@/api/http'
+import OutboundBackupPanel from '@/components/OutboundBackupPanel.vue'
+import { useSessionStore } from '@/stores/session'
 
 const AUTO_REFRESH_MS = 5000
+const session = useSessionStore()
 
 const devices = ref<backupApi.DeviceDto[]>([])
 const runs = ref<backupApi.RunDto[]>([])
@@ -386,6 +389,8 @@ onUnmounted(() => {
       </el-table>
     </section>
 
+    <OutboundBackupPanel v-if="session.isAdmin" class="outbound-panel" />
+
     <el-dialog v-model="showCreate" title="新建设备" width="420px" :close-on-click-modal="false">
       <el-form label-width="72px" @submit.prevent="submitCreate">
         <el-form-item label="名称" required>
@@ -416,7 +421,8 @@ onUnmounted(() => {
   max-width: 100%;
   overflow-x: auto;
 }
-.section + .section {
+.section + .section,
+.outbound-panel {
   margin-top: 1.5rem;
 }
 .toolbar {
