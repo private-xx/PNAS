@@ -45,6 +45,7 @@ pnas:
     admin-password: ${PNAS_BOOTSTRAP_ADMIN_PASSWORD:}
   backup:
     pg-dump-command: [pg_dump]
+    pg-dump-timeout-seconds: ${PNAS_BACKUP_PG_DUMP_TIMEOUT_SECONDS:1800}
     outbound-poll-ms: 60000
     disk-low-threshold-bytes: 1073741824
     scrub-interval-hours: 168

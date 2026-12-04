@@ -3,6 +3,7 @@ package com.pnas.server.web.security;
 import com.pnas.server.auth.ServerSessionRepository;
 import com.pnas.server.backup.DeviceRepository;
 import com.pnas.server.iam.UserRepository;
+import jakarta.servlet.DispatcherType;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
@@ -32,6 +33,8 @@ public class SecurityConfig {
         http.csrf(c -> c.disable())
             .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
             .authorizeHttpRequests(a -> a
+                // 流式响应的容器内部收尾分派，初始 REQUEST 已完成认证与鉴权。
+                .dispatcherTypeMatchers(DispatcherType.ASYNC).permitAll()
                 .requestMatchers(HttpMethod.POST, "/api/v1/auth/login").permitAll()
                 .requestMatchers(HttpMethod.GET, "/api/v1/auth/session").permitAll()
                 .requestMatchers("/actuator/health", "/actuator/info").permitAll()

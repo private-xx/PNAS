@@ -19,6 +19,8 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.GZIPOutputStream;
 
 import static java.nio.file.StandardOpenOption.CREATE_NEW;
@@ -29,6 +31,7 @@ public class PgDumpDatabaseDumper implements DatabaseDumper {
     private static final int STDERR_LIMIT = 4096;
 
     private final List<String> command;
+    private final long timeoutSeconds;
     private final String url;
     private final String username;
     private final String password;
@@ -42,6 +45,7 @@ public class PgDumpDatabaseDumper implements DatabaseDumper {
 
     PgDumpDatabaseDumper(PnasProperties.Backup properties, String url, String username, String password) {
         this.command = List.copyOf(properties.pgDumpCommand());
+        this.timeoutSeconds = properties.pgDumpTimeoutSeconds();
         this.url = url;
         this.username = username;
         this.password = password;
@@ -50,6 +54,16 @@ public class PgDumpDatabaseDumper implements DatabaseDumper {
     @Override
     public DumpResult dump(String snapshotId, Path outputGzipFile) throws IOException {
         Process process = start(snapshotId);
+        // 看门狗与调用线程争抢结束标记，覆盖管道读取及进程退出等待。
+        var finished = new AtomicBoolean();
+        var watchdog = Thread.ofPlatform().daemon().name("pg-dump-watchdog").start(() -> {
+            try {
+                TimeUnit.SECONDS.sleep(timeoutSeconds);
+            } catch (InterruptedException e) {
+                return;
+            }
+            if (finished.compareAndSet(false, true)) destroyProcessTree(process);
+        });
         var stderr = new FutureTask<>(() -> {
             try (var stream = process.getErrorStream()) {
                 byte[] sample = stream.readNBytes(STDERR_LIMIT);
@@ -94,17 +108,29 @@ public class PgDumpDatabaseDumper implements DatabaseDumper {
         } catch (ExecutionException e) {
             throw new DumpFailure("无法读取 pg_dump 诊断输出");
         } finally {
-            if (!succeeded) {
-                process.destroyForcibly();
+            boolean timedOut = !finished.compareAndSet(false, true);
+            if (!timedOut) watchdog.interrupt();
+            DumpFailure timeout = timedOut ? new DumpFailure("pg_dump 执行超时（超过 " + timeoutSeconds + " 秒）") : null;
+            if (!succeeded || timedOut) {
+                if (!timedOut) destroyProcessTree(process);
                 if (created) {
                     try {
                         Files.deleteIfExists(outputGzipFile);
                     } catch (IOException e) {
-                        throw new DumpFailure("无法清理 pg_dump 的残余输出");
+                        var cleanupFailure = new DumpFailure("无法清理 pg_dump 的残余输出");
+                        if (timeout == null) throw cleanupFailure;
+                        timeout.addSuppressed(cleanupFailure);
                     }
                 }
             }
+            if (timeout != null) throw timeout;
         }
+    }
+
+    private static void destroyProcessTree(Process process) {
+        // pg_dump 命令可由 shell 包装，子进程也可能持有 stdout/stderr 管道。
+        process.descendants().forEach(ProcessHandle::destroyForcibly);
+        process.destroyForcibly();
     }
 
     private Process start(String snapshotId) throws IOException {

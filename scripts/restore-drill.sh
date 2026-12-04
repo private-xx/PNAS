@@ -321,6 +321,7 @@ class Drill:
         with register_resource(), (self.work / f"{role}.log").open("w") as log_file:
             process = subprocess.Popen([str(self.java), "-jar", str(self.jar),
                 "--spring.config.location=classpath:/application.yml", "--server.address=127.0.0.1",
+                f"--server.tomcat.basedir={self.work / f'tomcat-{role}'}",
                 f"--server.port={port}", "--pnas.jobs.scheduler-enabled=true", "--pnas.jobs.interval-ms=1000"],
                 env=env, cwd=self.work, stdout=log_file, stderr=subprocess.STDOUT, start_new_session=True)
             self.processes[role] = process

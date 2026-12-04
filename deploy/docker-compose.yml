@@ -35,9 +35,12 @@ services:
       PNAS_DB_USER: ${POSTGRES_USER:-pnas}
       PNAS_DB_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
       PNAS_DATA_DIR: /var/lib/pnas
-      PNAS_REQUIRE_TLS: "false"   # TLS 在 nginx 层终止;内网直连 app 仅限内部网络
+      # 下列配置供可信内网 HTTP 部署。生产或外网部署请在 nginx 或上游代理启用 TLS，并将 PNAS_REQUIRE_TLS 设为 true（安全会话 Cookie）。
+      PNAS_REQUIRE_TLS: "false"
     volumes:
       - pnas-data:/var/lib/pnas
+      # 启用出站备份时，挂载独立宿主机目录，将 LOCAL_DIR 目标指向容器内 /var/backups/pnas，避免写入容器可写层。
+      # - /mnt/pnas-outbound:/var/backups/pnas
     networks:
       - pnas-net
 
@@ -49,6 +52,7 @@ services:
     depends_on:
       - app
     ports:
+      # 生产或外网部署只对外发布 HTTPS 入口，HTTP 端口仅用于重定向或接入上游 TLS 代理。
       - "${PNAS_HTTP_PORT:-8080}:80"
     networks:
       - pnas-net

@@ -6,17 +6,23 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.boot.context.properties.bind.Binder;
+import org.springframework.boot.context.properties.source.MapConfigurationPropertySource;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.zip.GZIPInputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 class PgDumpDatabaseDumperTest {
     @TempDir Path temp;
@@ -58,6 +64,26 @@ class PgDumpDatabaseDumperTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"sleep 10; :", "exec 1>&- 2>&-; sleep 10; :"})
+    void timesOutWithOpenOrClosedOutputStreamsAndDeletesPartialFile(String waitCommand) {
+        Path output = temp.resolve("db.sql.gz");
+        var source = new MapConfigurationPropertySource(Map.of(
+            "backup.pg-dump-command[0]", "/bin/sh", "backup.pg-dump-command[1]", "-c",
+            "backup.pg-dump-command[2]", "printf 'partial stdout'; " + waitCommand,
+            "backup.pg-dump-timeout-seconds", "1"));
+        var backup = new Binder(source).bind("backup", PnasProperties.Backup.class).get();
+        var dumper = new PgDumpDatabaseDumper(backup, "jdbc:postgresql://localhost/test", "test-user", "test-private-password");
+
+        assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+            assertThatThrownBy(() -> dumper.dump("exported-snapshot", output))
+                .isInstanceOf(PgDumpDatabaseDumper.DumpFailure.class)
+                .hasMessage("pg_dump 执行超时（超过 1 秒）")
+                .hasNoCause();
+            assertThat(output).doesNotExist();
+        });
+    }
+
+    @ParameterizedTest
     @MethodSource("connectionOverrides")
     void keepsExplicitConnectionOptionsAndDefaultsOnlyTheMissingOnes(List<String> overrides) throws Exception {
         Path output = temp.resolve("db.sql.gz");
@@ -92,7 +118,7 @@ class PgDumpDatabaseDumperTest {
     private PgDumpDatabaseDumper dumper(String script, String url, List<String> extraArgs) {
         var command = new ArrayList<>(List.of("sh", "-c", script, "configured-argument"));
         command.addAll(extraArgs);
-        var backup = new PnasProperties.Backup(command, 60000, 1073741824, 168, 300000);
+        var backup = new PnasProperties.Backup(command, 60000, 1073741824, 168, 300000, 1800);
         return new PgDumpDatabaseDumper(backup, url, "test-user", "test-private-password");
     }
 }
