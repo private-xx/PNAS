@@ -51,6 +51,8 @@ class AuditApiIntegrationTest extends AbstractIntegrationTest {
             .andExpect(jsonPath("$.code").value("forbidden"));
         mvc.perform(get(AUDIT).header("Cookie", member.cookie()).param("actorId", "invalid"))
             .andExpect(status().isForbidden());
+        mvc.perform(get(AUDIT + "/nested").header("Cookie", member.cookie()))
+            .andExpect(status().isForbidden());
         mvc.perform(get(AUDIT).header("Cookie", admin.cookie()))
             .andExpect(status().isOk());
     }
@@ -225,6 +227,20 @@ class AuditApiIntegrationTest extends AbstractIntegrationTest {
         }
         assertThat(cursor).isNull();
         assertThat(ids).containsExactly(tiedFirst.toString(), tiedSecond.toString(), lower.toString());
+    }
+
+    @Test
+    void blankActionDoesNotFilterEvents() throws Exception {
+        Auth admin = admin();
+        UUID actor = UUID.randomUUID();
+        UUID event = seed("TEST_BLANK_ACTION", actor, "2020-01-02T00:00:00Z");
+
+        for (String action : List.of("", " \t ")) {
+            mvc.perform(get(AUDIT).header("Cookie", admin.cookie())
+                    .param("actorId", actor.toString()).param("action", action))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[0].id").value(event.toString()));
+        }
     }
 
     @Test

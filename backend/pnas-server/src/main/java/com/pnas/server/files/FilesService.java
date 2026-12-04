@@ -81,6 +81,9 @@ public class FilesService {
     public List<NodeDto> list(SessionPrincipal me, UUID parentId) {
         Node parent = parentId == null ? homeOf(me) : requireNode(parentId);
         requireReadPath(parent, me);
+        if (parent.getKind() != Node.Kind.DIR) {
+            throw new BusinessException(ErrorCode.PARENT_NOT_DIRECTORY, HttpStatus.BAD_REQUEST, "目标不是目录");
+        }
         return nodes.findByParentIdAndTrashedAtIsNullOrderByNameAsc(parent.getId())
             .stream().map(this::toDto).toList();
     }
@@ -148,6 +151,9 @@ public class FilesService {
     public void trash(SessionPrincipal me, UUID nodeId) {
         Node node = requireNodeForUpdate(nodeId);
         require(node, me, 'd');
+        if (node.getParent() == null) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "不能删除根目录");
+        }
         if (node.getTrashedAt() == null) {
             node.setTrashedAt(Instant.now());
             audit.record(me.userId(), "NODE_TRASH", "NODE", nodeId.toString(), Map.of("name", node.getName()));
@@ -167,9 +173,12 @@ public class FilesService {
                 HttpStatus.CONFLICT, "根节点不能从回收站恢复");
         }
         require(parent, me, 'w');
-        if (nodes.existsByParentIdAndNameAndTrashedAtIsNull(parent.getId(), node.getName())) {
-            node.setName(node.getName() + " (restored)");
+        String base = node.getName();
+        String candidate = base;
+        for (int suffix = 1; nodes.existsByParentIdAndNameAndTrashedAtIsNull(parent.getId(), candidate); suffix++) {
+            candidate = suffix == 1 ? base + " (restored)" : base + " (restored " + suffix + ")";
         }
+        node.setName(candidate);
         node.setTrashedAt(null);
         audit.record(me.userId(), "NODE_RESTORE", "NODE", nodeId.toString(), Map.of("name", node.getName()));
         return toDto(node);

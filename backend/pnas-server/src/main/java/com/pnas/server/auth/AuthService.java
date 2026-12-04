@@ -68,6 +68,10 @@ public class AuthService {
             throw new BusinessException(ErrorCode.INVALID_CREDENTIALS,
                 HttpStatus.UNAUTHORIZED, "用户名或密码错误");
         }
+        if (u.getStatus() != User.Status.ACTIVE) {
+            auditLoginFailure(u, name, "ACCOUNT_DISABLED");
+            throw new BusinessException(ErrorCode.FORBIDDEN, HttpStatus.FORBIDDEN, "账号已被禁用");
+        }
         attempts.remove(name);
         String token = randomToken();
         String csrf = randomToken();

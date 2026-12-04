@@ -64,8 +64,9 @@ public class MediaIngestService {
             : ThumbStatus.SKIPPED;
 
         Metadata md = kind == MediaKind.IMAGE ? readImage(versionId) : readVideo(versionId);
-        // 无 EXIF 拍摄时间时回退到文件版本写入时间(R13)
-        var takenAt = md.takenAt() != null ? md.takenAt() : version.getCreatedAt();
+        // 无 EXIF 拍摄时间时优先使用源文件修改时间,其次使用版本创建时间。
+        Instant fallback = version.getSourceMtime() != null ? version.getSourceMtime() : version.getCreatedAt();
+        var takenAt = md.takenAt() != null ? md.takenAt() : fallback;
         var source = md.takenAt() != null ? TakenAtSource.EXIF : TakenAtSource.MTIME;
 
         MediaAsset asset = assets.findByFileVersionId(versionId).orElse(null);
