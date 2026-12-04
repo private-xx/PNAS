@@ -17,13 +17,15 @@
 | M5 | 影音(刮削/转码)+ 安全加固/外网访问 | 待启动 |
 | M6 | 试运行与文档 | 待启动 |
 
-**已实现能力**:服务端会话 + CSRF、RBAC(仅管理员建用户)与目录级 ACL(默认拒绝/显式 DENY 全链优先)、4 MiB 分块断点续传与 sha256 内容寻址去重、版本化写入(绝不静默覆盖)、回收站恢复、EXIF/MP4 元数据入库、异步缩略图(256/512)、时间线(本地日期分组 + 月桶)、日期相册、图片查看器、直放视频(Range)、任务中心(重试/取消/重建媒体索引);**M4a 备份 Agent**:设备一次性令牌(Bearer、仅存哈希)、按 size+mtime+首末块哈希增量、手动/定时/实时(WatchService 防抖)三模式、运行记录与 Web 备份页、`restore`/`verify`(按服务端 manifest 哈希校验)、macOS jpackage 打包(Windows 文档)。
+**已实现能力**包括服务端会话 + CSRF、RBAC(仅管理员建用户)与目录级 ACL(默认拒绝/显式 DENY 全链优先)、4 MiB 分块断点续传与 sha256 内容寻址去重、版本化写入(绝不静默覆盖)、回收站恢复、EXIF/MP4 元数据入库、异步缩略图(256/512)、时间线(本地日期分组 + 月桶)、日期相册、图片查看器、直放视频(Range)、任务中心(重试/取消/重建媒体索引)、只追加审计日志与管理员审计页 `/admin/audit`(支持按动作筛选和翻页)。
+
+**M4a 备份 Agent**支持设备一次性令牌(Bearer、仅存哈希)、按 size+mtime+首末块哈希增量、手动/定时/实时(WatchService 防抖)三模式、运行记录与 Web 备份页、`restore`/`verify`(按服务端 manifest 哈希校验)、macOS jpackage 打包(Windows 文档)。
 
 ## 质量门禁(最近一次实测)
 
-- 后端全套件 **156/156 PASS**(Testcontainers PostgreSQL 16;M3 126 + M4a 30)
-- Agent 模块 **60/60 PASS**(`agent/` 独立 Maven 模块;扫描/首末块/增量/HTTP/运行器/恢复/重试)
-- 前端 `npm run build`(vue-tsc 类型检查 + vite 打包)**PASS**
+- 后端全套件 **177/177 PASS**(2026-12-04,Testcontainers PostgreSQL 16,含 5 项 ArchUnit)
+- Agent 模块 **60/60 PASS**(2026-12-04,`agent/` 独立 Maven 模块)
+- 前端 `npm run build` **PASS**(2026-12-04,Node.js 22.17.1,vue-tsc 类型检查 + Vite 打包)
 - M4a 端到端验收 **PASS=36 / FAIL=0**(`scripts/acceptance-m4.sh`,连跑两轮;设备/令牌/4 文件备份/增量/verify `checked=4`/restore `cmp`/吊销 401)
 - M3 端到端验收 **PASS=42 / FAIL=0**(`scripts/acceptance-m3.sh`,幂等;隔离/上传/缩略图/时间线/相册/回收站/视频 Range/重建索引)
 - 时间线性能(SC-3,1000 条):首屏中位 **0.0287s**(M3 验收)与 **0.0217s**(修复后复测),预算 ≤2s
