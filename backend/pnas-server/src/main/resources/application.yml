@@ -47,6 +47,8 @@ pnas:
     pg-dump-command: [pg_dump]
     outbound-poll-ms: 60000
     disk-low-threshold-bytes: 1073741824
+    scrub-interval-hours: 168
+    disk-check-ms: 300000
   jobs:
     scheduler-enabled: ${PNAS_JOBS_SCHEDULER:true}
     interval-ms: ${PNAS_JOBS_INTERVAL_MS:5000}

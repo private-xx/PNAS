@@ -8,11 +8,15 @@ import com.pnas.server.backup.domain.Device;
 import com.pnas.server.backup.domain.RunMode;
 import com.pnas.server.backup.domain.RunStatus;
 import com.pnas.server.common.error.BusinessException;
+import com.pnas.server.notify.NotificationService;
+import com.pnas.server.notify.domain.NotificationLevel;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.StringUtils;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -27,11 +31,14 @@ public class BackupRunService {
     private final BackupRunRepository runs;
     private final DeviceRepository devices;
     private final AuditService audit;
+    private final NotificationService notifications;
 
-    public BackupRunService(BackupRunRepository runs, DeviceRepository devices, AuditService audit) {
+    public BackupRunService(BackupRunRepository runs, DeviceRepository devices, AuditService audit,
+                            NotificationService notifications) {
         this.runs = runs;
         this.devices = devices;
         this.audit = audit;
+        this.notifications = notifications;
     }
 
     @Transactional
@@ -69,7 +76,20 @@ public class BackupRunService {
             Map.of("deviceId", run.getDevice().getId().toString(), "mode", run.getMode().name(),
                 "status", run.getStatus().name(), "filesUploaded", run.getFilesUploaded(),
                 "filesFailed", run.getFilesFailed()));
+        if (run.getStatus() == RunStatus.FAILED || run.getStatus() == RunStatus.PARTIAL) {
+            notifyOwner(me.userId(), run);
+        }
         return runs.save(run);
+    }
+
+    private void notifyOwner(UUID owner, BackupRun run) {
+        String title = run.getStatus() == RunStatus.FAILED ? "设备备份失败" : "设备备份部分成功";
+        String summary = StringUtils.hasText(run.getError()) ? StringUtils.truncate(run.getError().strip(), 300) : "未提供";
+        String body = "设备 %s。扫描 %d 个文件，上传 %d 个，跳过 %d 个，失败 %d 个，上传 %d 字节。错误摘要：%s"
+            .formatted(run.getDevice().getName(), run.getFilesSeen(), run.getFilesUploaded(), run.getFilesSkipped(),
+                run.getFilesFailed(), run.getBytesUploaded(), summary);
+        notifications.notifyUserDeduped(owner, NotificationLevel.WARN, "AGENT_BACKUP_FAILED", title, body,
+            "agent-backup-failed:" + run.getDevice().getId(), Duration.ofHours(6));
     }
 
     @Transactional(readOnly = true)

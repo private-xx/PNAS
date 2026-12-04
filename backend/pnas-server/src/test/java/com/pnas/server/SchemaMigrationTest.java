@@ -66,10 +66,11 @@ class SchemaMigrationTest extends AbstractIntegrationTest {
             where schemaname = 'public' and (
                 (tablename = 'file_versions' and indexname = 'ix_file_versions_manifest_sha')
                 or (tablename = 'nodes' and indexname = 'ix_nodes_parent_active')
+                or (tablename = 'version_chunks' and indexname = 'ix_version_chunks_blob_hash_size')
             )
             """, String.class);
         assertThat(indexes).containsExactlyInAnyOrder(
-            "ix_file_versions_manifest_sha", "ix_nodes_parent_active");
+            "ix_file_versions_manifest_sha", "ix_nodes_parent_active", "ix_version_chunks_blob_hash_size");
     }
 
     @Test

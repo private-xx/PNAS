@@ -59,10 +59,8 @@ class OutboundBackupIntegrationTest {
         registry.add("spring.datasource.password", POSTGRES::getPassword);
         registry.add("pnas.data-dir", () -> "build/test-data/outbound-" + System.nanoTime());
         // JDBC 从宿主机连映射端口，容器内 pg_dump 直接连 5432。保留原样传入的 snapshot 参数。
-        registry.add("pnas.backup.pg-dump-command", () -> List.of("sh", "-c", """
-            exec docker exec --env PGPASSWORD "$0" pg_dump "$1" "$2" "$3" "$4" \
-                -h 127.0.0.1 -p 5432 "${9}" "${10}" "${11}" "${12}"
-            """, POSTGRES.getContainerId()));
+        registry.add("pnas.backup.pg-dump-command", () -> List.of(
+            "docker", "exec", POSTGRES.getContainerId(), "pg_dump", "-h", "127.0.0.1", "-p", "5432"));
     }
 
     private static final String TARGETS = "/api/v1/backup/outbound/targets";
@@ -319,7 +317,7 @@ class OutboundBackupIntegrationTest {
             UUID jobId = enqueue(id);
             jobs.runDue();
             assertThat(jobs.get(jobId).orElseThrow().getState()).isEqualTo(Job.FAILED);
-            jdbc.update("update jobs set next_run_at = now() where id = ?", jobId);
+            jdbc.update("update jobs set next_run_at = 'epoch' where id = ?", jobId);
             jobs.runDue();
 
             JsonNode runs = runs(id);

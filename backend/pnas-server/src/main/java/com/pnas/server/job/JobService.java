@@ -129,6 +129,11 @@ public class JobService {
         return jobs.hasQueuedOrRunning(type, payloadKey, value);
     }
 
+    @Transactional(readOnly = true)
+    public boolean hasQueuedOrRunning(String type) {
+        return jobs.existsByTypeAndStateIn(type, List.of(Job.QUEUED, Job.RUNNING));
+    }
+
     private void execute(Job job) {
         JobHandler handler = handlers.get(job.getType());
         if (handler == null) {

@@ -13,7 +13,7 @@ public record PnasProperties(
         Bootstrap bootstrap,
         @DefaultValue Backup backup) {
     public PnasProperties {
-        if (backup == null) backup = new Backup(List.of("pg_dump"), 60000, 1073741824);
+        if (backup == null) backup = new Backup(List.of("pg_dump"), 60000, 1073741824, 168, 300000);
     }
 
     public record Security(boolean requireTls) {}
@@ -22,5 +22,7 @@ public record PnasProperties(
     public record Backup(
         @DefaultValue("pg_dump") List<String> pgDumpCommand,
         @DefaultValue("60000") long outboundPollMs,
-        @DefaultValue("1073741824") long diskLowThresholdBytes) {}
+        @DefaultValue("1073741824") long diskLowThresholdBytes,
+        @DefaultValue("168") int scrubIntervalHours,
+        @DefaultValue("300000") long diskCheckMs) {}
 }

@@ -35,7 +35,8 @@ public class SecurityConfig {
                 .requestMatchers(HttpMethod.POST, "/api/v1/auth/login").permitAll()
                 .requestMatchers(HttpMethod.GET, "/api/v1/auth/session").permitAll()
                 .requestMatchers("/actuator/health", "/actuator/info").permitAll()
-                .requestMatchers("/api/v1/audit/**", "/api/v1/backup/outbound/**").hasRole("ADMIN")
+                .requestMatchers("/api/v1/audit/**", "/api/v1/backup/outbound/**", "/api/v1/backup/scrub/**")
+                    .hasRole("ADMIN")
                 .anyRequest().authenticated())
             // 未登录 → 401,已登录但无权 → 403(统一 JSON 错误体,避免默认 HTML/403 混淆)
             .exceptionHandling(e -> e

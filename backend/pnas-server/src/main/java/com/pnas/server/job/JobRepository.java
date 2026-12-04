@@ -30,6 +30,8 @@ public interface JobRepository extends JpaRepository<Job, UUID> {
         """, nativeQuery = true)
     boolean hasQueuedOrRunning(String type, String payloadKey, String value);
 
+    boolean existsByTypeAndStateIn(String type, Collection<String> states);
+
     List<Job> findByStateOrderByNextRunAtAsc(String state);
 
     List<Job> findAllByOrderByNextRunAtDesc();

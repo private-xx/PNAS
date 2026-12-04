@@ -13,6 +13,9 @@ public interface OutboundBackupTargetRepository extends JpaRepository<OutboundBa
 
     Optional<OutboundBackupTarget> findByName(String name);
 
+    @Query("select t.path from OutboundBackupTarget t where t.enabled = true")
+    List<String> findEnabledPaths();
+
     @Query(value = """
         select * from outbound_backup_targets
         where enabled and (last_run_at is null or last_run_at + interval '1 hour' * interval_hours <= :now)

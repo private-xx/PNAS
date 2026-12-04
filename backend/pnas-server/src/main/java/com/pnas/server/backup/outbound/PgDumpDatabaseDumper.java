@@ -117,8 +117,10 @@ public class PgDumpDatabaseDumper implements DatabaseDumper {
             && arguments.get(1).equals("exec")) {
             arguments.addAll(2, List.of("--env", "PGPASSWORD"));
         }
-        arguments.addAll(List.of("--format=plain", "--no-owner", "--no-acl", "--snapshot=" + snapshotId,
-            "-h", database.host(), "-p", Integer.toString(database.port()), "-U", username, "-d", database.name()));
+        arguments.addAll(List.of("--format=plain", "--no-owner", "--no-acl", "--snapshot=" + snapshotId));
+        if (!hasOption("-h", "--host")) arguments.addAll(List.of("-h", database.host()));
+        if (!hasOption("-p", "--port")) arguments.addAll(List.of("-p", Integer.toString(database.port())));
+        arguments.addAll(List.of("-U", username, "-d", database.name()));
         try {
             var builder = new ProcessBuilder(arguments);
             builder.environment().put("PGPASSWORD", password);
@@ -126,6 +128,11 @@ public class PgDumpDatabaseDumper implements DatabaseDumper {
         } catch (IOException | IllegalArgumentException e) {
             throw new DumpFailure("无法启动 pg_dump");
         }
+    }
+
+    private boolean hasOption(String shortName, String longName) {
+        return command.stream().anyMatch(arg -> arg.equals(shortName) || arg.equals(longName)
+            || arg.startsWith(longName + "="));
     }
 
     // 仅把本类构造的安全诊断交给运行记录。
