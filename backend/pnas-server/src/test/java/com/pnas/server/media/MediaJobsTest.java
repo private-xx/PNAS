@@ -155,12 +155,11 @@ class MediaJobsTest extends AbstractIntegrationTest {
         var built = upload("backfill-" + UUID.randomUUID() + ".jpg", TestImages.plainJpeg(640, 480));
         drainJobs();
         String sha = versions.findById(built.versionId()).orElseThrow().getManifestSha256();
-        // 模拟 pre-M3 / 派生目录丢失:asset 仍在但 PENDING,且两个尺寸的派生文件都不存在
+        // 模拟整机恢复：数据库仍标记 READY，派生目录没有随快照恢复。
+        var asset = assets.findByFileVersionId(built.versionId()).orElseThrow();
+        assertThat(asset.getThumbStatus()).isEqualTo(ThumbStatus.READY);
         Files.deleteIfExists(derived.thumbPath(sha, 256));
         Files.deleteIfExists(derived.thumbPath(sha, 512));
-        var asset = assets.findByFileVersionId(built.versionId()).orElseThrow();
-        asset.markThumb(ThumbStatus.PENDING);
-        assets.save(asset);
 
         jobs.enqueue("media.reindex", Map.of());
         drainJobs();

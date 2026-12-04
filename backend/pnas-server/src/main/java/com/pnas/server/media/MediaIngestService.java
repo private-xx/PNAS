@@ -1,6 +1,7 @@
 package com.pnas.server.media;
 
 import com.pnas.common.error.ErrorCode;
+import com.pnas.server.blobstore.DerivedStore;
 import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.files.FileVersionRepository;
 import com.pnas.server.files.FilesService;
@@ -29,16 +30,18 @@ public class MediaIngestService {
     private final NodeRepository nodes;
     private final FileVersionRepository versions;
     private final FilesService files;
+    private final DerivedStore derived;
     private final ExifReader exif;
     private final Mp4DurationReader mp4;
 
     public MediaIngestService(MediaAssetRepository assets, NodeRepository nodes,
                               FileVersionRepository versions, FilesService files,
-                              ExifReader exif, Mp4DurationReader mp4) {
+                              DerivedStore derived, ExifReader exif, Mp4DurationReader mp4) {
         this.assets = assets;
         this.nodes = nodes;
         this.versions = versions;
         this.files = files;
+        this.derived = derived;
         this.exif = exif;
         this.mp4 = mp4;
     }
@@ -76,6 +79,12 @@ public class MediaIngestService {
         } else {
             asset.updateMetadata(takenAt, source, md.width(), md.height(), md.gpsLat(), md.gpsLon(),
                 md.durationMs());
+            // 整机恢复会还原 READY 元数据，重扫时需检查两个尺寸的派生文件是否齐备。
+            String sha = version.getManifestSha256();
+            if (status == ThumbStatus.PENDING && asset.getThumbStatus() == ThumbStatus.READY
+                && (!derived.exists(sha, 256) || !derived.exists(sha, 512))) {
+                asset.markThumb(ThumbStatus.PENDING);
+            }
             asset = assets.save(asset);
         }
         return Optional.of(new IngestResult(asset.getId(), kind, asset.getThumbStatus()));
