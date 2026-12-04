@@ -1,6 +1,7 @@
 package com.pnas.server.backup;
 
 import com.pnas.common.error.ErrorCode;
+import com.pnas.server.audit.AuditService;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.backup.domain.BackupRun;
 import com.pnas.server.backup.domain.Device;
@@ -13,6 +14,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 /** 备份运行记录:开始、结束与列表查询(按设备或按用户隔离)。 */
@@ -24,10 +26,12 @@ public class BackupRunService {
 
     private final BackupRunRepository runs;
     private final DeviceRepository devices;
+    private final AuditService audit;
 
-    public BackupRunService(BackupRunRepository runs, DeviceRepository devices) {
+    public BackupRunService(BackupRunRepository runs, DeviceRepository devices, AuditService audit) {
         this.runs = runs;
         this.devices = devices;
+        this.audit = audit;
     }
 
     @Transactional
@@ -61,6 +65,10 @@ public class BackupRunService {
         }
         run.finish(f.status(), f.filesSeen(), f.filesUploaded(), f.filesSkipped(),
             f.filesFailed(), f.bytesUploaded(), f.error());
+        audit.record(me.userId(), "BACKUP_RUN_FINISH", "BACKUP_RUN", runId.toString(),
+            Map.of("deviceId", run.getDevice().getId().toString(), "mode", run.getMode().name(),
+                "status", run.getStatus().name(), "filesUploaded", run.getFilesUploaded(),
+                "filesFailed", run.getFilesFailed()));
         return runs.save(run);
     }
 

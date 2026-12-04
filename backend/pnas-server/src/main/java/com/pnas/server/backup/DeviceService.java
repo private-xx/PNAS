@@ -1,6 +1,7 @@
 package com.pnas.server.backup;
 
 import com.pnas.common.error.ErrorCode;
+import com.pnas.server.audit.AuditService;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.backup.domain.Device;
 import com.pnas.server.backup.domain.DevicePlatform;
@@ -15,6 +16,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 @Service
@@ -24,11 +26,13 @@ public class DeviceService {
 
     private final DeviceRepository devices;
     private final UserRepository users;
+    private final AuditService audit;
     private final SecureRandom random = new SecureRandom();
 
-    public DeviceService(DeviceRepository devices, UserRepository users) {
+    public DeviceService(DeviceRepository devices, UserRepository users, AuditService audit) {
         this.devices = devices;
         this.users = users;
+        this.audit = audit;
     }
 
     @Transactional
@@ -41,6 +45,8 @@ public class DeviceService {
         String token = randomToken();
         Device device = devices.save(Device.create(user, name.trim(), platform,
             Sha256.hex(token.getBytes(StandardCharsets.UTF_8))));
+        audit.record(me.userId(), "DEVICE_CREATE", "DEVICE", device.getId().toString(),
+            Map.of("name", device.getName(), "platform", platform.name()));
         return new Created(device, token);
     }
 
@@ -51,11 +57,12 @@ public class DeviceService {
 
     @Transactional
     public void revoke(SessionPrincipal me, UUID deviceId) {
-        Device device = devices.findByIdAndUserId(deviceId, me.userId())
+        Device device = devices.findForUpdateByIdAndUserId(deviceId, me.userId())
             .orElseThrow(this::notFound);
         if (!device.isRevoked()) {
             device.markRevoked();
             devices.save(device);
+            audit.record(me.userId(), "DEVICE_REVOKE", "DEVICE", deviceId.toString(), Map.of("name", device.getName()));
         }
     }
 

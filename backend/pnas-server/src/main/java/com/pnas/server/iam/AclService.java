@@ -1,6 +1,7 @@
 package com.pnas.server.iam;
 
 import com.pnas.common.error.ErrorCode;
+import com.pnas.server.audit.AuditService;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.files.NodeRepository;
@@ -13,16 +14,18 @@ import org.springframework.transaction.annotation.Transactional;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 /**
  * ACL 判定引擎(架构 v0.3 §6.2 / 需求 FR-AUTH-06)。
  *
  * 规则:
  * 1. ADMIN 短路放行;节点 owner 对其自身节点全权;
- * 2. 从目标节点沿父链向上,取**最近的、对当前主体有命中的那一级**条目集;
- * 3. 该级内**显式拒绝(perms 含 `-`)优先**;
+ * 2. 全链有效条目中,对当前主体的**显式拒绝(perms 含 `-`)优先**;
+ * 3. 否则从目标节点沿父链向上,取**最近的、对当前主体有命中的那一级**条目集;
  * 4. 全链无命中 → 拒绝(默认拒绝);
  * 5. `perms` 中 `r`/`w`/`d` = 读/写/删除,`a` = 管理权限(仅 owner/ADMIN)。
  */
@@ -38,13 +41,15 @@ public class AclService {
     private final NodeRepository nodes;
     private final GroupRepository groups;
     private final UserRepository users;
+    private final AuditService audit;
 
     public AclService(AclRepository acls, NodeRepository nodes,
-                      GroupRepository groups, UserRepository users) {
+                      GroupRepository groups, UserRepository users, AuditService audit) {
         this.acls = acls;
         this.nodes = nodes;
         this.groups = groups;
         this.users = users;
+        this.audit = audit;
     }
 
     @Transactional(readOnly = true)
@@ -65,19 +70,13 @@ public class AclService {
         List<UUID> groupIds = groups.findGroupIdsByUserId(me.userId());
         UUID target = node.getId();
 
-        // 先展开 目标→根 的节点链(便于两轮判定:先 DENY,再最近命中授权)
-        List<UUID> chain = new ArrayList<>();
-        Set<UUID> visited = new HashSet<>();
-        UUID current = target;
-        while (current != null && visited.add(current)) {
-            chain.add(current);
-            Node n = nodes.findById(current).orElse(null);
-            current = (n == null || n.getParent() == null) ? null : n.getParent().getId();
-        }
+        List<UUID> chain = nodes.findAncestorChainIds(target);
+        Map<UUID, List<AclEntry>> entriesByNode = acls.findByNodeIdIn(chain).stream()
+            .collect(Collectors.groupingBy(e -> e.getNode().getId()));
 
         // 规则 1:全链**显式拒绝优先**——祖先 DENY 不会被更近层级的 GRANT 覆盖
         for (UUID id : chain) {
-            boolean denied = acls.findByNodeId(id).stream()
+            boolean denied = entriesByNode.getOrDefault(id, List.of()).stream()
                 .filter(e -> matches(e, me.userId(), groupIds))
                 .filter(e -> applies(e, id, target))
                 .anyMatch(e -> e.getPerms().contains("-"));
@@ -87,7 +86,7 @@ public class AclService {
         }
         // 规则 2:最近的"有命中"层级决定授权
         for (UUID id : chain) {
-            List<AclEntry> relevant = acls.findByNodeId(id).stream()
+            List<AclEntry> relevant = entriesByNode.getOrDefault(id, List.of()).stream()
                 .filter(e -> matches(e, me.userId(), groupIds))
                 .filter(e -> applies(e, id, target))
                 .toList();
@@ -148,6 +147,7 @@ public class AclService {
                 dto.perms(), dto.inherit() == null || dto.inherit()));
         }
         acls.saveAll(toSave);
+        audit.record(me.userId(), "ACL_UPDATE", "NODE", nodeId.toString(), Map.of("entryCount", toSave.size()));
         return listAcl(me, nodeId);
     }
 

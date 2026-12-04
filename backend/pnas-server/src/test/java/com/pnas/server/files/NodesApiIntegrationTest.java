@@ -4,6 +4,7 @@ import com.jayway.jsonpath.JsonPath;
 import com.pnas.server.AbstractIntegrationTest;
 import com.pnas.server.blobstore.Sha256;
 import com.pnas.server.iam.UserRepository;
+import com.pnas.server.iam.domain.User;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
@@ -166,6 +167,78 @@ class NodesApiIntegrationTest extends AbstractIntegrationTest {
             .andExpect(status().isOk())
             .andReturn().getResponse().getContentAsString();
         assertThat(trashAfter).doesNotContain(dirId);
+    }
+
+    @Test
+    void listingFileAsParentReturnsBadRequest() throws Exception {
+        var admin = login("admin", "admin-secret");
+        var owner = users.findByUsername("admin").orElseThrow();
+        var home = files.ensureUserHome(owner);
+        UUID fileId = uploadEmptyFile(owner, home.getId(), "not-dir-" + UUID.randomUUID() + ".txt");
+
+        mvc.perform(get("/api/v1/nodes").param("parentId", fileId.toString())
+                .header("Cookie", admin.cookie()))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.code").value("parent_not_directory"));
+    }
+
+    @Test
+    void homeCannotBeTrashed() throws Exception {
+        var member = newMember(login("admin", "admin-secret"));
+        String created = createDirJson(member, null, "保留根目录");
+        String homeId = JsonPath.read(created, "$.parentId");
+
+        mvc.perform(delete("/api/v1/nodes/{id}", homeId)
+                .header("Cookie", member.cookie()).header("X-CSRF", member.csrf()))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.code").value("bad_request"))
+            .andExpect(jsonPath("$.message").value("不能删除根目录"));
+
+        mvc.perform(get("/api/v1/nodes").param("parentId", homeId)
+                .header("Cookie", member.cookie()))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$[0].name").value("保留根目录"));
+    }
+
+    @Test
+    void repeatedRestoreConflictsUseUniqueNames() throws Exception {
+        var admin = login("admin", "admin-secret");
+        var owner = users.findByUsername("admin").orElseThrow();
+        String created = createDirJson(admin, null, "恢复重名-" + UUID.randomUUID());
+        UUID parentId = UUID.fromString(JsonPath.read(created, "$.id"));
+        UUID first = uploadEmptyFile(owner, parentId, "a.txt");
+        trashFile(admin, first);
+        UUID second = uploadEmptyFile(owner, parentId, "a.txt");
+
+        mvc.perform(post("/api/v1/nodes/{id}/restore", first)
+                .header("Cookie", admin.cookie()).header("X-CSRF", admin.csrf()))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.name").value("a.txt (restored)"));
+
+        trashFile(admin, second);
+        uploadEmptyFile(owner, parentId, "a.txt");
+
+        mvc.perform(post("/api/v1/nodes/{id}/restore", second)
+                .header("Cookie", admin.cookie()).header("X-CSRF", admin.csrf()))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.name").value("a.txt (restored 2)"));
+
+        mvc.perform(get("/api/v1/audit").param("action", "NODE_RESTORE")
+                .header("Cookie", admin.cookie()))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.items[?(@.resourceId == '%s')].detail.name".formatted(second))
+                .value(org.hamcrest.Matchers.contains("a.txt (restored 2)")));
+    }
+
+    private UUID uploadEmptyFile(User owner, UUID parentId, String name) {
+        UUID uploadId = uploads.start(owner, parentId, name, 0);
+        return uploads.complete(owner.getId(), uploadId).nodeId();
+    }
+
+    private void trashFile(Auth auth, UUID fileId) throws Exception {
+        mvc.perform(delete("/api/v1/nodes/{id}", fileId)
+                .header("Cookie", auth.cookie()).header("X-CSRF", auth.csrf()))
+            .andExpect(status().isNoContent());
     }
 
     @Test

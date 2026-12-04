@@ -1,6 +1,7 @@
 package com.pnas.server.files;
 
 import com.pnas.common.error.ErrorCode;
+import com.pnas.server.audit.AuditService;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.blobstore.BlobStore;
 import com.pnas.server.common.error.BusinessException;
@@ -19,7 +20,10 @@ import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 /**
@@ -34,16 +38,18 @@ public class FilesService {
     private final BlobStore blobs;
     private final AclService acl;
     private final UserRepository users;
+    private final AuditService audit;
 
     public FilesService(NodeRepository nodes, FileVersionRepository versions,
                         VersionChunkRepository chunks, BlobStore blobs,
-                        AclService acl, UserRepository users) {
+                        AclService acl, UserRepository users, AuditService audit) {
         this.nodes = nodes;
         this.versions = versions;
         this.chunks = chunks;
         this.blobs = blobs;
         this.acl = acl;
         this.users = users;
+        this.audit = audit;
     }
 
     public record NodeDto(UUID id, UUID parentId, String name, String kind, long sizeBytes,
@@ -75,6 +81,9 @@ public class FilesService {
     public List<NodeDto> list(SessionPrincipal me, UUID parentId) {
         Node parent = parentId == null ? homeOf(me) : requireNode(parentId);
         requireReadPath(parent, me);
+        if (parent.getKind() != Node.Kind.DIR) {
+            throw new BusinessException(ErrorCode.PARENT_NOT_DIRECTORY, HttpStatus.BAD_REQUEST, "目标不是目录");
+        }
         return nodes.findByParentIdAndTrashedAtIsNullOrderByNameAsc(parent.getId())
             .stream().map(this::toDto).toList();
     }
@@ -110,7 +119,10 @@ public class FilesService {
                 HttpStatus.CONFLICT, "同目录下已存在同名节点: " + name);
         }
         User owner = users.findById(me.userId()).orElseThrow();
-        return toDto(nodes.save(Node.dir(owner, parent, name)));
+        Node node = nodes.save(Node.dir(owner, parent, name));
+        audit.record(me.userId(), "NODE_CREATE_DIR", "NODE", node.getId().toString(),
+            Collections.singletonMap("name", name));
+        return toDto(node);
     }
 
     @Transactional
@@ -125,23 +137,32 @@ public class FilesService {
         } else {
             require(node, me, 'w');
         }
+        String oldName = node.getName();
         node.setName(newName);
+        Map<String, Object> detail = new HashMap<>();
+        detail.put("oldName", oldName);
+        detail.put("newName", newName);
+        audit.record(me.userId(), "NODE_RENAME", "NODE", nodeId.toString(), detail);
         return toDto(node);
     }
 
     /** 删除 = 进回收站(软删除,可恢复,FR-FS-03)。 */
     @Transactional
     public void trash(SessionPrincipal me, UUID nodeId) {
-        Node node = requireNode(nodeId);
+        Node node = requireNodeForUpdate(nodeId);
         require(node, me, 'd');
+        if (node.getParent() == null) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "不能删除根目录");
+        }
         if (node.getTrashedAt() == null) {
             node.setTrashedAt(Instant.now());
+            audit.record(me.userId(), "NODE_TRASH", "NODE", nodeId.toString(), Map.of("name", node.getName()));
         }
     }
 
     @Transactional
     public NodeDto restore(SessionPrincipal me, UUID nodeId) {
-        Node node = requireNode(nodeId);
+        Node node = requireNodeForUpdate(nodeId);
         if (node.getTrashedAt() == null) {
             throw new BusinessException(ErrorCode.TRASH_RESTORE_CONFLICT,
                 HttpStatus.CONFLICT, "节点不在回收站中");
@@ -152,10 +173,14 @@ public class FilesService {
                 HttpStatus.CONFLICT, "根节点不能从回收站恢复");
         }
         require(parent, me, 'w');
-        if (nodes.existsByParentIdAndNameAndTrashedAtIsNull(parent.getId(), node.getName())) {
-            node.setName(node.getName() + " (restored)");
+        String base = node.getName();
+        String candidate = base;
+        for (int suffix = 1; nodes.existsByParentIdAndNameAndTrashedAtIsNull(parent.getId(), candidate); suffix++) {
+            candidate = suffix == 1 ? base + " (restored)" : base + " (restored " + suffix + ")";
         }
+        node.setName(candidate);
         node.setTrashedAt(null);
+        audit.record(me.userId(), "NODE_RESTORE", "NODE", nodeId.toString(), Map.of("name", node.getName()));
         return toDto(node);
     }
 
@@ -253,8 +278,15 @@ public class FilesService {
 
     @Transactional(readOnly = true)
     public Node requireNode(UUID nodeId) {
-        return nodes.findById(nodeId).orElseThrow(() -> new BusinessException(
-            ErrorCode.NOT_FOUND, HttpStatus.NOT_FOUND, "节点不存在: " + nodeId));
+        return nodes.findById(nodeId).orElseThrow(() -> nodeNotFound(nodeId));
+    }
+
+    private Node requireNodeForUpdate(UUID nodeId) {
+        return nodes.findByIdForUpdate(nodeId).orElseThrow(() -> nodeNotFound(nodeId));
+    }
+
+    private BusinessException nodeNotFound(UUID nodeId) {
+        return new BusinessException(ErrorCode.NOT_FOUND, HttpStatus.NOT_FOUND, "节点不存在: " + nodeId);
     }
 
     private Node requireFile(UUID nodeId) {

@@ -1,6 +1,7 @@
 package com.pnas.server.files;
 
 import com.pnas.common.error.ErrorCode;
+import com.pnas.server.audit.AuditService;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.blobstore.BlobStore;
 import com.pnas.server.blobstore.Sha256;
@@ -50,6 +51,7 @@ public class UploadService {
     private final VersionChunkRepository chunks;
     private final BlobStore blobs;
     private final AclService acl;
+    private final AuditService audit;
     private final ObjectProvider<JobService> jobs;
     /** afterCommit 阶段原事务资源仍绑定,入队必须显式开新事务,否则写入会"参与"已提交事务而丢失(R18)。 */
     private final TransactionTemplate enqueueTx;
@@ -57,7 +59,7 @@ public class UploadService {
 
     public UploadService(UploadSessionRepository sessions, NodeRepository nodes,
                          FileVersionRepository versions, VersionChunkRepository chunks,
-                         BlobStore blobs, AclService acl, ObjectProvider<JobService> jobs,
+                         BlobStore blobs, AclService acl, AuditService audit, ObjectProvider<JobService> jobs,
                          PlatformTransactionManager txManager, PnasProperties props) {
         this.sessions = sessions;
         this.nodes = nodes;
@@ -65,6 +67,7 @@ public class UploadService {
         this.chunks = chunks;
         this.blobs = blobs;
         this.acl = acl;
+        this.audit = audit;
         this.jobs = jobs;
         this.enqueueTx = new TransactionTemplate(txManager);
         this.enqueueTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
@@ -211,6 +214,8 @@ public class UploadService {
 
         file.setSizeBytes(s.getTotalSize());
         s.setState("COMPLETE");
+        audit.record(actorId, "UPLOAD_COMPLETE", "NODE", file.getId().toString(),
+            Map.of("filename", s.getFilename(), "versionNo", nextVer, "sizeBytes", s.getTotalSize()));
         // 正常提交路径才触发扫描;幂等分支(会话已 COMPLETE)不重复入队
         enqueueMediaScanAfterCommit(file.getId(), fv.getId());
         return new Completed(file.getId(), nextVer, s.getTotalSize(), dedup);

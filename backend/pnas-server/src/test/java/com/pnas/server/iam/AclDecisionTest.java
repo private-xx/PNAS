@@ -8,6 +8,9 @@ import com.pnas.server.files.NodeRepository;
 import com.pnas.server.files.domain.Node;
 import com.pnas.server.iam.domain.Group;
 import com.pnas.server.iam.domain.User;
+import jakarta.persistence.EntityManager;
+import org.hibernate.Session;
+import org.hibernate.SessionEventListener;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -15,6 +18,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -29,6 +33,7 @@ class AclDecisionTest extends AbstractIntegrationTest {
     @Autowired GroupRepository groups;
     @Autowired NodeRepository nodes;
     @Autowired PasswordEncoder encoder;
+    @Autowired EntityManager entityManager;
 
     private User user(String name) {
         return users.save(User.create(name, name, encoder.encode("secret123"), User.Role.MEMBER));
@@ -60,6 +65,32 @@ class AclDecisionTest extends AbstractIntegrationTest {
 
         assertThat(acl.hasPermission(principal(bob), sub.getId(), 'r')).isTrue();
         assertThat(acl.hasPermission(principal(bob), sub.getId(), 'w')).isFalse();
+    }
+
+    @Test
+    void grantInheritsThroughFourDirectoryLevelsWithBoundedQueries() {
+        var alice = user("acl-deep-owner");
+        var bob = user("acl-deep-reader");
+        Node home = files.ensureUserHome(alice);
+        Node level1 = nodes.save(Node.dir(alice, home, "level1"));
+        Node level2 = nodes.save(Node.dir(alice, level1, "level2"));
+        Node level3 = nodes.save(Node.dir(alice, level2, "level3"));
+        Node level4 = nodes.save(Node.dir(alice, level3, "level4"));
+        acl.setAcl(principal(alice), home.getId(), List.of(
+            new AclService.EntryDto("USER", bob.getId(), "r", true)));
+        entityManager.flush();
+        entityManager.clear();
+
+        var statements = new AtomicInteger();
+        entityManager.unwrap(Session.class).addEventListeners(new SessionEventListener() {
+            @Override
+            public void jdbcPrepareStatementStart() {
+                statements.incrementAndGet();
+            }
+        });
+
+        assertThat(acl.hasPermission(principal(bob), level4.getId(), 'r')).isTrue();
+        assertThat(statements.get()).isLessThanOrEqualTo(4); // 目标、组、祖先链、ACL
     }
 
     @Test
@@ -139,6 +170,8 @@ class AclDecisionTest extends AbstractIntegrationTest {
         var bob = user("acl-bob9");
         Node home = files.ensureUserHome(alice);
         Node sub = nodes.save(Node.dir(alice, home, "no-inherit"));
+        Node deep = nodes.save(Node.dir(alice, sub, "deep"));
+        Node leaf = nodes.save(Node.dir(alice, deep, "leaf"));
 
         // 在 home 上给 bob 授权,但显式 inherit=false → 子目录不应继承
         acl.setAcl(principal(alice), home.getId(), List.of(
@@ -146,6 +179,7 @@ class AclDecisionTest extends AbstractIntegrationTest {
 
         assertThat(acl.hasPermission(principal(bob), home.getId(), 'r')).isTrue();  // 目标节点自身条目生效
         assertThat(acl.hasPermission(principal(bob), sub.getId(), 'r')).isFalse();  // 不向下继承
+        assertThat(acl.hasPermission(principal(bob), leaf.getId(), 'r')).isFalse();
     }
 
     @Test
@@ -153,14 +187,36 @@ class AclDecisionTest extends AbstractIntegrationTest {
         var alice = user("acl-alice10");
         var bob = user("acl-bob10");
         Node home = files.ensureUserHome(alice);
-        Node sub = nodes.save(Node.dir(alice, home, "sub10"));
+        Node level1 = nodes.save(Node.dir(alice, home, "level1"));
+        Node level2 = nodes.save(Node.dir(alice, level1, "level2"));
+        Node level3 = nodes.save(Node.dir(alice, level2, "level3"));
+        Node level4 = nodes.save(Node.dir(alice, level3, "level4"));
 
         // 祖先 DENY + 更近层级 GRANT:显式拒绝全链优先
         acl.setAcl(principal(alice), home.getId(), List.of(
             new AclService.EntryDto("USER", bob.getId(), "-", true)));
-        acl.setAcl(principal(alice), sub.getId(), List.of(
+        acl.setAcl(principal(alice), level3.getId(), List.of(
             new AclService.EntryDto("USER", bob.getId(), "r", true)));
 
-        assertThat(acl.hasPermission(principal(bob), sub.getId(), 'r')).isFalse();
+        assertThat(acl.hasPermission(principal(bob), level3.getId(), 'r')).isFalse();
+        assertThat(acl.hasPermission(principal(bob), level4.getId(), 'r')).isFalse();
+    }
+
+    @Test
+    void nearestMatchingGrantDeterminesPermission() {
+        var alice = user("acl-nearest-owner");
+        var bob = user("acl-nearest-reader");
+        Node home = files.ensureUserHome(alice);
+        Node middle = nodes.save(Node.dir(alice, home, "middle"));
+        Node sub = nodes.save(Node.dir(alice, middle, "sub"));
+        Node leaf = nodes.save(Node.dir(alice, sub, "leaf"));
+
+        acl.setAcl(principal(alice), home.getId(), List.of(
+            new AclService.EntryDto("USER", bob.getId(), "rw", true)));
+        acl.setAcl(principal(alice), middle.getId(), List.of(
+            new AclService.EntryDto("USER", bob.getId(), "w", true)));
+
+        assertThat(acl.hasPermission(principal(bob), leaf.getId(), 'w')).isTrue();
+        assertThat(acl.hasPermission(principal(bob), leaf.getId(), 'r')).isFalse();
     }
 }

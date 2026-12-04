@@ -1,11 +1,17 @@
 package com.pnas.server.auth;
 
 import com.pnas.server.AbstractIntegrationTest;
+import com.pnas.server.iam.UserRepository;
+import com.pnas.server.iam.domain.User;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsString;
@@ -17,6 +23,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class AuthFlowIntegrationTest extends AbstractIntegrationTest {
 
     @Autowired MockMvc mvc;
+    @Autowired UserRepository users;
+    @Autowired PasswordEncoder encoder;
+    @Autowired JdbcTemplate jdbc;
 
     @Test
     void loginGrantsAccessToProtectedResourceAndLogoutRevokes() throws Exception {
@@ -85,6 +94,31 @@ class AuthFlowIntegrationTest extends AbstractIntegrationTest {
                   {"username":"bob-csrf","displayName":"Bob","password":"secret123","role":"MEMBER"}
                   """))
             .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void disabledUserWithCorrectPasswordIsDeniedAndAudited() throws Exception {
+        String username = "disabled-" + UUID.randomUUID();
+        User user = User.create(username, "Disabled member", encoder.encode("secret123"), User.Role.MEMBER);
+        user.setStatus(User.Status.DISABLED);
+        users.save(user);
+
+        mvc.perform(post("/api/v1/auth/login")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                    {"username":"%s","password":"secret123"}
+                    """.formatted(username)))
+            .andExpect(status().isForbidden())
+            .andExpect(jsonPath("$.code").value("forbidden"))
+            .andExpect(jsonPath("$.message").value("账号已被禁用"))
+            .andExpect(header().doesNotExist("Set-Cookie"));
+
+        assertThat(jdbc.queryForObject("select count(*) from http_sessions where user_id = ?",
+            Long.class, user.getId())).isZero();
+        assertThat(jdbc.queryForList("""
+            select detail->>'reason' from audit_events
+            where actor_id = ? and action = 'AUTH_LOGIN_FAILED'
+            """, String.class, user.getId())).containsExactly("ACCOUNT_DISABLED");
     }
 
     @Test

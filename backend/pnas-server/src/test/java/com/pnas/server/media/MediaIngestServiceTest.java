@@ -63,8 +63,12 @@ class MediaIngestServiceTest extends AbstractIntegrationTest {
     private record Built(UUID nodeId, UUID versionId) {}
 
     private Built upload(User owner, String name, byte[] content) {
+        return upload(owner, name, content, null);
+    }
+
+    private Built upload(User owner, String name, byte[] content, Instant sourceMtime) {
         var home = files.ensureUserHome(owner);
-        UUID uploadId = uploads.start(owner, home.getId(), name, content.length);
+        UUID uploadId = uploads.start(owner, home.getId(), name, content.length, sourceMtime);
         uploads.acceptChunk(owner.getId(), uploadId, 0, new ByteArrayInputStream(content),
             Sha256.hex(content));
         var done = uploads.complete(owner.getId(), uploadId);
@@ -83,7 +87,8 @@ class MediaIngestServiceTest extends AbstractIntegrationTest {
 
         // 有 EXIF:拍摄时间来自 EXIF,状态 PENDING(可生成缩略图)
         var withExif = upload(admin, "exif-" + UUID.randomUUID() + ".jpg",
-            TestImages.jpegWithExif(wallClock, 39.9075, 116.3972, 1, 800, 600));
+            TestImages.jpegWithExif(wallClock, 39.9075, 116.3972, 1, 800, 600),
+            Instant.parse("2025-05-06T07:08:09Z"));
         var r1 = ingest.ingest(withExif.nodeId(), withExif.versionId()).orElseThrow();
         var a1 = assets.findByFileVersionId(withExif.versionId()).orElseThrow();
         assertThat(r1.kind()).isEqualTo(MediaKind.IMAGE);
@@ -92,13 +97,28 @@ class MediaIngestServiceTest extends AbstractIntegrationTest {
         assertThat(a1.getWidth()).isEqualTo(800);
         assertThat(a1.getThumbStatus()).isEqualTo(ThumbStatus.PENDING);
 
-        // 无 EXIF:退回 mtime
+        // 无 EXIF 和源文件修改时间时,使用版本创建时间。
         var noExif = upload(admin, "plain-" + UUID.randomUUID() + ".jpg",
             TestImages.plainJpeg(320, 240));
         ingest.ingest(noExif.nodeId(), noExif.versionId()).orElseThrow();
         var a2 = assets.findByFileVersionId(noExif.versionId()).orElseThrow();
         assertThat(a2.getTakenAtSource()).isEqualTo(TakenAtSource.MTIME);
+        assertThat(a2.getTakenAt()).isEqualTo(versions.findById(noExif.versionId()).orElseThrow().getCreatedAt());
         assertThat(a2.getWidth()).isEqualTo(320);
+    }
+
+    @Test
+    void ingestsJpegWithoutExifUsingSourceMtime() throws Exception {
+        var admin = users.findByUsername("admin").orElseThrow();
+        Instant sourceMtime = Instant.parse("2025-05-06T07:08:09Z");
+        var built = upload(admin, "mtime-" + UUID.randomUUID() + ".jpg",
+            TestImages.plainJpeg(320, 240), sourceMtime);
+
+        ingest.ingest(built.nodeId(), built.versionId()).orElseThrow();
+
+        var asset = assets.findByFileVersionId(built.versionId()).orElseThrow();
+        assertThat(asset.getTakenAtSource()).isEqualTo(TakenAtSource.MTIME);
+        assertThat(asset.getTakenAt()).isEqualTo(sourceMtime);
     }
 
     @Test

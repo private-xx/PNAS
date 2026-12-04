@@ -25,6 +25,7 @@ async function logout() {
         <router-link to="/media/albums">相册</router-link>
         <router-link to="/backup">备份</router-link>
         <router-link v-if="session.isAdmin" to="/admin/jobs">任务</router-link>
+        <router-link v-if="session.isAdmin" to="/admin/audit">审计</router-link>
       </nav>
       <div class="spacer" />
       <span class="user">{{ session.displayName || session.username }}</span>

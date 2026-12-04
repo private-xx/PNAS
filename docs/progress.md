@@ -1,6 +1,15 @@
 # PNAS 进度记录
 
-> 记录每个里程碑的关键结果与断点信息,便于随时恢复。最后更新:2026-11-03(M4a 最终整分支评审修复:重试/init/status/短读与 remoteName 加固)。
+> 记录每个里程碑的关键结果与断点信息,便于随时恢复。2026-12-04 更新 M4a/M3/M2 技术债收敛记录。
+
+## M4a/M3/M2 技术债收敛（分支 `chore/tech-debt`）
+
+- Manifest 通过递归 SQL 分页读取最新版本及首末块,ACL 批量读取祖先链的权限条目,消除两处 N+1。V5 补齐清单 SHA-256 和未删除节点的父目录索引。
+- V6 新建只追加的 `audit_events`,数据库拒绝更新和删除事件,补齐登录、权限、文件、备份和任务操作的审计记录。管理员可在 `/admin/audit` 按动作筛选并翻页。审计 API 在安全过滤链和控制器校验管理员权限,空白动作视为未筛选,事件时间对齐 PostgreSQL 微秒精度。
+- 禁用账号通过密码校验后返回 403,保留登录失败计数,阻止创建会话,并追加 `AUTH_LOGIN_FAILED`（`ACCOUNT_DISABLED`）。
+- 无 EXIF 拍摄时间时,媒体入库优先使用 `file_versions.source_mtime`,缺失时使用版本创建时间,均标记为 `MTIME`。
+- `FilesService` 拒绝以文件作为目录列出子项,禁止将根目录移入回收站。同名恢复按 `(restored)`、`(restored 2)` 等顺序查找可用名称,审计记录最终名称。
+- 2026-12-04 全量回归通过。后端 **177/177 PASS**（PostgreSQL 16,含 5 项 ArchUnit）,Agent **60/60 PASS**,前端在 Node.js **22.17.1** 上运行 `npm run build` 通过（vue-tsc + Vite）。
 
 ## 总体状态
 
@@ -10,7 +19,7 @@
 | M1 | 架构设计 | ✅ [architecture-design.md](architecture-design.md) v0.3,ADR-01~12 全部确认,与需求 v0.3 同步 |
 | M2 | MVP 实现 | ✅ **已合并进 `main`**(PR #1,合并提交 `dc5afe5`):14 任务全部实现并逐任务评审 + 三段最终评审;后端全套件 **47/47**、前端构建通过、端到端验收 **PASS=23/FAIL=0**;交付与决策记录见 [m2-delivery.md](m2-delivery.md) |
 | M3 | 媒体(时间线 / 日期相册 / 缩略图 / 视频播放) | ✅ **已合并进 `main`**(PR #2,合并提交 `3b12e96`):13 个任务实现完成;后端全套件 **126/126**、前端构建 PASS;验收 **PASS=42 / FAIL=0**;SC-3 时间线首屏 1000 条实测中位数 **0.0287s / 修复后复测 0.0217s**(预算 ≤2s);交付与决策见 [m3-delivery.md](m3-delivery.md) |
-| M4 | 备份(桌面 Agent) | 🔄 **M4a 完成**(分支 `m4a-backup`,待合并):后端全套件 **156/156**、Agent **60/60**、E2E 验收 **PASS=36/FAIL=0**;macOS app-image 打包通过(dmg 受本机沙箱限制,见下);Windows 打包文档未实测;其余备份范围待启动 |
+| M4 | 备份(桌面 Agent) | ✅ **M4a 已合并进 `main`**(PR #3,合并提交 `bcbc4c9`)。里程碑验收 **PASS=36/FAIL=0**,macOS app-image 打包通过。Windows 打包与其余备份范围见下文。 |
 | M5–M6 | 流媒体加固 / 验收 | 待启动 |
 | M7 | 后续立项(镜像同步、移动通道评估等 Could 项) | 待启动 |
 
@@ -38,11 +47,10 @@
 - **打包**:
   - macOS:`agent/packaging/package-macos.sh`(jpackage + 手工 bundle,Jackson 三 jar 放入 `bundle/lib` 并写入 jar 清单 `Class-Path`)。本机 `jpackage --type dmg` 在 hdiutil 阶段失败,精确报错为 **`hdiutil: create failed - 操作不被允许`**(受限沙箱下 hdiutil 的 disk image 设备操作被拒绝,直接调用 `hdiutil create` 同样复现,非脚本逻辑错误);改用 `--type app-image` 成功生成 `agent/target/package/PNAS Agent.app`,并用该 app 对 `:8092` 实跑 `backup --once` → `seen=1 uploaded=1 failed=0`、退出码 0,证明 Jackson 依赖与入口随包可用。`.dmg` 需在非沙箱 macOS 终端复跑脚本确认。
   - Windows:`agent/packaging/windows.md`(构建命令 + jpackage + Task Scheduler 注册 + 限制),**未实测**;与 macOS 相同,`--app-version` 固定为 `1.0.0`(jpackage 不允许首段为 0,项目版本 `0.1.0-SNAPSHOT` 不能直接使用)。
+- M4a 遗留的备份清单 N+1 和备份操作审计缺口已在本轮技术债收敛中消除。
 - **已知限制与延后项(M4a 接受)**:
   - Windows Agent 的打包、安装与任务计划未实测(当前仅文档);
   - 增量是**文件级**(大小/mtime/首末块哈希),块级 delta 延后;大文件小改动会整文件重传;
-  - `audit_events` 表尚未创建,备份操作暂无独立审计事件(留待后续里程碑;当前库表清单中无该表);
-  - 清单构造为游标分页 + 每条版本查询首末块,存在 **N+1**;大库/大目录下 SQL 次数线性增长,规模化前需批量化;
   - 设备令牌仅以哈希落库(创建时一次性返回),丢失需重建;吊销即时生效(验收已覆盖)。
 
 ## M3 完成情况(2026-10-22)
