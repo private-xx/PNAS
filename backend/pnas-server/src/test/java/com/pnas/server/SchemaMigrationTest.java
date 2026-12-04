@@ -1,5 +1,6 @@
 package com.pnas.server;
 
+import java.util.List;
 import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
@@ -90,6 +91,44 @@ class SchemaMigrationTest extends AbstractIntegrationTest {
             && i.endsWith("(actor_id, at DESC, id DESC)"));
         assertThat(indexes).anyMatch(i -> i.contains("ix_audit_events_action_at")
             && i.endsWith("(action, at DESC, id DESC)"));
+    }
+
+    @Test
+    void outboundBackupScrubAndNotificationsHaveExpectedColumnsAndIndexes() {
+        assertThat(columnsOf("outbound_backup_targets")).containsExactlyInAnyOrder(
+            "id", "name", "kind", "path", "retention_count", "interval_hours", "enabled",
+            "last_run_at", "created_at", "updated_at");
+        assertThat(columnsOf("outbound_backup_runs")).containsExactlyInAnyOrder(
+            "id", "target_id", "trigger_mode", "status", "snapshot_id", "started_at", "finished_at",
+            "db_bytes", "blobs_total", "blobs_copied", "blobs_skipped", "bytes_copied",
+            "pruned_snapshots", "error");
+        assertThat(columnsOf("scrub_runs")).containsExactlyInAnyOrder(
+            "id", "status", "started_at", "finished_at", "blobs_checked", "blobs_missing",
+            "blobs_corrupted", "detail", "error");
+        assertThat(columnsOf("notifications")).containsExactlyInAnyOrder(
+            "id", "user_id", "level", "category", "title", "body", "dedupe_key", "read_at", "created_at");
+
+        var indexes = jdbc.queryForList("""
+            select indexdef from pg_indexes where schemaname = 'public'
+            and tablename in ('outbound_backup_runs', 'scrub_runs', 'notifications')
+            """, String.class);
+        assertThat(indexes).anyMatch(i -> i.contains("ix_outbound_runs_target_started")
+            && i.endsWith("(target_id, started_at DESC)"));
+        assertThat(indexes).anyMatch(i -> i.contains("ix_scrub_runs_started")
+            && i.endsWith("(started_at DESC)"));
+        assertThat(indexes).anyMatch(i -> i.contains("ix_notifications_user_created")
+            && i.endsWith("(user_id, created_at DESC, id DESC)"));
+        assertThat(indexes).anyMatch(i -> i.contains("ix_notifications_user_unread")
+            && i.endsWith("(user_id, created_at DESC, id DESC) WHERE (read_at IS NULL)"));
+        assertThat(indexes).anyMatch(i -> i.contains("ix_notifications_dedupe")
+            && i.endsWith("(user_id, dedupe_key, created_at DESC) WHERE (dedupe_key IS NOT NULL)"));
+    }
+
+    private List<String> columnsOf(String table) {
+        return jdbc.queryForList("""
+            select column_name from information_schema.columns
+            where table_schema = 'public' and table_name = ?
+            """, String.class, table);
     }
 
     @Test
