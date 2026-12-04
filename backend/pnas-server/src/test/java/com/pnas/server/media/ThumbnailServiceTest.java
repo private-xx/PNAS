@@ -32,7 +32,7 @@ class ThumbnailServiceTest {
 
     private ThumbnailService service() throws Exception {
         var props = new PnasProperties(dataDir, new PnasProperties.Security(false),
-            new PnasProperties.Upload(4 * 1024 * 1024), new PnasProperties.Bootstrap("admin", "x"));
+            new PnasProperties.Upload(4 * 1024 * 1024), new PnasProperties.Bootstrap("admin", "x"), null);
         return new ThumbnailService(new DerivedStore(props));
     }
 

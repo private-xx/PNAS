@@ -1,4 +1,4 @@
-# PNAS Server 镜像:多阶段构建(Maven 构建 + JRE 运行时,内置 ffmpeg 供转码)
+# PNAS Server 镜像:多阶段构建(Maven 构建 + JRE 运行时,内置 ffmpeg 与 PostgreSQL 客户端)
 # 构建上下文:backend/(见 deploy/docker-compose.yml)
 
 # --- 构建阶段 ---
@@ -19,7 +19,7 @@ RUN mvn -B package -DskipTests
 # --- 运行阶段 ---
 FROM eclipse-temurin:21-jre
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg \
+    && apt-get install -y --no-install-recommends ffmpeg postgresql-client \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
