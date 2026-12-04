@@ -1,0 +1,650 @@
+#!/usr/bin/env bash
+# 默认执行隔离恢复演练。手工恢复用法见 docs/recovery-playbook.md。
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+command -v python3 >/dev/null || { echo "需要 python3" >&2; exit 2; }
+
+# 将中断传给演练进程，等待它关闭 Java 并清理自己创建的数据库和目录。
+child=
+cleanup() {
+  if [ -n "$child" ]; then
+    kill -TERM "$child" 2>/dev/null || true
+    wait "$child" || true
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+python3 - "$ROOT" "$@" <<'PY' &
+import contextlib
+import datetime as dt
+import hashlib
+import http.cookiejar
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+ROOT = Path(sys.argv[1])
+SNAPSHOT_ID = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}\.[0-9]{3}Z_[0-9a-f]{8}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+CHUNK_SIZE = 4 * 1024 * 1024
+RTO_LIMIT = 12 * 60 * 60
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def utc_now():
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds")
+
+
+def log(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def add_to_digest(digest, path):
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    add_to_digest(digest, path)
+    return digest.hexdigest()
+
+
+def unique_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, f"清单含重复键 {key}")
+        result[key] = value
+    return result
+
+
+def snapshot_path(root, *parts, directory=False):
+    path = root
+    for part in parts:
+        path /= part
+        require(not path.is_symlink(), f"快照路径包含符号链接 {path}")
+    require(path.is_dir() if directory else path.is_file(), f"快照路径缺失或类型错误 {path}")
+    return path
+
+
+def verify_file(path, size, checksum):
+    require(type(size) is int and size >= 0 and path.stat().st_size == size, f"字节数错误 {path}")
+    require(isinstance(checksum, str) and SHA256.fullmatch(checksum) and sha256(path) == checksum,
+            f"SHA-256 错误 {path}")
+
+
+def verify_snapshot(target, snapshot_id):
+    require(SNAPSHOT_ID.fullmatch(snapshot_id), "快照 ID 格式错误")
+    snapshot = snapshot_path(target, "snapshots", snapshot_id, directory=True)
+    manifest_path = snapshot_path(snapshot, "manifest.json")
+    with manifest_path.open(encoding="utf-8") as stream:
+        manifest = json.load(stream, object_pairs_hook=unique_keys)
+    require(isinstance(manifest, dict) and type(manifest.get("formatVersion")) is int
+            and manifest["formatVersion"] == 1 and manifest.get("snapshotId") == snapshot_id
+            and manifest.get("dbFile") == "db.sql.gz", "清单版本、快照 ID 或数据库文件名错误")
+    timestamp = manifest.get("createdAt")
+    require(isinstance(timestamp, str), "清单缺少创建时间")
+    created_at = dt.datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    require(created_at.tzinfo is not None, "清单创建时间缺少时区")
+    db_dump = snapshot_path(snapshot, "db.sql.gz")
+    verify_file(db_dump, manifest["dbBytes"], manifest["dbSha256"])
+    require(manifest["dbBytes"] > 0, "数据库压缩包为空")
+    blobs = manifest["blobs"]
+    require(isinstance(blobs, list) and type(manifest.get("blobCount")) is int
+            and manifest["blobCount"] == len(blobs), "清单块数错误")
+    verified = {}
+    for blob in blobs:
+        require(isinstance(blob, dict), "清单块条目格式错误")
+        sha = blob.get("sha256")
+        require(isinstance(sha, str) and SHA256.fullmatch(sha) and sha not in verified, "清单块哈希无效或重复")
+        path = snapshot_path(target, "blobs", sha[:2], sha)
+        verify_file(path, blob["sizeBytes"], sha)
+        verified[sha] = path
+    return manifest, db_dump, verified
+
+
+def copy_blobs(blobs, destination):
+    require(not destination.is_symlink(), "恢复数据目录不能是符号链接")
+    destination.mkdir(parents=True, exist_ok=True)
+    require(not any(destination.iterdir()), f"恢复数据目录必须为空 {destination}")
+    pool = destination / "blobs"
+    pool.mkdir()
+    for sha, source in blobs.items():
+        shard = pool / sha[:2]
+        shard.mkdir(exist_ok=True)
+        shutil.copyfile(source, shard / sha)
+
+
+def poll(label, predicate, timeout=120):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        result = predicate()
+        if result:
+            return result
+        time.sleep(1)
+    raise RuntimeError(f"等待超时 {label}")
+
+
+class Api:
+    def __init__(self, port):
+        self.base = f"http://127.0.0.1:{port}"
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        self.csrf = ""
+
+    def request(self, method, path, payload=None, headers=None):
+        headers = dict(headers or {})
+        if self.csrf and method != "GET":
+            headers["X-CSRF"] = self.csrf
+        if payload is not None and not isinstance(payload, bytes):
+            payload = json.dumps(payload).encode()
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(self.base + path, payload, headers, method=method)
+        try:
+            response = self.opener.open(request, timeout=10)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            return response.code, response.headers, response.read()
+
+    @staticmethod
+    def expect(response, expected, label):
+        code, headers, body = response
+        require(code == expected, f"{label} 预期 HTTP {expected}，实得 {code} {body[:500]!r}")
+        return headers, body
+
+    def json(self, method, path, payload=None, expected=200):
+        _, body = self.expect(self.request(method, "/api/v1" + path, payload), expected, f"{method} {path}")
+        return json.loads(body)
+
+    def login(self, username, password):
+        headers, body = self.expect(self.request("POST", "/api/v1/auth/login",
+            {"username": username, "password": password}), 200, f"{username} 登录")
+        self.csrf = headers.get("X-CSRF-Token")
+        require(self.csrf, f"{username} 登录缺少 CSRF 令牌")
+        return json.loads(body)
+
+    def upload(self, parent, filename, path):
+        upload = self.json("POST", "/uploads", {"destParentId": parent, "filename": filename,
+            "size": path.stat().st_size})["uploadId"]
+        with path.open("rb") as source:
+            for seq, chunk in enumerate(iter(lambda: source.read(CHUNK_SIZE), b"")):
+                endpoint = f"/api/v1/uploads/{upload}/chunks/{seq}"
+                self.expect(self.request("PUT", endpoint, chunk, {"Content-Type": "application/octet-stream",
+                    "X-Sha256": hashlib.sha256(chunk).hexdigest()}), 204, endpoint)
+        return self.json("POST", f"/uploads/{upload}/complete")["nodeId"]
+
+    def wait_job(self, job_id):
+        def find():
+            for job in self.json("GET", "/jobs"):
+                if job["id"] == job_id:
+                    require(job["state"] != "DEAD", f"{job['type']} 失败 {job['error']}")
+                    return job if job["state"] == "SUCCESS" else None
+        return poll(f"任务 {job_id}", find)["result"]
+
+    def thumbnail(self, asset):
+        return self.request("GET", f"/api/v1/media/assets/{asset}/thumb?size=256")
+
+
+def java_home():
+    bundled = ROOT / ".tools/jdk-21.0.12.1+1/Contents/Home/bin/java"
+    candidates = [Path(os.environ["JAVA_HOME"]) / "bin/java"] if os.environ.get("JAVA_HOME") else []
+    candidates.extend([bundled, Path(shutil.which("java") or "/nonexistent")])
+    for java in candidates:
+        if java.is_file():
+            version = subprocess.run([str(java), "-version"], capture_output=True, text=True)
+            if re.search(r'version "21(?:\.|")', version.stderr):
+                return java.resolve().parent.parent
+    raise RuntimeError("需要 JDK 21，请设置 JAVA_HOME")
+
+
+class Drill:
+    def __init__(self):
+        self.report = {"startedAt": utc_now(), "status": "FAIL", "snapshotId": None,
+            "rtoLimitSeconds": RTO_LIMIT, "rtoSeconds": None, "rtoWithin12h": None,
+            "phaseSeconds": {}, "assertions": []}
+        self.keep = os.environ.get("PNAS_DRILL_KEEP") == "1"
+        self.work = None
+        self.processes = {}
+        self.databases = []
+        self.stage = "环境准备"
+
+    @contextlib.contextmanager
+    def phase(self, label, timed_key=None):
+        self.stage = label
+        log(f"== {label} ==")
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            if timed_key:
+                self.report["phaseSeconds"][timed_key] = round(time.monotonic() - start, 3)
+
+    def passed(self, label):
+        self.report["assertions"].append({"name": label, "status": "PASS"})
+        log(f"PASS {label}")
+
+    def check(self, condition, label):
+        if not condition:
+            self.report["assertions"].append({"name": label, "status": "FAIL"})
+            raise RuntimeError(label)
+        self.passed(label)
+
+    def docker(self, *args):
+        return ["docker", "exec", *args]
+
+    def psql(self, database, *args):
+        return self.docker("-i", "--env", "PGPASSWORD", self.container, "psql", "-X", "-qAt",
+            "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", self.db_user, "-d", database, *args)
+
+    def sql(self, database, query):
+        return subprocess.check_output(self.psql(database, "-c", query), env=self.db_env, text=True).strip()
+
+    def create_database(self, database):
+        # 创建和登记由同一次临界操作完成。中断后只清理由本轮成功创建的库。
+        with register_resource():
+            self.sql("postgres", f'CREATE DATABASE "{database}" TEMPLATE template0')
+            self.databases.append(database)
+
+    def prepare(self):
+        with register_resource():
+            self.work = Path(tempfile.mkdtemp(prefix="pnas-restore-drill-")).resolve()
+        self.target = self.work / "outbound"
+        self.java = java_home() / "bin/java"
+        self.container = os.environ.get("PNAS_DRILL_DB_CONTAINER", "pnas-acc-db")
+        self.src_port = int(os.environ.get("PNAS_DRILL_SRC_PORT", "8094"))
+        self.dst_port = int(os.environ.get("PNAS_DRILL_DST_PORT", "8095"))
+        require(self.src_port != self.dst_port, "源和恢复端口必须不同")
+        for port in (self.src_port, self.dst_port):
+            require(0 < port <= 65535, "演练端口超出范围")
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", port))
+        ports = subprocess.check_output(["docker", "port", self.container, "5432/tcp"], text=True)
+        mapping = re.search(r"(?m)^(?:0\.0\.0\.0|127\.0\.0\.1):([0-9]+)$", ports)
+        require(mapping, "容器必须把 PostgreSQL 5432 映射到本机 IPv4 端口")
+        self.db_port = int(mapping[1])
+        self.db_user, self.db_password = subprocess.check_output(self.docker(self.container, "sh", "-c",
+            'printf "%s\n%s" "${POSTGRES_USER:-postgres}" "${POSTGRES_PASSWORD:-}"'), text=True).split("\n", 1)
+        self.db_env = {**os.environ, "PGPASSWORD": self.db_password}
+        suffix = secrets.token_hex(5)
+        self.src_db = f"pnas_drill_src_{suffix}"
+        self.dst_db = f"pnas_drill_dst_{suffix}"
+        self.admin_password = secrets.token_hex(16)
+        self.member_password = secrets.token_hex(16)
+        self.report["environment"] = {"postgresContainer": self.container,
+            "postgresVersion": self.sql("postgres", "SHOW server_version"),
+            "postgresMappedPort": self.db_port, "sourceDatabase": self.src_db,
+            "restoredDatabase": self.dst_db, "sourcePort": self.src_port, "restoredPort": self.dst_port,
+            "pgDumpBinding": "PNAS_BACKUP_PGDUMPCOMMAND_<index>", "java": "21"}
+        env = {**os.environ, "JAVA_HOME": str(self.java.parent.parent)}
+        maven = ["mvn"]
+        if (ROOT / ".tools/maven-settings.xml").is_file():
+            maven += ["-o", "-s", "../.tools/maven-settings.xml"]
+        with (self.work / "package.log").open("w") as log_file:
+            subprocess.run(maven + ["-pl", "pnas-server", "-am", "package", "-DskipTests"],
+                cwd=ROOT / "backend", env=env, stdout=log_file, stderr=subprocess.STDOUT, check=True)
+        self.jar = self.work / "pnas-server.jar"
+        shutil.copyfile(ROOT / "backend/pnas-server/target/pnas-server-0.1.0-SNAPSHOT.jar", self.jar)
+
+    def start(self, role, database, port):
+        # 仅加载 jar 自带配置并剥离外部运行时覆盖，数据和 HTTP 都限定在演练环境。
+        env = {key: value for key, value in os.environ.items()
+            if not key.startswith(("PNAS_", "SPRING_", "SERVER_", "MANAGEMENT_"))
+            and key not in ("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS")}
+        env.update(PNAS_DB_URL=f"jdbc:postgresql://127.0.0.1:{self.db_port}/{database}",
+            PNAS_DB_USER=self.db_user, PNAS_DB_PASSWORD=self.db_password,
+            PNAS_DATA_DIR=str(self.work / f"{role}-data"), PNAS_REQUIRE_TLS="false",
+            PNAS_BOOTSTRAP_ADMIN_USERNAME="admin",
+            PNAS_BOOTSTRAP_ADMIN_PASSWORD=self.admin_password if role == "src" else "")
+        pg_dump = ["docker", "exec", self.container, "pg_dump", "-h", "127.0.0.1", "-p", "5432"]
+        env.update({f"PNAS_BACKUP_PGDUMPCOMMAND_{i}": arg for i, arg in enumerate(pg_dump)})
+        with register_resource(), (self.work / f"{role}.log").open("w") as log_file:
+            process = subprocess.Popen([str(self.java), "-jar", str(self.jar),
+                "--spring.config.location=classpath:/application.yml", "--server.address=127.0.0.1",
+                f"--server.port={port}", "--pnas.jobs.scheduler-enabled=true", "--pnas.jobs.interval-ms=1000"],
+                env=env, cwd=self.work, stdout=log_file, stderr=subprocess.STDOUT, start_new_session=True)
+            self.processes[role] = process
+        api = Api(port)
+
+        def healthy():
+            require(process.poll() is None, f"{role} 实例提前退出，退出码 {process.returncode}")
+            try:
+                if api.request("GET", "/actuator/health")[0] != 200:
+                    return False
+            except urllib.error.URLError:
+                return False
+            # Tomcat 可在引导管理员的 CommandLineRunner 提交事务前响应健康请求。
+            return role != "src" or self.sql(database, "SELECT EXISTS (SELECT FROM users WHERE username = 'admin')") == "t"
+        poll(f"{role} 实例健康检查", healthy)
+        return api
+
+    def stop(self, role):
+        process = self.processes.get(role)
+        if process is None:
+            return
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        self.processes.pop(role)
+
+    def seed(self, admin):
+        admin.login("admin", self.admin_password)
+        member_data = admin.json("POST", "/users", {"username": "drill-member",
+            "displayName": "Restore drill member", "password": self.member_password})
+        require(member_data["role"] == "MEMBER", "演练账号必须是普通成员")
+        member = Api(self.src_port)
+        member.login("drill-member", self.member_password)
+        admin_dir = admin.json("POST", "/nodes", {"name": "drill-private"})["id"]
+        member_dir = member.json("POST", "/nodes", {"name": "drill-member-files"})["id"]
+
+        generator = self.work / "Gen.java"
+        generator.write_text("""
+import java.awt.image.BufferedImage;
+import java.io.File;
+import javax.imageio.ImageIO;
+
+class Gen {
+    public static void main(String[] args) throws Exception {
+        var image = new BufferedImage(640, 480, BufferedImage.TYPE_INT_RGB);
+        image.setRGB(100, 100, 0xffffff);
+        if (!ImageIO.write(image, "jpeg", new File(args[0]))) {
+            throw new IllegalStateException("JPEG writer unavailable");
+        }
+    }
+}
+""", encoding="utf-8")
+        photo, big, first, second = (self.work / name for name in ("photo.jpg", "big.bin", "v1.txt", "v2.txt"))
+        subprocess.run([str(self.java), "-Djava.awt.headless=true", str(generator), str(photo)], check=True)
+        big.write_bytes(os.urandom(CHUNK_SIZE + 256 * 1024))
+        first.write_bytes(b"PNAS restore drill: version 1\n")
+        second.write_bytes(b"PNAS restore drill: version 2\n")
+        self.samples = {path.name: sha256(path) for path in (big, photo, first, second)}
+        self.big = admin.upload(admin_dir, "big.bin", big)
+        self.photo = admin.upload(admin_dir, "photo.jpg", photo)
+        self.versioned = member.upload(member_dir, "versions.txt", first)
+        self.check(self.versioned == member.upload(member_dir, "versions.txt", second),
+            "覆盖上传保留同一文件节点")
+        self.report["sampleSha256"] = self.samples
+
+        def source_thumbnail():
+            for asset in admin.json("GET", "/media/timeline?limit=20"):
+                if asset["nodeId"] == self.photo and admin.thumbnail(asset["assetId"])[0] == 200:
+                    return asset["assetId"]
+        self.asset = poll("源 JPEG 缩略图", source_thumbnail)
+
+    def backup(self, admin):
+        target = admin.json("POST", "/backup/outbound/targets", {"name": "drill-outbound",
+            "kind": "LOCAL_DIR", "path": str(self.target), "enabled": True, "intervalHours": 24})
+        self.target_id = target["id"]
+        base = f"/backup/outbound/targets/{self.target_id}"
+        job = admin.json("POST", base + "/run", expected=202)["jobId"]
+        result = admin.wait_job(job)
+        runs = admin.json("GET", base + "/runs")
+        run = next(item for item in runs if item["id"] == result["runId"])
+        self.check(run["status"] == "SUCCESS" and run["triggerMode"] == "MANUAL"
+            and run["snapshotId"] == result["snapshotId"], "手动出站备份成功并发布快照")
+        self.report["snapshotId"] = run["snapshotId"]
+
+    def restore_db(self, dump):
+        self.create_database(self.dst_db)
+        with subprocess.Popen(["gzip", "-dc", str(dump)], stdout=subprocess.PIPE) as gzip:
+            try:
+                subprocess.run(self.psql(self.dst_db, "--single-transaction", "-f", "-"),
+                    stdin=gzip.stdout, stdout=sys.stderr, env=self.db_env, check=True)
+            finally:
+                gzip.stdout.close()
+            require(gzip.wait() == 0, "数据库压缩包解压失败")
+        self.passed("空库整库导入成功（ON_ERROR_STOP）")
+
+    def quarantine(self):
+        self.sql(self.dst_db, """BEGIN;
+            UPDATE outbound_backup_targets SET enabled = false WHERE enabled;
+            UPDATE jobs SET state = 'DEAD', finished_at = now(), error = '历史任务已在恢复演练中终止'
+                WHERE state IN ('QUEUED', 'RUNNING', 'FAILED');
+            COMMIT;""")
+        self.check(self.sql(self.dst_db, "SELECT count(*) FROM outbound_backup_targets WHERE enabled") == "0"
+            and self.sql(self.dst_db, "SELECT count(*) FROM jobs WHERE state IN ('QUEUED','RUNNING','FAILED')") == "0",
+            "启动前已停用原出站目标并终止待执行的历史任务")
+        self.check(int(self.sql(self.dst_db, "SELECT count(*) FROM audit_events WHERE action = 'USER_CREATE'")) >= 1,
+            "还原库保留源审计事件")
+        audit = subprocess.run(self.psql(self.dst_db, "-c",
+            "BEGIN; DELETE FROM audit_events WHERE action = 'USER_CREATE'; ROLLBACK;"),
+            env=self.db_env, capture_output=True, text=True)
+        self.check(audit.returncode != 0 and "audit_events is append-only" in audit.stderr,
+            "恢复后审计不可变触发器仍拒绝删除")
+
+    def accept(self, admin, blob_count):
+        member = Api(self.dst_port)
+        admin.login("admin", self.admin_password)
+        self.passed("恢复后原管理员登录")
+        member.login("drill-member", self.member_password)
+        self.passed("恢复后原普通成员登录")
+        restored_targets = admin.json("GET", "/backup/outbound/targets")
+        self.check(len(restored_targets) == 1 and restored_targets[0]["id"] == self.target_id
+            and restored_targets[0]["enabled"] is False, "恢复实例仍保留停用的出站目标")
+        private_endpoint = f"/api/v1/nodes/{self.big}/content"
+        self.check(member.request("GET", private_endpoint)[0] == 403, "成员读取管理员私有文件返回 403")
+        for api, node, name in ((admin, self.big, "big.bin"), (admin, self.photo, "photo.jpg"),
+                                (member, self.versioned, "v2.txt")):
+            _, contents = api.expect(api.request("GET", f"/api/v1/nodes/{node}/content"), 200, name)
+            self.check(hashlib.sha256(contents).hexdigest() == self.samples[name], f"{name} 下载 SHA-256 一致")
+        versions = member.json("GET", f"/nodes/{self.versioned}/versions")
+        self.check(sorted(v["versionNo"] for v in versions) == [1, 2], "覆盖文件保留两个版本")
+        node_id = uuid.UUID(self.versioned)
+        hashes = self.sql(self.dst_db, f"""SELECT c.blob_hash FROM version_chunks c
+            JOIN file_versions v ON v.id = c.version_id
+            WHERE v.node_id = '{node_id}' AND v.version_no = 1 ORDER BY c.seq""").splitlines()
+        digest = hashlib.sha256()
+        for sha in hashes:
+            require(SHA256.fullmatch(sha), "历史版本块哈希无效")
+            add_to_digest(digest, self.work / "dst-data" / "blobs" / sha[:2] / sha)
+        self.check(bool(hashes) and digest.hexdigest() == self.samples["v1.txt"], "重组历史版本 SHA-256 一致")
+
+        def enqueue_scrub():
+            response = admin.request("POST", "/api/v1/backup/scrub/run")
+            if response[0] == 409:
+                return None  # 首次启动的周期巡检可能正在运行。
+            _, body = admin.expect(response, 202, "启动恢复后巡检")
+            return json.loads(body)["jobId"]
+
+        result = admin.wait_job(poll("手动巡检入队", enqueue_scrub))
+        run = next(item for item in admin.json("GET", "/backup/scrub/runs") if item["id"] == result["runId"])
+        self.report["scrub"] = {key: run[key]
+            for key in ("status", "blobsChecked", "blobsMissing", "blobsCorrupted")}
+        self.check(run["status"] == "SUCCESS" and run["blobsMissing"] == run["blobsCorrupted"] == 0
+            and run["blobsChecked"] == blob_count, "巡检成功，全部块已检查且无缺失或损坏")
+        derived = self.work / "dst-data" / "derived"
+        self.check(not any(path.is_file() for path in derived.rglob("*")),
+            "恢复目录尚无源缩略图缓存")
+        reindex = admin.json("POST", "/media/reindex", expected=202)["jobId"]
+        result = admin.wait_job(reindex)
+        self.check(result["scanned"] >= 1 and result["failed"] == 0, "媒体索引重建任务成功")
+
+        def rebuilt_thumbnail():
+            if not any(derived.rglob("*-256.jpg")):
+                return False
+            response = admin.thumbnail(self.asset)
+            if response[0] == 404:
+                return False
+            headers, contents = admin.expect(response, 200, "恢复后 JPEG 缩略图")
+            require(headers.get_content_type() == "image/jpeg" and contents.startswith(b"\xff\xd8"),
+                    "恢复后缩略图必须为 JPEG")
+            return True
+
+        poll("重建 JPEG 缩略图", rebuilt_thumbnail)
+        self.passed("JPEG 缩略图重建后返回 200 image/jpeg")
+
+    def run(self):
+        with self.phase("1. 打包与启动源实例"):
+            self.prepare()
+            self.create_database(self.src_db)
+            admin = self.start("src", self.src_db, self.src_port)
+        with self.phase("2. 上传样本、出站备份、停止源实例"):
+            self.seed(admin)
+            self.backup(admin)
+            self.stop("src")
+        rto_start = time.monotonic()
+        self.report["recoveryStartedAt"] = utc_now()
+        with self.phase("3a. 校验快照", "verify"):
+            manifest, dump, blobs = verify_snapshot(self.target, self.report["snapshotId"])
+            self.report.update(snapshotCreatedAt=manifest["createdAt"], dbBytes=manifest["dbBytes"],
+                blobsVerified=len(blobs), blobBytes=sum(blob["sizeBytes"] for blob in manifest["blobs"]))
+            self.check(len(blobs) >= 5, "校验数据库压缩包与全部样本块")
+        with self.phase("3b. 恢复文件块", "copyBlobs"):
+            copy_blobs(blobs, self.work / "dst-data")
+            self.passed("复制全部文件块到空数据目录")
+        with self.phase("3c. 导入数据库", "importDatabase"):
+            self.restore_db(dump)
+        with self.phase("4. 安全隔离、启动与验收", "startAndValidate"):
+            self.quarantine()
+            self.accept(self.start("dst", self.dst_db, self.dst_port), len(blobs))
+        elapsed = time.monotonic() - rto_start
+        self.report.update(rtoSeconds=round(elapsed, 3), rtoWithin12h=elapsed <= RTO_LIMIT)
+        self.check(self.report["rtoWithin12h"], "RTO ≤ 12 小时")
+
+    def cleanup(self):
+        errors = []
+        for side in list(self.processes):
+            try:
+                self.stop(side)
+            except Exception as error:
+                errors.append(str(error))
+        if self.keep and self.work:
+            log(f"保留现场 {self.work}，临时库 {', '.join(self.databases)}")
+            self.report["retainedDirectory"] = str(self.work)
+            return errors
+        for database in reversed(self.databases):
+            try:
+                self.sql("postgres", f'DROP DATABASE "{database}" WITH (FORCE)')
+            except Exception as error:
+                errors.append(f"未能清理 {database}: {error}")
+        if self.work:
+            try:
+                shutil.rmtree(self.work)
+            except OSError as error:
+                errors.append(str(error))
+        return errors
+
+    def finish(self):
+        global critical
+        status = 0
+        try:
+            self.run()
+        except Exception as error:
+            status = 1
+            self.report.update(failedStage=self.stage, error=str(error))
+            if not self.report["assertions"] or self.report["assertions"][-1]["status"] != "FAIL":
+                self.report["assertions"].append({"name": self.stage, "status": "FAIL"})
+            log(f"FAIL {self.stage} — {error}")
+            if self.work is not None:
+                for filename in ("package.log", "src.log", "dst.log"):
+                    path = self.work / filename
+                    if path.is_file():
+                        log(f"--- {filename} ---")
+                        log("\n".join(path.read_text(errors="replace").splitlines()[-18:]))
+        finally:
+            critical = True
+            errors = self.cleanup()
+        if interrupted and status == 0:
+            status = 1
+            self.report["assertions"].append({"name": "演练收到停止信号", "status": "FAIL"})
+        if errors:
+            status = 1
+            self.report["cleanupErrors"] = errors
+            self.report["assertions"].append({"name": "清理演练资源", "status": "FAIL"})
+            log("\n".join(errors))
+        report_path = os.environ.get("PNAS_DRILL_REPORT_PATH")
+        self.report["finishedAt"] = utc_now()
+        if report_path:
+            try:
+                Path(report_path).write_text(self.format_report(status), encoding="utf-8")
+            except OSError as error:
+                status = 1
+                self.report["reportWriteError"] = str(error)
+                self.report["assertions"].append({"name": "写入演练报告", "status": "FAIL"})
+                log(str(error))
+        print(self.format_report(status), end="")
+        return status
+
+    def format_report(self, status):
+        self.report["status"] = "PASS" if status == 0 else "FAIL"
+        self.report["summary"] = {label: sum(item["status"] == label for item in self.report["assertions"])
+            for label in ("PASS", "FAIL")}
+        return json.dumps(self.report, ensure_ascii=False, indent=2) + "\n"
+
+
+critical = False
+interrupted = False
+
+
+@contextlib.contextmanager
+def register_resource():
+    global critical
+    critical = True
+    try:
+        yield
+    finally:
+        critical = False
+    if interrupted:
+        raise InterruptedError("演练收到停止信号")
+
+
+def interrupt(_signum, _frame):
+    global interrupted
+    if not interrupted:
+        interrupted = True
+        if not critical:
+            raise InterruptedError("演练收到停止信号")
+
+
+if __name__ == "__main__":
+    if sys.version_info < (3, 11):
+        sys.exit("需要 Python 3.11+")
+    args = sys.argv[2:]
+    if not args:
+        signal.signal(signal.SIGINT, interrupt)
+        signal.signal(signal.SIGTERM, interrupt)
+        sys.exit(Drill().finish())
+    if len(args) == 4 and args[0] == "--restore-blobs":
+        target, snapshot_id, destination = Path(args[1]), args[2], Path(args[3])
+        try:
+            require(not destination.resolve().is_relative_to(target.resolve()), "恢复数据目录必须独立于备份目标")
+            manifest, _, blobs = verify_snapshot(target, snapshot_id)
+            copy_blobs(blobs, destination)
+            print(f"{snapshot_id}：已校验 {manifest['dbBytes']} 字节数据库压缩包，已校验并恢复 {len(blobs)} 个块")
+        except (OSError, KeyError, ValueError, RuntimeError) as error:
+            log(str(error))
+            sys.exit(1)
+    else:
+        log("用法：restore-drill.sh [--restore-blobs <出站目标> <快照 ID> <空数据目录>]")
+        sys.exit(2)
+PY
+child=$!
+status=0
+wait "$child" || status=$?
+child=
+exit "$status"

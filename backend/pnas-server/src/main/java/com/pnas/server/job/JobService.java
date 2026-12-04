@@ -19,8 +19,8 @@ import java.util.UUID;
 /**
  * DB 任务队列(ADR-09)。调度器周期性调用 {@link #runDue()};测试用 {@link #claimAndRunAllNow()} 同步执行。
  *
- * <p>领取与执行**不再包一层大事务**:每个任务的终态由单次 {@code jobs.save} 通过仓库自身事务落库,
- * 避免长任务长时间持有连接(M2 任务均为短任务;失败重试与死信由 {@code markFailed} 决定)。</p>
+ * <p>worker 先以独立事务领取任务，提交 RUNNING 后执行，最后由仓库落库终态。
+ * 失败后的重试与死信由 {@code markFailed} 决定。</p>
  */
 @Service
 public class JobService {
@@ -64,8 +64,12 @@ public class JobService {
             List.of(Job.QUEUED, Job.FAILED), Instant.now());
         int executed = 0;
         for (Job job : due) {
-            execute(job);
-            executed++;
+            Instant now = Instant.now();
+            if (jobs.claimDue(job.getId(), job.getAttempt(), now) == 1) {
+                job.markRunning(now);
+                execute(job);
+                executed++;
+            }
         }
         return executed;
     }
@@ -80,6 +84,7 @@ public class JobService {
     public void forceRun(UUID id) {
         Job job = require(id);
         job.setNextRunAt(Instant.now());
+        job.markRunning(Instant.now());
         jobs.save(job);
         execute(job);
     }
@@ -119,6 +124,16 @@ public class JobService {
             : jobs.findByStateOrderByNextRunAtAsc(state.toUpperCase());
     }
 
+    @Transactional(readOnly = true)
+    public boolean hasQueuedOrRunning(String type, String payloadKey, String value) {
+        return jobs.hasQueuedOrRunning(type, payloadKey, value);
+    }
+
+    @Transactional(readOnly = true)
+    public boolean hasQueuedOrRunning(String type) {
+        return jobs.existsByTypeAndStateIn(type, List.of(Job.QUEUED, Job.RUNNING));
+    }
+
     private void execute(Job job) {
         JobHandler handler = handlers.get(job.getType());
         if (handler == null) {
@@ -126,7 +141,6 @@ public class JobService {
             jobs.save(job);
             return;
         }
-        job.markRunning(Instant.now());
         try {
             Map<String, Object> result = handler.run(job);
             job.markSuccess(result, Instant.now());

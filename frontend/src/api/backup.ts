@@ -60,3 +60,92 @@ export async function revokeDevice(id: string): Promise<void> {
 export async function listRuns(limit = 50): Promise<RunDto[]> {
   return (await http.get<RunDto[]>('/backup/runs', { params: { limit } })).data
 }
+
+export type OutboundRunStatus = 'RUNNING' | 'SUCCESS' | 'FAILED'
+export type ScrubRunStatus = OutboundRunStatus | 'CORRUPTED'
+
+export interface OutboundRunDto {
+  id: string
+  targetId: string
+  triggerMode: 'MANUAL' | 'SCHEDULED'
+  status: OutboundRunStatus
+  snapshotId: string | null
+  startedAt: string
+  finishedAt: string | null
+  dbBytes: number
+  blobsTotal: number
+  blobsCopied: number
+  blobsSkipped: number
+  bytesCopied: number
+  prunedSnapshots: number
+  error: string | null
+}
+
+export interface OutboundTargetDto {
+  id: string
+  name: string
+  kind: 'LOCAL_DIR'
+  path: string
+  retentionCount: number
+  intervalHours: number
+  enabled: boolean
+  lastRunAt: string | null
+  createdAt: string
+  updatedAt: string
+  lastRun: OutboundRunDto | null
+}
+
+export interface OutboundTargetInput {
+  name?: string | null
+  kind?: 'LOCAL_DIR' | null
+  path?: string | null
+  retentionCount?: number | null
+  intervalHours?: number | null
+  enabled?: boolean | null
+}
+
+export interface ScrubRunDto {
+  id: string
+  status: ScrubRunStatus
+  startedAt: string
+  finishedAt: string | null
+  blobsChecked: number
+  blobsMissing: number
+  blobsCorrupted: number
+  detail: Record<string, unknown>
+  error: string | null
+}
+
+const outboundTargetsPath = '/backup/outbound/targets'
+
+export async function listOutboundTargets(): Promise<OutboundTargetDto[]> {
+  return (await http.get<OutboundTargetDto[]>(outboundTargetsPath)).data
+}
+
+export async function createOutboundTarget(input: OutboundTargetInput): Promise<OutboundTargetDto> {
+  return (await http.post<OutboundTargetDto>(outboundTargetsPath, input)).data
+}
+
+export async function updateOutboundTarget(id: string, input: OutboundTargetInput): Promise<OutboundTargetDto> {
+  return (await http.patch<OutboundTargetDto>(`${outboundTargetsPath}/${id}`, input)).data
+}
+
+export async function deleteOutboundTarget(id: string): Promise<void> {
+  await http.delete(`${outboundTargetsPath}/${id}`)
+}
+
+export async function triggerOutboundRun(id: string): Promise<{ jobId: string }> {
+  return (await http.post<{ jobId: string }>(`${outboundTargetsPath}/${id}/run`)).data
+}
+
+export async function listOutboundRuns(id: string, limit?: number): Promise<OutboundRunDto[]> {
+  return (await http.get<OutboundRunDto[]>(`${outboundTargetsPath}/${id}/runs`, { params: { limit } })).data
+}
+
+export async function triggerScrubRun(): Promise<{ jobId: string }> {
+  return (await http.post<{ jobId: string }>('/backup/scrub/run')).data
+}
+
+export async function listScrubRuns(limit?: number): Promise<ScrubRunDto[]> {
+  return (await http.get<ScrubRunDto[]>('/backup/scrub/runs', { params: { limit } })).data
+}
