@@ -1,7 +1,9 @@
 package com.pnas.server.files;
 
 import com.pnas.server.files.domain.Node;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -12,6 +14,10 @@ import java.util.UUID;
 
 public interface NodeRepository extends JpaRepository<Node, UUID> {
     Optional<Node> findByParentIdAndNameAndTrashedAtIsNull(UUID parentId, String name);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select n from Node n where n.id = :id")
+    Optional<Node> findByIdForUpdate(@Param("id") UUID id);
 
     /**
      * 备份根并发首建:原子插入目录,已存在(未删除)则什么都不做。

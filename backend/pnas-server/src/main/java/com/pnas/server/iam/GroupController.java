@@ -1,10 +1,12 @@
 package com.pnas.server.iam;
 
 import com.pnas.common.error.ErrorCode;
+import com.pnas.server.audit.AuditService;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.common.error.BusinessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -17,9 +19,11 @@ import java.util.UUID;
 public class GroupController {
 
     private final GroupService groups;
+    private final AuditService audit;
 
-    public GroupController(GroupService groups) {
+    public GroupController(GroupService groups, AuditService audit) {
         this.groups = groups;
+        this.audit = audit;
     }
 
     public record CreateGroup(String name) {}
@@ -31,13 +35,17 @@ public class GroupController {
     }
 
     @PostMapping
+    @Transactional
     public GroupService.GroupDto create(@AuthenticationPrincipal SessionPrincipal me,
                                         @RequestBody CreateGroup req) {
         requireAdmin(me);
-        return groups.create(req.name());
+        var group = groups.create(req.name());
+        audit.record(me.userId(), "GROUP_CREATE", "GROUP", group.id().toString(), Map.of("name", group.name()));
+        return group;
     }
 
     @PostMapping("/{id}/members")
+    @Transactional
     public GroupService.GroupDto addMember(@AuthenticationPrincipal SessionPrincipal me,
                                            @PathVariable UUID id,
                                            @RequestBody Map<String, UUID> body) {
@@ -46,30 +54,40 @@ public class GroupController {
         if (userId == null) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "缺少 userId");
         }
-        return groups.addMember(id, userId);
+        var group = groups.addMember(id, userId);
+        audit.record(me.userId(), "GROUP_MEMBER_ADD", "GROUP", id.toString(), Map.of("userId", userId.toString()));
+        return group;
     }
 
     @PatchMapping("/{id}")
+    @Transactional
     public GroupService.GroupDto rename(@AuthenticationPrincipal SessionPrincipal me,
                                         @PathVariable UUID id,
                                         @RequestBody CreateGroup req) {
         requireAdmin(me);
-        return groups.rename(id, req.name());
+        var group = groups.rename(id, req.name());
+        audit.record(me.userId(), "GROUP_RENAME", "GROUP", id.toString(), Map.of("name", group.name()));
+        return group;
     }
 
     @DeleteMapping("/{id}")
+    @Transactional
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void delete(@AuthenticationPrincipal SessionPrincipal me, @PathVariable UUID id) {
         requireAdmin(me);
         groups.delete(id);
+        audit.record(me.userId(), "GROUP_DELETE", "GROUP", id.toString(), Map.of());
     }
 
     @DeleteMapping("/{id}/members/{userId}")
+    @Transactional
     public GroupService.GroupDto removeMember(@AuthenticationPrincipal SessionPrincipal me,
                                               @PathVariable UUID id,
                                               @PathVariable UUID userId) {
         requireAdmin(me);
-        return groups.removeMember(id, userId);
+        var group = groups.removeMember(id, userId);
+        audit.record(me.userId(), "GROUP_MEMBER_REMOVE", "GROUP", id.toString(), Map.of("userId", userId.toString()));
+        return group;
     }
 
     private void requireAdmin(SessionPrincipal me) {

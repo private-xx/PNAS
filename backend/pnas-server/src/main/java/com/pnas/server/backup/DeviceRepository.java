@@ -1,7 +1,9 @@
 package com.pnas.server.backup;
 
 import com.pnas.server.backup.domain.Device;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -16,6 +18,9 @@ public interface DeviceRepository extends JpaRepository<Device, UUID> {
     Optional<Device> findByPatHashAndRevokedAtIsNull(String patHash);
     List<Device> findByUserIdOrderByCreatedAtDesc(UUID userId);
     Optional<Device> findByIdAndUserId(UUID id, UUID userId);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    Optional<Device> findForUpdateByIdAndUserId(UUID id, UUID userId);
 
     /**
      * 定向刷新 lastSeenAt:仅当设备未吊销且 lastSeenAt 为空或早于 {@code cutoff} 时更新。

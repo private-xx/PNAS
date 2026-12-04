@@ -1,6 +1,7 @@
 package com.pnas.server.iam;
 
 import com.pnas.common.error.ErrorCode;
+import com.pnas.server.audit.AuditService;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.files.NodeRepository;
@@ -40,13 +41,15 @@ public class AclService {
     private final NodeRepository nodes;
     private final GroupRepository groups;
     private final UserRepository users;
+    private final AuditService audit;
 
     public AclService(AclRepository acls, NodeRepository nodes,
-                      GroupRepository groups, UserRepository users) {
+                      GroupRepository groups, UserRepository users, AuditService audit) {
         this.acls = acls;
         this.nodes = nodes;
         this.groups = groups;
         this.users = users;
+        this.audit = audit;
     }
 
     @Transactional(readOnly = true)
@@ -144,6 +147,7 @@ public class AclService {
                 dto.perms(), dto.inherit() == null || dto.inherit()));
         }
         acls.saveAll(toSave);
+        audit.record(me.userId(), "ACL_UPDATE", "NODE", nodeId.toString(), Map.of("entryCount", toSave.size()));
         return listAcl(me, nodeId);
     }
 

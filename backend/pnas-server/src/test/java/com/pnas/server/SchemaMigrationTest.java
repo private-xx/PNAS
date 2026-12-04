@@ -1,10 +1,14 @@
 package com.pnas.server;
 
+import java.util.UUID;
+
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class SchemaMigrationTest extends AbstractIntegrationTest {
 
@@ -65,5 +69,41 @@ class SchemaMigrationTest extends AbstractIntegrationTest {
             """, String.class);
         assertThat(indexes).containsExactlyInAnyOrder(
             "ix_file_versions_manifest_sha", "ix_nodes_parent_active");
+    }
+
+    @Test
+    void auditEventsHasExpectedColumnsAndIndexes() {
+        var columns = jdbc.queryForList("""
+            select column_name from information_schema.columns
+            where table_schema = 'public' and table_name = 'audit_events'
+            """, String.class);
+        assertThat(columns).containsExactlyInAnyOrder(
+            "id", "at", "actor_id", "action", "resource_type", "resource_id", "ip", "detail");
+
+        var indexes = jdbc.queryForList("""
+            select indexdef from pg_indexes
+            where schemaname = 'public' and tablename = 'audit_events'
+            """, String.class);
+        assertThat(indexes).anyMatch(i -> i.contains("ix_audit_events_at")
+            && i.endsWith("(at DESC, id DESC)"));
+        assertThat(indexes).anyMatch(i -> i.contains("ix_audit_events_actor_at")
+            && i.endsWith("(actor_id, at DESC, id DESC)"));
+        assertThat(indexes).anyMatch(i -> i.contains("ix_audit_events_action_at")
+            && i.endsWith("(action, at DESC, id DESC)"));
+    }
+
+    @Test
+    void auditEventsRejectsUpdatesAndDeletes() {
+        UUID id = jdbc.queryForObject("""
+            insert into audit_events (action, resource_type) values ('MIGRATION_TEST', 'TEST')
+            returning id
+            """, UUID.class);
+
+        assertThatThrownBy(() -> jdbc.update("update audit_events set detail = '{}' where id = ?", id))
+            .isInstanceOf(DataAccessException.class)
+            .hasMessageContaining("audit_events is append-only");
+        assertThatThrownBy(() -> jdbc.update("delete from audit_events where id = ?", id))
+            .isInstanceOf(DataAccessException.class)
+            .hasMessageContaining("audit_events is append-only");
     }
 }

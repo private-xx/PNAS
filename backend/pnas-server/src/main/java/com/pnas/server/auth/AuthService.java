@@ -1,6 +1,7 @@
 package com.pnas.server.auth;
 
 import com.pnas.common.error.ErrorCode;
+import com.pnas.server.audit.AuditService;
 import com.pnas.server.auth.domain.ServerSession;
 import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.iam.UserRepository;
@@ -16,6 +17,7 @@ import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HexFormat;
+import java.util.Map;
 import java.util.UUID;
 
 /** 会话生命周期:登录(创建会话)、登出(吊销)。CSRF 强校验由 {@code CsrfGuardFilter} 统一负责。 */
@@ -28,6 +30,7 @@ public class AuthService {
     private final UserRepository users;
     private final ServerSessionRepository sessions;
     private final PasswordEncoder encoder;
+    private final AuditService audit;
     private final SecureRandom random = new SecureRandom();
     /** 用户名 → 连续失败计数与锁定截止(内存实现;单机 M2,M5 加固时改为持久化 + IP 维度)。 */
     private final java.util.concurrent.ConcurrentHashMap<String, Attempt> attempts =
@@ -37,10 +40,12 @@ public class AuthService {
 
     private record Attempt(int failures, Instant lockedUntil) {}
 
-    public AuthService(UserRepository users, ServerSessionRepository sessions, PasswordEncoder encoder) {
+    public AuthService(UserRepository users, ServerSessionRepository sessions, PasswordEncoder encoder,
+                       AuditService audit) {
         this.users = users;
         this.sessions = sessions;
         this.encoder = encoder;
+        this.audit = audit;
         this.timingGuardHash = encoder.encode("timing-guard-not-a-real-password");
     }
 
@@ -48,16 +53,18 @@ public class AuthService {
     public String createSession(String username, String rawPassword) {
         String name = username == null ? "" : username.trim();
         Attempt attempt = attempts.get(name);
+        User u = users.findByUsername(name).orElse(null);
         if (attempt != null && attempt.lockedUntil() != null
             && attempt.lockedUntil().isAfter(Instant.now())) {
+            auditLoginFailure(u, name, "ACCOUNT_LOCKED");
             throw new BusinessException(ErrorCode.ACCOUNT_LOCKED, HttpStatus.TOO_MANY_REQUESTS,
                 "登录失败次数过多,请在 " + LOCK_TIME.toMinutes() + " 分钟后重试");
         }
-        User u = users.findByUsername(name).orElse(null);
         boolean ok = encoder.matches(rawPassword == null ? "" : rawPassword,
             u != null ? u.getPasswordHash() : timingGuardHash);
         if (u == null || !ok) {
             registerFailure(name, attempt);
+            auditLoginFailure(u, name, u == null ? "USER_NOT_FOUND" : "INVALID_PASSWORD");
             throw new BusinessException(ErrorCode.INVALID_CREDENTIALS,
                 HttpStatus.UNAUTHORIZED, "用户名或密码错误");
         }
@@ -67,7 +74,14 @@ public class AuthService {
         var session = ServerSession.create(u, sha(token),
             sha(csrf), Instant.now(), TTL);
         sessions.save(session);
+        audit.record(u.getId(), "AUTH_LOGIN_SUCCESS", "SESSION", session.getId().toString(),
+            Map.of("username", u.getUsername()));
         return token + "|" + csrf;
+    }
+
+    private void auditLoginFailure(User user, String name, String reason) {
+        audit.recordAlways(user == null ? null : user.getId(), "AUTH_LOGIN_FAILED", "USER", name,
+            Map.of("username", name, "reason", reason));
     }
 
     /** 连续失败计数;达到阈值则锁定一段时间(FR-AUTH-03 失败锁定 + 退避)。 */
@@ -79,7 +93,10 @@ public class AuthService {
 
     @Transactional
     public void logout(UUID sessionId) {
-        sessions.findById(sessionId).ifPresent(s -> s.revoke(Instant.now()));
+        sessions.findById(sessionId).ifPresent(s -> {
+            s.revoke(Instant.now());
+            audit.record(s.getUser().getId(), "AUTH_LOGOUT", "SESSION", sessionId.toString(), Map.of());
+        });
     }
 
     private String randomToken() {

@@ -3,10 +3,13 @@ package com.pnas.server.web.security;
 import com.pnas.server.auth.ServerSessionRepository;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.backup.DeviceRepository;
+import com.pnas.server.common.RequestContext;
 import com.pnas.server.iam.UserRepository;
 import com.pnas.server.iam.domain.User;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
+import jakarta.servlet.ServletRequest;
+import jakarta.servlet.ServletRequestWrapper;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -39,6 +42,21 @@ public class SessionAuthFilter extends OncePerRequestFilter {
     @Override
     protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res,
                                     FilterChain chain) throws ServletException, IOException {
+        try {
+            // ForwardedHeaderFilter 可改写 getRemoteAddr()，取容器收到的连接地址。
+            ServletRequest connection = req;
+            while (connection instanceof ServletRequestWrapper wrapper) {
+                connection = wrapper.getRequest();
+            }
+            RequestContext.setClientIp(connection.getRemoteAddr());
+            authenticate(req);
+            chain.doFilter(req, res);
+        } finally {
+            RequestContext.clear();
+        }
+    }
+
+    private void authenticate(HttpServletRequest req) {
         String authorization = req.getHeader("Authorization");
         // scheme 不区分大小写;只要 header 呈 Bearer 形态,就绝不再回退到 Cookie 认证
         // (空令牌、畸形令牌同样按未认证处理),避免两种凭证语义混淆。
@@ -64,7 +82,6 @@ public class SessionAuthFilter extends OncePerRequestFilter {
                         devices.touch(device.getId(), Instant.now(), Instant.now().minusSeconds(60));
                     }));
             }
-            chain.doFilter(req, res);
             return;
         }
         String cookieValue = readCookieValue(req);
@@ -86,7 +103,6 @@ public class SessionAuthFilter extends OncePerRequestFilter {
                 }
             });
         }
-        chain.doFilter(req, res);
     }
 
     public static String sha256(String value) {
