@@ -92,7 +92,7 @@ class ManifestApiIntegrationTest extends AbstractIntegrationTest {
             .header("Authorization", "Bearer " + token);
         if (cursor != null) req = req.param("cursor", cursor);
         return mvc.perform(req).andExpect(status().isOk())
-            .andReturn().getResponse().getContentAsString();
+            .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
     }
 
     /** 首次调用创建 `home/自动备份/<deviceId>` 并返回设备备份根 id。 */
@@ -176,6 +176,82 @@ class ManifestApiIntegrationTest extends AbstractIntegrationTest {
         // DFS 顺序是 a/z.txt → a.txt;排序后必须是 a.txt → a/z.txt。
         List<String> paths = JsonPath.read(body, "$.items[*].relPath");
         assertThat(paths).containsExactly("a.txt", "a/z.txt");
+    }
+
+    @Test
+    void pagesThroughDeepPathsAndSharedPrefixesInCCollationOrder() throws Exception {
+        Ctx ctx = createDevice();
+        UUID rootId = rootOf(ctx);
+        User admin = admin();
+        var me = principal(admin);
+        UUID a = files.createDir(me, rootId, "a").id();
+        UUID b = files.createDir(me, a, "b").id();
+        UUID c = files.createDir(me, b, "c").id();
+        UUID d = files.createDir(me, c, "d").id();
+
+        byte[] content = {1};
+        upload(admin, d, "end.txt", content);
+        upload(admin, rootId, "ab.txt", content);
+        upload(admin, a, "b.txt", content);
+        upload(admin, rootId, "a.txt", content);
+        upload(admin, rootId, "𠀀.txt", content);
+        upload(admin, rootId, "\uE000.txt", content);
+
+        String first = manifest(ctx.token(), ctx.deviceId(), null, 2);
+        assertThat(JsonPath.<List<String>>read(first, "$.items[*].relPath"))
+            .containsExactly("a.txt", "a/b.txt");
+        String firstCursor = JsonPath.read(first, "$.nextCursor");
+        assertThat(firstCursor).isEqualTo("a/b.txt");
+
+        String second = manifest(ctx.token(), ctx.deviceId(), firstCursor, 2);
+        assertThat(JsonPath.<List<String>>read(second, "$.items[*].relPath"))
+            .containsExactly("a/b/c/d/end.txt", "ab.txt");
+        String secondCursor = JsonPath.read(second, "$.nextCursor");
+        assertThat(secondCursor).isEqualTo("ab.txt");
+
+        String third = manifest(ctx.token(), ctx.deviceId(), secondCursor, 1);
+        assertThat(JsonPath.<List<String>>read(third, "$.items[*].relPath"))
+            .containsExactly("\uE000.txt");
+        String thirdCursor = JsonPath.read(third, "$.nextCursor");
+        assertThat(thirdCursor).isEqualTo("\uE000.txt");
+
+        String last = manifest(ctx.token(), ctx.deviceId(), thirdCursor, 1);
+        assertThat(JsonPath.<List<String>>read(last, "$.items[*].relPath"))
+            .containsExactly("𠀀.txt");
+        assertThat(JsonPath.<String>read(last, "$.nextCursor")).isNull();
+    }
+
+    @Test
+    void skipsFilesWithoutVersionsAndReturnsOnlyLatestVersion() throws Exception {
+        Ctx ctx = createDevice();
+        UUID rootId = rootOf(ctx);
+        User admin = admin();
+        Node root = nodes.findById(rootId).orElseThrow();
+        nodes.save(Node.file(admin, root, "no-version.txt"));
+        var original = upload(admin, rootId, "versioned.bin", new byte[]{1});
+
+        byte[] first = new byte[4 * 1024 * 1024];
+        byte[] last = {2};
+        String firstSha = Sha256.hex(first);
+        String lastSha = Sha256.hex(last);
+        int size = first.length + last.length;
+        UUID uploadId = uploads.start(admin, rootId, "versioned.bin", size, null);
+        uploads.acceptChunk(admin.getId(), uploadId, 0, new ByteArrayInputStream(first), firstSha);
+        uploads.acceptChunk(admin.getId(), uploadId, 1, new ByteArrayInputStream(last), lastSha);
+        uploads.complete(admin.getId(), uploadId);
+
+        String body = manifest(ctx.token(), ctx.deviceId(), null, 50);
+        assertThat(JsonPath.<List<String>>read(body, "$.items[*].relPath"))
+            .containsExactly("versioned.bin");
+        assertThat(JsonPath.<String>read(body, "$.items[0].nodeId")).isEqualTo(original.nodeId().toString());
+        assertThat(JsonPath.<Integer>read(body, "$.items[0].versionNo")).isEqualTo(2);
+        assertThat(JsonPath.<Integer>read(body, "$.items[0].size")).isEqualTo(size);
+        assertThat(JsonPath.<String>read(body, "$.items[0].sourceMtime")).isNull();
+        assertThat(JsonPath.<String>read(body, "$.items[0].firstChunkSha")).isEqualTo(firstSha);
+        assertThat(JsonPath.<String>read(body, "$.items[0].lastChunkSha")).isEqualTo(lastSha);
+        assertThat(JsonPath.<String>read(body, "$.items[0].manifestSha256"))
+            .isEqualTo(Sha256.hex((firstSha + lastSha).getBytes(StandardCharsets.UTF_8)));
+        assertThat(JsonPath.<String>read(body, "$.nextCursor")).isNull();
     }
 
     /** 回收站中的文件与目录(含其子文件)都不应出现在清单里。 */

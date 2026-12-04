@@ -53,4 +53,17 @@ class SchemaMigrationTest extends AbstractIntegrationTest {
             String.class);
         assertThat(sessions).contains("source_mtime");
     }
+
+    @Test
+    void performanceIndexesExist() {
+        var indexes = jdbc.queryForList("""
+            select indexname from pg_indexes
+            where schemaname = 'public' and (
+                (tablename = 'file_versions' and indexname = 'ix_file_versions_manifest_sha')
+                or (tablename = 'nodes' and indexname = 'ix_nodes_parent_active')
+            )
+            """, String.class);
+        assertThat(indexes).containsExactlyInAnyOrder(
+            "ix_file_versions_manifest_sha", "ix_nodes_parent_active");
+    }
 }

@@ -33,6 +33,22 @@ public interface NodeRepository extends JpaRepository<Node, UUID> {
     /** 列目录(排除回收站)。 */
     List<Node> findByParentIdAndTrashedAtIsNullOrderByNameAsc(UUID parentId);
 
+    /** 从目标节点到根节点，按由近到远的顺序返回 ID。 */
+    @Query(value = """
+        with recursive chain(id, parent_id, depth, visited) as (
+            select n.id, n.parent_id, 0, array[n.id]
+            from nodes n
+            where n.id = :nodeId
+            union all
+            select n.id, n.parent_id, chain.depth + 1, chain.visited || n.id
+            from chain
+            join nodes n on n.id = chain.parent_id
+            where not (n.id = any(chain.visited))
+        )
+        select id from chain order by depth asc
+        """, nativeQuery = true)
+    List<UUID> findAncestorChainIds(@Param("nodeId") UUID nodeId);
+
     /** 回收站列表(本人被删除的节点,最近删除在前)。 */
     List<Node> findByOwnerIdAndTrashedAtIsNotNullOrderByTrashedAtDesc(UUID ownerId);
 

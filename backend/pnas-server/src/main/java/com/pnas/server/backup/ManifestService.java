@@ -4,18 +4,17 @@ import com.pnas.common.error.ErrorCode;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.backup.domain.Device;
 import com.pnas.server.common.error.BusinessException;
-import com.pnas.server.files.FileVersionRepository;
 import com.pnas.server.files.FilesService;
 import com.pnas.server.files.NodeRepository;
-import com.pnas.server.files.VersionChunkRepository;
 import com.pnas.server.files.domain.Node;
+import jakarta.persistence.EntityManager;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.sql.Timestamp;
 import java.time.Instant;
-import java.util.ArrayList;
-import java.util.Comparator;
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
 
@@ -28,6 +27,40 @@ import java.util.UUID;
 @Service
 public class ManifestService {
 
+    private static final String MANIFEST_SQL = """
+        with recursive tree(id, kind, rel_path, visited) as (
+            select n.id, n.kind, n.name, array[n.id]
+            from nodes n
+            where n.parent_id = :rootId and n.trashed_at is null
+            union all
+            select n.id, n.kind, tree.rel_path || '/' || n.name, tree.visited || n.id
+            from tree
+            join nodes n on n.parent_id = tree.id and n.trashed_at is null
+            where tree.kind = 'DIR' and not (n.id = any(tree.visited))
+        )
+        select tree.rel_path, tree.id, fv.size_bytes, fv.source_mtime,
+               fc.blob_hash as first_chunk_sha, lc.blob_hash as last_chunk_sha,
+               fv.manifest_sha256, fv.version_no
+        from tree
+        join lateral (
+            select fv.id, fv.size_bytes, fv.source_mtime, fv.manifest_sha256, fv.version_no
+            from file_versions fv
+            where fv.node_id = tree.id
+            order by fv.version_no desc limit 1
+        ) fv on true
+        left join lateral (
+            select vc.blob_hash from version_chunks vc
+            where vc.version_id = fv.id
+            order by vc.seq asc limit 1
+        ) fc on true
+        left join lateral (
+            select vc.blob_hash from version_chunks vc
+            where vc.version_id = fv.id
+            order by vc.seq desc limit 1
+        ) lc on true
+        where tree.kind = 'FILE'
+        """;
+
     public record Entry(String relPath, UUID nodeId, long size, Instant sourceMtime,
                         String firstChunkSha, String lastChunkSha, String manifestSha256,
                         int versionNo) {}
@@ -37,16 +70,14 @@ public class ManifestService {
     private final DeviceRepository devices;
     private final FilesService files;
     private final NodeRepository nodes;
-    private final FileVersionRepository versions;
-    private final VersionChunkRepository chunks;
+    private final EntityManager entityManager;
 
     public ManifestService(DeviceRepository devices, FilesService files, NodeRepository nodes,
-                           FileVersionRepository versions, VersionChunkRepository chunks) {
+                           EntityManager entityManager) {
         this.devices = devices;
         this.files = files;
         this.nodes = nodes;
-        this.versions = versions;
-        this.chunks = chunks;
+        this.entityManager = entityManager;
     }
 
     @Transactional
@@ -61,14 +92,25 @@ public class ManifestService {
         Node backup = ensureDir(home, ownerId, "自动备份");
         Node root = ensureDir(backup, ownerId, device.getId().toString());
 
-        List<Entry> all = new ArrayList<>();
-        walk(root, "", all);
-        all.sort(Comparator.comparing(Entry::relPath));
-        if (cursor != null && !cursor.isBlank()) {
-            all = all.stream().filter(e -> e.relPath().compareTo(cursor) > 0).toList();
+        boolean hasCursor = cursor != null && !cursor.isBlank();
+        String sql = MANIFEST_SQL
+            + (hasCursor ? "and tree.rel_path collate \"C\" > :cursor\n" : "")
+            + """
+                order by tree.rel_path collate "C" asc
+                limit :limitPlusOne
+                """;
+        var query = entityManager.createNativeQuery(sql)
+            .setParameter("rootId", root.getId())
+            .setParameter("limitPlusOne", cap + 1);
+        if (hasCursor) {
+            query.setParameter("cursor", cursor);
         }
-        List<Entry> page = all.stream().limit(cap).toList();
-        String next = all.size() > cap ? page.get(page.size() - 1).relPath() : null;
+
+        List<?> rows = query.getResultList();
+        List<Entry> page = rows.subList(0, Math.min(rows.size(), cap)).stream()
+            .map(row -> toEntry((Object[]) row))
+            .toList();
+        String next = rows.size() > cap ? page.get(cap - 1).relPath() : null;
         return new Page(root.getId(), page, next);
     }
 
@@ -99,24 +141,15 @@ public class ManifestService {
         return node;
     }
 
-    private void walk(Node dir, String prefix, List<Entry> out) {
-        for (Node child : nodes.findByParentIdAndTrashedAtIsNullOrderByNameAsc(dir.getId())) {
-            String rel = prefix.isEmpty() ? child.getName() : prefix + "/" + child.getName();
-            if (child.getKind() == Node.Kind.DIR) {
-                walk(child, rel, out);
-                continue;
-            }
-            var version = versions.findTopByNodeIdOrderByVersionNoDesc(child.getId()).orElse(null);
-            if (version == null) {
-                continue;
-            }
-            String first = chunks.findFirstByVersionIdOrderBySeqAsc(version.getId())
-                .map(c -> c.getBlobHash()).orElse(null);
-            String last = chunks.findFirstByVersionIdOrderBySeqDesc(version.getId())
-                .map(c -> c.getBlobHash()).orElse(null);
-            out.add(new Entry(rel, child.getId(), version.getSizeBytes(),
-                version.getSourceMtime(), first, last, version.getManifestSha256(),
-                version.getVersionNo()));
-        }
+    private static Entry toEntry(Object[] row) {
+        Instant sourceMtime = switch (row[3]) {
+            case null -> null;
+            case Timestamp timestamp -> timestamp.toInstant();
+            case OffsetDateTime dateTime -> dateTime.toInstant();
+            case Instant instant -> instant;
+            default -> throw new IllegalStateException("不支持的 source_mtime 类型: " + row[3].getClass());
+        };
+        return new Entry((String) row[0], (UUID) row[1], ((Number) row[2]).longValue(),
+            sourceMtime, (String) row[4], (String) row[5], (String) row[6], ((Number) row[7]).intValue());
     }
 }
