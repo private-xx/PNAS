@@ -19,6 +19,7 @@ const router = createRouter({
     { path: '/media/albums', name: 'media-albums', component: () => import('@/views/AlbumsView.vue') },
     { path: '/cinema', name: 'cinema', component: () => import('@/views/CinemaView.vue') },
     { path: '/backup', name: 'backup', component: () => import('@/views/BackupView.vue') },
+    { path: '/security', name: 'security', component: () => import('@/views/SecurityView.vue') },
     { path: '/admin/jobs', name: 'jobs', component: () => import('@/views/JobsView.vue'), meta: { admin: true } },
     { path: '/admin/audit', name: 'audit', component: () => import('@/views/AuditView.vue'), meta: { admin: true } },
     { path: '/:pathMatch(.*)*', redirect: '/' },
