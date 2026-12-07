@@ -1,6 +1,6 @@
 # PNAS 进度记录
 
-> 记录每个里程碑的关键结果与断点信息,便于随时恢复。2026-12-07 更新 M5a 交付与 M3 兼容复测。
+> 记录每个里程碑的关键结果与断点信息,便于随时恢复。2026-12-08 更新 M5b 交付与验收结果。
 
 ## M4a/M3/M2 技术债收敛（分支 `chore/tech-debt`）
 
@@ -22,8 +22,40 @@
 | M4 | 备份(桌面 Agent) | ✅ **M4a 已合并进 `main`**(PR #3,合并提交 `bcbc4c9`)。里程碑验收 **PASS=36/FAIL=0**,macOS app-image 打包通过。Windows 打包与其余备份范围见下文。 |
 | M4b | NAS 出站备份、完整性巡检、站内告警、整机恢复 | ✅ `m4b-outbound-backup` 已交付。恢复演练 **PASS=22 / FAIL=0**，见 [恢复手册及报告](recovery-playbook.md)。 |
 | M5a | 媒体库、影音流媒体与扩展缩略图 | ✅ `m5a-streaming` 已交付。[设计](superpowers/specs/2026-12-07-m5a-streaming-design.md) · [验收脚本](../scripts/acceptance-m5a.sh) |
-| M5b–M6 | 安全加固、外网访问 / 试运行与文档 | 待启动 |
+| M5b | 安全加固、外网访问与通知 | ✅ `m5b-security-hardening` 已交付。R31 已收敛关闭。[接入指南](network-and-security.md) · [验收脚本](../scripts/acceptance-m5b.sh) |
+| M6 | 试运行与文档 | 待启动 |
 | M7 | 后续立项(镜像同步、移动通道评估等 Could 项) | 待启动 |
+
+## M5b 完成情况（2026-12-08）
+
+| 任务 | 交付 |
+|---|---|
+| M5b-T1 | V10 迁移、PostgreSQL 账号及 IP 登录退避、会话元数据和个人会话 API、管理员启停账号及凭证吊销。 |
+| M5b-T2 | API 安全响应头、Nginx HTTPS 和 HTTP 跳转、Compose TLS 覆盖、自签证书脚本，以及时间线 ACL 收敛。 |
+| M5b-T3 | Webhook 管理 API、配置与脱敏回显、私网及环回地址校验、HMAC-SHA256 签名和异步通知。 |
+| M5b-T4 | Web 安全页、个人会话和管理员用户管理、Webhook 设置与测试发送、网络与安全接入指南。 |
+| M5b-T5 | 端到端验收脚本、真实 TLS 和 Webhook 实跑、三套件全量门禁，以及未登录进入安全页后的导航回归修复。 |
+
+| 出口 | 实测结果 |
+|---|---|
+| E1 登录与凭证 | 前五次错密为 401，第六次用正确密码仍为 429。确认 USER/IP 计数已落入 PostgreSQL，更换 Java 进程并连接同一库后仍返回 429。个人会话归属、跨用户吊销 404、管理员权限 403、禁用后原 Cookie 与 PAT 立即 401、启用后重新登录、管理员强制下线均通过。 |
+| E2 入口安全 | 本机 Nginx 用自签证书提供真实 TLS。HTTP 入口 301，SPA 及 API 200/401 带安全响应头，TLS 响应含 HSTS，登录会话 Cookie 带 Secure、HttpOnly、SameSite，纯 HTTP API 无 HSTS。另从同一 TLS 入口复跑 M5a，验证视频 Range 206、多码率 HLS 和播放票据。 |
+| E3 Webhook | 默认配置拒绝环回 IP 与解析到环回地址的主机名。允许私有地址的隔离实例中，配置回显和审计均隐藏密钥。接收端用原始请求体验证测试事件与管理员设备备份失败告警的 HMAC-SHA256，投递端拒绝跟随 302。接收端返回 500 时，测试 API 仍返回 200 并报告上游状态，备份失败记录与站内告警正常提交。 |
+| E4 R31 | 三张 JPEG 完成扫描和缩略图。用户授权与组授权下，允许目录的详情、列表及月桶可见，显式 DENY 与继承截断目录的详情为 404、列表及各自月桶均不可见。**M3 遗留 R31 已在 M5b 收敛关闭。** |
+| E5 页面与审计 | 通过 TLS 入口使用真实浏览器验证管理员和成员的安全页，覆盖个人会话吊销、管理员禁用和恢复成员、Webhook 设置及权限隔离。此轮修复匿名会话探测抢先导航导致登录后丢失安全页目标的问题，新增前端回归用例。审计核实会话吊销、用户状态、Webhook 配置与测试事件。 |
+
+验收使用最新后端 JAR、Node.js 22.17.1 构建的前端及 `pnas-acc-db:55432` 上的两套独立临时库。Tomcat 工作目录、访问日志、FFmpeg 媒体数据、证书及 Webhook 接收端均使用隔离目录或端口。
+
+| 实测 | M5b 脚本 | Tomcat 访问记录 | HTTP 500 |
+|---|---|---:|---:|
+| A · TLS、默认 SSRF 防护、重启锁定 | **PASS=143 / FAIL=0** | 187（M5b 阶段含健康检查共 87 条，其余来自浏览器验收及 M5a 复测） | 0 |
+| B · Webhook HMAC、异步告警、故障隔离 | **PASS=167 / FAIL=0** | 97 | 0 |
+
+- 同一 TLS 入口的 M5a 视频复测为 **PASS=91 / FAIL=0**。两轮服务端日志均无未处理异常。结束后停止临时 Java、Nginx、Python 接收端及浏览器，确认端口无监听，删除临时库及目录。
+- 全量门禁通过。后端 **305/305 PASS**，包含 6 项 ArchUnit、M5a FFmpeg 和全部 M5b 测试。Agent **60/60 PASS**。前端 Node.js **22.17.1** 上 `node --test` **1/1 PASS**，`npm run typecheck && npm run build` 通过。三套件均为 0 失败、0 错误、0 跳过。
+- 验收脚本使用 `curl` 和 `python3`。TLS 入口通过 `BASE_URL` 和 `CURL_INSECURE=1` 指定，可传入 `HTTP_REDIRECT_URL` 及 `BACKEND_RESTART_SCRIPT`。私网回调轮在隔离实例开启 `PNAS_NOTIFY_WEBHOOK_ALLOW_PRIVATE_ADDRESSES=true`，设置 `WEBHOOK_RECEIVER_URL=http://127.0.0.1:<空闲端口>/ok` 即可启动脚本内置接收端。
+
+[M5b 设计规格](superpowers/specs/2026-12-07-m5b-security-hardening-design.md) · [接入指南](network-and-security.md) · [验收脚本](../scripts/acceptance-m5b.sh)
 
 ## M5a 完成情况（2026-12-07）
 
@@ -100,7 +132,7 @@
 - **已知限制与延后项(M3 接受,M5 收敛)**:
   - M3 的 HEIC/HEIF、WebP、AVIF 可入库，缩略图状态为 `SKIPPED`。M5a 已加入 FFmpeg 解码回退和 256/512 JPEG 缩略图。
   - M3 视频使用 Range 直放，缩略图请求返回 404。M5a 已加入视频首秒封面及 256/512 JPEG 缩略图。
-  - 时间线可见性按"可读根 + 子树"近似:祖先显式 DENY 时可能"列表可见、单条打开 404"(见 `MediaTimelineService#readableRoots` 注释);
+  - M3 交付时，时间线可见性按"可读根 + 子树"近似，部分后代的 ACL 会出现"列表可见、单条打开 404"。已在 M5b 收敛关闭（R31）。
   - 月桶/日期相册按 PostgreSQL 会话时区分组(与 EXIF 无时区字段按本地墙上时间解释一致),跨时区部署会整体偏移;
   - 重建索引按"每节点一个 media.scan"排队,调度器 5s/20 条,超大库重建耗时线性增长(性能脚本默认在测完后清理直插数据,以便验收脚本可重复运行);
   - **日期相册的月份只做静态展示,无月份筛选/跳转**(年/月跳转明确延后至 M5,`api/media.ts#listBuckets` 仅保留为 `reserved: 年/月跳转(M5)` 的接口);

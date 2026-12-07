@@ -18,8 +18,11 @@ export async function logout(): Promise<void> {
 
 export async function fetchSession(): Promise<SessionInfo | null> {
   try {
-    const response = await http.get<SessionInfo>('/auth/session')
-    return response.data
+    // 匿名探测由路由守卫处理，让登录页保留原始目标地址。
+    const response = await http.get<SessionInfo>('/auth/session', {
+      validateStatus: (status) => status === 200 || status === 401,
+    })
+    return response.status === 200 ? response.data : null
   } catch {
     return null
   }
