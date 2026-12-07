@@ -50,6 +50,14 @@ pnas:
     disk-low-threshold-bytes: 1073741824
     scrub-interval-hours: 168
     disk-check-ms: 300000
+  stream:
+    ffmpeg-bin: ${PNAS_STREAM_FFMPEG_BIN:ffmpeg}
+    ffprobe-bin: ${PNAS_STREAM_FFPROBE_BIN:ffprobe}
+    probe-timeout-seconds: ${PNAS_STREAM_PROBE_TIMEOUT_SECONDS:30}
+    transcode-timeout-seconds: ${PNAS_STREAM_TRANSCODE_TIMEOUT_SECONDS:1800}
+    ticket-ttl-seconds: ${PNAS_STREAM_TICKET_TTL_SECONDS:7200}
+    hls-segment-seconds: ${PNAS_STREAM_HLS_SEGMENT_SECONDS:4}
+    ffmpeg-thumbnails-enabled: ${PNAS_STREAM_FFMPEG_THUMBNAILS_ENABLED:true}
   jobs:
     scheduler-enabled: ${PNAS_JOBS_SCHEDULER:true}
     interval-ms: ${PNAS_JOBS_INTERVAL_MS:5000}

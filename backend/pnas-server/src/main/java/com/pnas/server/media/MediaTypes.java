@@ -8,12 +8,9 @@ import java.util.Set;
 /** 媒体类型判定(spec §5):扩展名与 MIME 双通道;判定为媒体才入库。 */
 public final class MediaTypes {
 
-    /** 可用纯 Java ImageIO 解码的图片格式(M3 可生成缩略图) */
-    private static final Set<String> DECODABLE_IMAGE_EXT =
+    private static final Set<String> JAVA_IMAGE_EXT =
         Set.of("jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff");
-    /** 所有识别为图片的格式(含 M3 不生成缩略图的 HEIC/WEBP) */
-    private static final Set<String> IMAGE_EXT =
-        Set.of("jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "heic", "heif", "webp", "avif");
+    private static final Set<String> FFMPEG_IMAGE_EXT = Set.of("webp", "heic", "heif", "avif");
     private static final Set<String> VIDEO_EXT =
         Set.of("mp4", "m4v", "mov", "webm", "mkv", "avi");
 
@@ -23,7 +20,7 @@ public final class MediaTypes {
     public static MediaKind classify(String filename, String mimeType) {
         String ext = extension(filename);
         String mime = mimeType == null ? "" : mimeType.toLowerCase(Locale.ROOT);
-        if (IMAGE_EXT.contains(ext) || mime.startsWith("image/")) {
+        if (JAVA_IMAGE_EXT.contains(ext) || FFMPEG_IMAGE_EXT.contains(ext) || mime.startsWith("image/")) {
             return MediaKind.IMAGE;
         }
         if (VIDEO_EXT.contains(ext) || mime.startsWith("video/")) {
@@ -32,9 +29,20 @@ public final class MediaTypes {
         return null;
     }
 
-    /** 能否生成缩略图:M3 仅支持纯 Java 可解码的图片;其余入库但置 SKIPPED(spec D3)。 */
     public static boolean canThumbnail(MediaKind kind, String filename) {
-        return kind == MediaKind.IMAGE && DECODABLE_IMAGE_EXT.contains(extension(filename));
+        return canJavaThumbnail(kind, filename);
+    }
+
+    public static boolean canThumbnail(MediaKind kind, String filename, boolean ffmpegEnabled) {
+        return canJavaThumbnail(kind, filename) || (ffmpegEnabled && canFfmpegThumbnail(kind, filename));
+    }
+
+    public static boolean canJavaThumbnail(MediaKind kind, String filename) {
+        return kind == MediaKind.IMAGE && JAVA_IMAGE_EXT.contains(extension(filename));
+    }
+
+    public static boolean canFfmpegThumbnail(MediaKind kind, String filename) {
+        return kind == MediaKind.VIDEO || (kind == MediaKind.IMAGE && FFMPEG_IMAGE_EXT.contains(extension(filename)));
     }
 
     static String extension(String filename) {

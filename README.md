@@ -14,7 +14,8 @@
 | M3 | 媒体:入库/缩略图/时间线/日期相册/直放视频/任务中心 | ✅ **已合并**(PR #2);[交付与决策](docs/m3-delivery.md) |
 | M4a | 备份 Agent(设备/PAT + 增量备份三模式 + 运行仪表盘 + 最小恢复/校验 + jpackage) | ✅ **已合并**(PR #3;验收 36/36) |
 | M4b | NAS 出站备份、完整性巡检、站内告警与整机恢复 | ✅ 已交付，恢复演练通过，见 [恢复手册](docs/recovery-playbook.md) |
-| M5 | 影音(刮削/转码)+ 安全加固/外网访问 | 待启动 |
+| M5a | 影音媒体库、刮削、直放与 HLS、视频封面与扩展图片缩略图 | ✅ `m5a-streaming` 已交付。[设计](docs/superpowers/specs/2026-12-07-m5a-streaming-design.md) · [验收脚本](scripts/acceptance-m5a.sh) |
+| M5b | 安全加固与外网访问 | 待启动 |
 | M6 | 试运行与文档 | 待启动 |
 
 **已实现能力**包括服务端会话 + CSRF、RBAC(仅管理员建用户)与目录级 ACL(默认拒绝/显式 DENY 全链优先)、4 MiB 分块断点续传与 sha256 内容寻址去重、版本化写入(绝不静默覆盖)、回收站恢复、EXIF/MP4 元数据入库、异步缩略图(256/512)、时间线(本地日期分组 + 月桶)、日期相册、图片查看器、直放视频(Range)、任务中心(重试/取消/重建媒体索引)、只追加审计日志与管理员审计页 `/admin/audit`(支持按动作筛选和翻页)。
@@ -23,14 +24,17 @@
 
 **M4b NAS 出站备份**支持按目标手动或定时备份 PostgreSQL 和引用块，复用目标端块、轮换快照并清理无引用块。管理员可在 Web 备份页管理目标和发起巡检。站内通知覆盖 Agent 失败、出站失败、块缺失或损坏、磁盘空间不足。
 
+**M5a 影音**支持电影、剧集和照片库、从文件名刮削元数据、人工编辑和上传海报。影院页按目录 ACL 显示条目，支持标题搜索和按用户续播。兼容视频走 Range 直放，其余视频可按需转码为 720p/480p HLS。播放票据绑定用户和节点，每次使用时重新校验权限。时间线可生成视频首秒封面及 WebP、HEIC/HEIF、AVIF 的 256/512 JPEG 缩略图。
+
 ## 质量门禁(最近一次实测)
 
-- 后端全套件 **215/215 PASS**(2026-12-04,Testcontainers PostgreSQL 16,含 6 项 ArchUnit)
-- Agent 模块 **60/60 PASS**(2026-12-04,`agent/` 独立 Maven 模块)
-- 前端 `npm run typecheck && npm run build` **PASS**(2026-12-04,Node.js 22.17.1)
+- 后端全套件 **243/243 PASS**（2026-12-07，JDK 21、Testcontainers PostgreSQL 16、带 `libx264` 的 FFmpeg，含 6 项 ArchUnit）
+- Agent 模块 **60/60 PASS**（2026-12-07，JDK 21）
+- 前端 `npm run typecheck && npm run build` **PASS**（2026-12-07，Node.js 22.17.1）
+- M5a 端到端验收连续两轮均为 **PASS=91 / FAIL=0**，Tomcat 访问日志中 HTTP 500 为 0。[验收脚本](scripts/acceptance-m5a.sh)
 - M4b 整机恢复演练 **PASS=22 / FAIL=0**，SC-6 实测 **RTO 11.425 秒，≤ 12 小时**。[演练报告](docs/recovery-playbook.md#本机实测报告)
 - M4a 端到端验收 **PASS=36 / FAIL=0**(`scripts/acceptance-m4.sh`,连跑两轮;设备/令牌/4 文件备份/增量/verify `checked=4`/restore `cmp`/吊销 401)
-- M3 端到端验收 **PASS=42 / FAIL=0**(`scripts/acceptance-m3.sh`,幂等;隔离/上传/缩略图/时间线/相册/回收站/视频 Range/重建索引)
+- M3 在 M5a 启用 FFmpeg 缩略图后复测 **PASS=42 / FAIL=0**，HTTP 500 为 0。2 KiB 占位 MP4 的封面状态为 `SKIPPED`，媒体任务均成功。[验收脚本](scripts/acceptance-m3.sh)
 - 时间线性能(SC-3,1000 条):首屏中位 **0.0287s**(M3 验收)与 **0.0217s**(修复后复测),预算 ≤2s
 - 已知限制与偶发:见 [docs/progress.md](docs/progress.md) 与 [m3-delivery.md](docs/m3-delivery.md) 的边界章节
 
@@ -52,9 +56,10 @@ mvn -s ../.tools/maven-settings.xml -pl pnas-server -am spring-boot:run
 # 4) 前端(开发态 :5173,代理 /api → :8080)
 cd frontend && npm install && npm run dev
 
-# 5) 验收(需服务与数据库可用;M3 需开启任务调度器)
-PNAS_JOBS_SCHEDULER_ENABLED=true ...
+# 5) 验收（服务启动时设 PNAS_JOBS_SCHEDULER=true）
+#    M5a 服务端需可调用 ffmpeg 和 ffprobe，脚本本机需 python3 和带 libx264 的 ffmpeg
 bash scripts/acceptance-m3.sh http://localhost:8080
+bash scripts/acceptance-m5a.sh http://127.0.0.1:8080
 bash scripts/perf-m3-timeline.sh  http://localhost:8080   # 可选:1000 条时间线首屏
 
 # 6) 备份 Agent(独立模块)
@@ -64,7 +69,9 @@ java -cp "target/classes:<jackson 等依赖>" com.pnas.agent.Main backup --once 
 bash scripts/acceptance-m4.sh http://localhost:8080        # M4a 端到端验收
 ```
 
-常用环境变量:`PNAS_DB_URL` / `PNAS_DB_USER` / `PNAS_DB_PASSWORD`、`PNAS_DATA_DIR`(blobs/derived/tmp 根目录)、`PNAS_REQUIRE_TLS`、`PNAS_JOBS_SCHEDULER_ENABLED`、`PNAS_BOOTSTRAP_ADMIN_USERNAME` / `PNAS_BOOTSTRAP_ADMIN_PASSWORD`。
+常用环境变量:`PNAS_DB_URL` / `PNAS_DB_USER` / `PNAS_DB_PASSWORD`、`PNAS_DATA_DIR`(blobs/derived/tmp 根目录)、`PNAS_REQUIRE_TLS`、`PNAS_JOBS_SCHEDULER`、`PNAS_BOOTSTRAP_ADMIN_USERNAME` / `PNAS_BOOTSTRAP_ADMIN_PASSWORD`。
+
+服务端通过 `PNAS_STREAM_FFMPEG_BIN` 和 `PNAS_STREAM_FFPROBE_BIN` 指定程序路径。`PNAS_STREAM_FFMPEG_THUMBNAILS_ENABLED` 默认开启。M5a 验收脚本优先使用 `PNAS_FFMPEG_BIN`，其次探测 `.tools/m5a-ffmpeg/bin/ffmpeg` 和 `PATH` 中的 `ffmpeg`。每轮验收会创建随机成员、目录和媒体库。
 
 本机整机恢复演练在仓库根执行 `bash scripts/restore-drill.sh`。PostgreSQL 容器、端口和报告路径配置见 [恢复手册](docs/recovery-playbook.md#4-本机演练)。
 
@@ -79,6 +86,7 @@ bash scripts/acceptance-m4.sh http://localhost:8080        # M4a 端到端验收
 | [进度记录](docs/progress.md) | 各里程碑结果、验收证据、环境与已知限制 |
 | [M2 交付与决策](docs/m2-delivery.md) | M2 证据、裁决与遗留项 |
 | [M3 交付与决策](docs/m3-delivery.md) | M3 证据、R1–R32 裁决、已接受边界与 M4/M5 衔接 |
+| [M5a 影音设计](docs/superpowers/specs/2026-12-07-m5a-streaming-design.md) / [端到端验收](scripts/acceptance-m5a.sh) | 媒体库、续播、转码、票据和缩略图 |
 | [M4b 设计 spec](docs/superpowers/specs/2026-12-04-m4b-outbound-backup-design.md) / [恢复手册](docs/recovery-playbook.md) | 出站备份、完整性巡检、站内告警、整机恢复 SOP 与实测报告 |
 | [M4a 设计 spec](docs/superpowers/specs/2026-10-24-m4a-backup-agent-design.md) / [实施计划](docs/superpowers/plans/2026-10-24-m4a-backup-agent.md) | M4a 备份 Agent 的设计与 14 任务拆分 |
 | [M3 设计 spec](docs/superpowers/specs/2026-09-28-m3-media-design.md) / [实施计划](docs/superpowers/plans/2026-09-28-m3-media.md) | M3 的设计与任务拆分 |
@@ -91,7 +99,7 @@ backend/    Maven 多模块:pnas-common / pnas-server(单体服务;media 模块�
 frontend/   Vue 3 + TypeScript(Vite),Element Plus;生产由 nginx 托管
 deploy/     docker-compose、Dockerfile、nginx 配置、env 示例
 docs/       需求/架构/进度/交付记录,以及 superpowers 下的 spec 与实施计划
-scripts/    acceptance-m2.sh / acceptance-m3.sh / acceptance-m4.sh / restore-drill.sh 等验收与运维脚本
+scripts/    acceptance-m2.sh / acceptance-m3.sh / acceptance-m4.sh / acceptance-m5a.sh / restore-drill.sh
 agent/      M4a 桌面备份 Agent(独立 Maven 模块:扫描/增量/HTTP/运行器/恢复/打包)
 ```
 

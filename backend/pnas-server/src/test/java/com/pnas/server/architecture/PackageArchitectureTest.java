@@ -32,7 +32,7 @@ class PackageArchitectureTest {
         .should().resideInAnyPackage(
             "com.pnas.server.web..", "com.pnas.server.auth..", "com.pnas.server.iam..",
             "com.pnas.server.files..", "com.pnas.server.job..", "com.pnas.server.media..",
-            "com.pnas.server.backup..", "com.pnas.server.audit..", "com.pnas.server.notify..");
+            "com.pnas.server.backup..", "com.pnas.server.audit..", "com.pnas.server.notify..", "com.pnas.server.stream..");
 
     @ArchTest
     static final ArchRule web_does_not_depend_on_blobstore = noClasses()
@@ -45,7 +45,7 @@ class PackageArchitectureTest {
             "com.pnas.server.files..", "com.pnas.server.blobstore..", "com.pnas.server.job..",
             "com.pnas.server.iam..", "com.pnas.server.common..", "com.pnas.server.auth..",
             "com.pnas.server.media..", "com.pnas.server.backup..",
-            "com.pnas.server.audit..", "com.pnas.server.notify..")
+            "com.pnas.server.audit..", "com.pnas.server.notify..", "com.pnas.server.stream..")
         .should().dependOnClassesThat().resideInAPackage(WEB)
         .because("web 是接入层;领域/服务包不得反向依赖(见架构 §4)");
 

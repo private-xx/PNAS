@@ -32,7 +32,8 @@ public class Job {
     private String type;
 
     @JdbcTypeCode(SqlTypes.JSON)
-    @Column(nullable = false)
+    // 写回 worker 状态时保留数据库中可能已升级的任务参数。
+    @Column(nullable = false, updatable = false)
     private Map<String, Object> payload;
 
     @Column(nullable = false)

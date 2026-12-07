@@ -1,5 +1,6 @@
 package com.pnas.server;
 
+import com.pnas.server.job.JobService;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -7,6 +8,9 @@ import org.testcontainers.containers.PostgreSQLContainer;
 
 @SpringBootTest
 public abstract class AbstractIntegrationTest {
+
+    // 不同的 Spring 测试上下文共享数据库，版本引用也必须指向同一个 blob 目录。
+    private static final String DATA_DIR = "build/test-data/" + System.nanoTime();
 
     /**
      * JVM 级单例 Postgres 容器,由静态初始化器启动一次,供本 JVM 内所有集成测试类共享。
@@ -29,7 +33,7 @@ public abstract class AbstractIntegrationTest {
         r.add("spring.datasource.url", POSTGRES::getJdbcUrl);
         r.add("spring.datasource.username", POSTGRES::getUsername);
         r.add("spring.datasource.password", POSTGRES::getPassword);
-        r.add("pnas.data-dir", () -> "build/test-data/" + System.nanoTime());
+        r.add("pnas.data-dir", () -> DATA_DIR);
         r.add("pnas.security.require-tls", () -> "false");
         r.add("pnas.bootstrap.admin-username", () -> "admin");
         r.add("pnas.bootstrap.admin-password", () -> "admin-secret");
@@ -39,5 +43,18 @@ public abstract class AbstractIntegrationTest {
         // 读取 JVM 默认时区;连接池里的旧连接不会跟随测试 @BeforeEach 的时区钉子。
         // 固定测试基准时区,保证"EXIF 本地墙钟 → 月桶"两端使用同一时区语义。
         r.add("spring.datasource.hikari.connection-init-sql", () -> "SET TIME ZONE 'Asia/Shanghai'");
+    }
+
+    /** 跑完当前到期任务，包括执行过程中派生的新任务。 */
+    protected static int drainDueJobs(JobService jobs) {
+        int executed = 0;
+        for (int round = 0; round < 100; round++) {
+            int batch = jobs.claimAndRunAllNow();
+            if (batch == 0) {
+                return executed;
+            }
+            executed += batch;
+        }
+        throw new AssertionError("任务队列在 100 轮内未收敛");
     }
 }

@@ -9,14 +9,16 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 
-/** 派生缓存目录(可再生资源):derived/thumbs/<sha 前 2 位>/<versionSha>-<size>.jpg。 */
+/** 派生资源存储，目录按 SHA-256 前两位分片。 */
 @Component
 public class DerivedStore {
 
+    private final Path derivedRoot;
     private final Path thumbsRoot;
 
     public DerivedStore(PnasProperties props) throws IOException {
-        this.thumbsRoot = props.dataDir().resolve("derived").resolve("thumbs");
+        this.derivedRoot = props.dataDir().resolve("derived");
+        this.thumbsRoot = derivedRoot.resolve("thumbs");
         Files.createDirectories(thumbsRoot);
     }
 
@@ -33,9 +35,36 @@ public class DerivedStore {
     }
 
     public void writeAtomic(String versionSha, int size, byte[] jpeg) throws IOException {
-        Path target = thumbPath(versionSha, size);
+        writeJpegAtomic(thumbPath(versionSha, size), jpeg);
+    }
+
+    public Path posterPath(String sha) {
+        return derivedRoot.resolve("posters").resolve(sha.substring(0, 2)).resolve(sha + ".jpg");
+    }
+
+    public boolean posterExists(String sha) {
+        return Files.exists(posterPath(sha));
+    }
+
+    public InputStream openPoster(String sha) throws IOException {
+        return Files.newInputStream(posterPath(sha));
+    }
+
+    public void writePosterAtomic(String sha, byte[] jpeg) throws IOException {
+        writeJpegAtomic(posterPath(sha), jpeg);
+    }
+
+    public Path transcodeDir(String versionSha) {
+        return transcodeRoot().resolve(versionSha.substring(0, 2)).resolve(versionSha);
+    }
+
+    public Path transcodeRoot() {
+        return derivedRoot.resolve("transcode");
+    }
+
+    private static void writeJpegAtomic(Path target, byte[] jpeg) throws IOException {
         Files.createDirectories(target.getParent());
-        Path tmp = Files.createTempFile(thumbsRoot, "thumb-", ".tmp");
+        Path tmp = Files.createTempFile(target.getParent(), ".jpeg-", ".tmp");
         try {
             Files.write(tmp, jpeg);
             Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);

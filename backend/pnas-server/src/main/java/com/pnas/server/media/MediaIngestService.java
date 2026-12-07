@@ -2,6 +2,7 @@ package com.pnas.server.media;
 
 import com.pnas.common.error.ErrorCode;
 import com.pnas.server.blobstore.DerivedStore;
+import com.pnas.server.common.PnasProperties;
 import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.files.FileVersionRepository;
 import com.pnas.server.files.FilesService;
@@ -33,10 +34,12 @@ public class MediaIngestService {
     private final DerivedStore derived;
     private final ExifReader exif;
     private final Mp4DurationReader mp4;
+    private final boolean ffmpegThumbnailsEnabled;
 
     public MediaIngestService(MediaAssetRepository assets, NodeRepository nodes,
                               FileVersionRepository versions, FilesService files,
-                              DerivedStore derived, ExifReader exif, Mp4DurationReader mp4) {
+                              DerivedStore derived, ExifReader exif, Mp4DurationReader mp4,
+                              PnasProperties properties) {
         this.assets = assets;
         this.nodes = nodes;
         this.versions = versions;
@@ -44,6 +47,7 @@ public class MediaIngestService {
         this.derived = derived;
         this.exif = exif;
         this.mp4 = mp4;
+        this.ffmpegThumbnailsEnabled = properties.stream().ffmpegThumbnailsEnabled();
     }
 
     @Transactional
@@ -62,7 +66,7 @@ public class MediaIngestService {
         if (kind == null) {
             return Optional.empty();
         }
-        ThumbStatus status = MediaTypes.canThumbnail(kind, node.getName())
+        ThumbStatus status = MediaTypes.canThumbnail(kind, node.getName(), ffmpegThumbnailsEnabled)
             ? ThumbStatus.PENDING
             : ThumbStatus.SKIPPED;
 
@@ -81,9 +85,13 @@ public class MediaIngestService {
                 md.durationMs());
             // 整机恢复会还原 READY 元数据，重扫时需检查两个尺寸的派生文件是否齐备。
             String sha = version.getManifestSha256();
-            if (status == ThumbStatus.PENDING && asset.getThumbStatus() == ThumbStatus.READY
-                && (!derived.exists(sha, 256) || !derived.exists(sha, 512))) {
-                asset.markThumb(ThumbStatus.PENDING);
+            if (asset.getThumbStatus() == ThumbStatus.READY) {
+                if (!derived.exists(sha, 256) || !derived.exists(sha, 512)) {
+                    asset.markThumb(status);
+                }
+            } else if (MediaTypes.canFfmpegThumbnail(kind, node.getName())) {
+                // 重扫也可为 M3 已入库的媒体补封面，或在解码器更新后重试。
+                asset.markThumb(status);
             }
             asset = assets.save(asset);
         }

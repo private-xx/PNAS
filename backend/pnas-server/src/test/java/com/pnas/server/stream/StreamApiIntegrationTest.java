@@ -1,0 +1,326 @@
+package com.pnas.server.stream;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.pnas.server.AbstractIntegrationTest;
+import com.pnas.server.auth.SessionPrincipal;
+import com.pnas.server.blobstore.DerivedStore;
+import com.pnas.server.blobstore.Sha256;
+import com.pnas.server.common.PnasProperties;
+import com.pnas.server.files.FileVersionRepository;
+import com.pnas.server.files.FilesService;
+import com.pnas.server.files.UploadService;
+import com.pnas.server.iam.UserRepository;
+import com.pnas.server.iam.UserService;
+import com.pnas.server.iam.domain.User;
+import com.pnas.server.job.JobService;
+import jakarta.servlet.http.Cookie;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+
+import java.io.ByteArrayInputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+@AutoConfigureMockMvc
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+class StreamApiIntegrationTest extends AbstractIntegrationTest {
+
+    private static final String STREAM = "/api/v1/stream";
+    private static final String PLAYLIST_TYPE = "application/vnd.apple.mpegurl";
+
+    @TempDir Path tmp;
+    @LocalServerPort int port;
+    @Autowired MockMvc mvc;
+    @Autowired ObjectMapper json;
+    @Autowired UserRepository users;
+    @Autowired UserService userService;
+    @Autowired FilesService files;
+    @Autowired UploadService uploads;
+    @Autowired JobService jobs;
+    @Autowired TranscodeService transcode;
+    @Autowired FileVersionRepository versions;
+    @Autowired DerivedStore derived;
+    @Autowired PnasProperties properties;
+    @Autowired JdbcTemplate jdbc;
+
+    @Test
+    void playsDirectMp4WithRangeAndCanForceHls() throws Exception {
+        Auth admin = login("admin", "admin-secret");
+        byte[] mp4 = Files.readAllBytes(FfmpegTranscodeEngineTest.video(tmp.resolve("clip.mp4"), 360, "libx264", true));
+        UUID node = upload(admin, home(admin), "direct-" + UUID.randomUUID() + ".mp4", mp4);
+
+        var pending = ticket(admin, node);
+        assertThat(pending.get("transcodeStatus").asText()).isEqualTo("PENDING");
+        assertThat(pending.get("mode").asText()).isEqualTo("TRANSCODING");
+        ticket(admin, node);
+        assertThat(jobCount(node)).isEqualTo(1);
+        drainDueJobs(jobs);
+        var ready = ticket(admin, node);
+        assertThat(ready.get("mode").asText()).isEqualTo("DIRECT");
+        assertThat(ready.get("videoCodec").asText()).isEqualTo("h264");
+        assertThat(ready.get("audioCodec").asText()).isEqualTo("aac");
+        assertThat(ready.get("hlsUrl").isNull()).isTrue();
+
+        var response = download(ready.get("directUrl").asText(), "bytes=3-9");
+        assertThat(response.statusCode()).isEqualTo(206);
+        assertThat(response.headers().firstValue(HttpHeaders.ACCEPT_RANGES)).contains("bytes");
+        assertThat(response.headers().firstValue(HttpHeaders.CONTENT_RANGE)).contains("bytes 3-9/" + mp4.length);
+        assertThat(response.headers().firstValue(HttpHeaders.CONTENT_DISPOSITION)).contains("inline");
+        assertThat(response.headers().firstValue(HttpHeaders.CONTENT_TYPE)).contains("video/mp4");
+        assertThat(response.body()).containsExactly(Arrays.copyOfRange(mp4, 3, 10));
+
+        UUID job = UUID.fromString(body(auth(admin, post(path(node, "/transcode")))
+            .andExpect(status().isAccepted())).get("jobId").asText());
+        auth(admin, post(path(node, "/transcode"))).andExpect(status().isAccepted())
+            .andExpect(jsonPath("$.jobId").value(job.toString()));
+        drainDueJobs(jobs);
+        auth(admin, get(path(node, "/status"))).andExpect(status().isOk())
+            .andExpect(jsonPath("$.transcodeStatus").value("READY"));
+        assertThat(jdbc.queryForList("select action from audit_events where resource_id = ?", String.class, node.toString()))
+            .contains("STREAM_TRANSCODE_TRIGGER", "STREAM_TRANSCODE_FINISH");
+    }
+
+    @Test
+    void publishesAndServesCompleteTicketedHlsWithUntouchedDiskPlaylists() throws Exception {
+        Auth admin = login("admin", "admin-secret");
+        UUID node = mkv(admin, 720);
+        var initial = ticket(admin, node);
+        assertThat(initial.get("transcodeStatus").asText()).isEqualTo("PENDING");
+        assertThat(initial.get("hlsUrl").isNull()).isTrue();
+        drainDueJobs(jobs);
+
+        auth(admin, get(path(node, "/status"))).andExpect(status().isOk())
+            .andExpect(jsonPath("$.transcodeStatus").value("READY"))
+            .andExpect(jsonPath("$.profiles[0]").value("720p")).andExpect(jsonPath("$.profiles[1]").value("480p"));
+        var playback = ticket(admin, node);
+        String token = playback.get("ticket").asText();
+        assertThat(playback.get("mode").asText()).isEqualTo("HLS");
+        String master = playlist(playback.get("hlsUrl").asText(), token);
+        assertThat(master).contains("720p/index.m3u8?ticket=" + token, "480p/index.m3u8?ticket=" + token);
+
+        String variant = playlist(path(node, "/" + uriLine(master)), token);
+        assertThat(variant).contains("seg_00000.ts?ticket=" + token, "#EXT-X-ENDLIST");
+        var segment = download(path(node, "/720p/" + uriLine(variant)), null);
+        assertThat(segment.statusCode()).isEqualTo(200);
+        assertThat(segment.headers().firstValue(HttpHeaders.CONTENT_TYPE)).contains("video/mp2t");
+        assertThat(segment.headers().firstValue(HttpHeaders.CACHE_CONTROL)).contains("no-store");
+        byte[] bytes = segment.body();
+        assertThat(bytes).isNotEmpty();
+        assertThat(bytes[0]).isEqualTo((byte) 0x47);
+
+        Path published = derived.transcodeDir(versions.findTopByNodeIdOrderByVersionNoDesc(node)
+            .orElseThrow().getManifestSha256());
+        assertThat(Files.readString(published.resolve("master.m3u8"))).contains("720p/index.m3u8").doesNotContain("ticket=");
+        assertThat(Files.readString(published.resolve("720p/index.m3u8"))).doesNotContain("ticket=");
+        try (var siblings = Files.list(published.getParent())) {
+            assertThat(siblings.map(p -> p.getFileName().toString()).toList()).noneMatch(p -> p.startsWith(".hls-"));
+        }
+        assertThat(jdbc.queryForObject("select count(*) from stream_tickets where token_hash = ?", Integer.class,
+            Sha256.hex(token.getBytes(StandardCharsets.UTF_8)))).isEqualTo(1);
+    }
+
+    @Test
+    void rechecksTicketBindingExpiryAccountAndAclOnEveryPlaybackRoute() throws Exception {
+        Auth admin = login("admin", "admin-secret");
+        String username = "play-" + UUID.randomUUID().toString().substring(0, 8);
+        userService.createMember(username, "Playback member", "secret123");
+        Auth member = login(username, "secret123");
+        UUID node = mkv(admin, 360);
+        UUID other = upload(admin, home(admin), UUID.randomUUID() + ".mp4", new byte[]{42});
+        auth(member, post(STREAM + "/ticket").contentType(MediaType.APPLICATION_JSON)
+            .content(json.writeValueAsBytes(Map.of("nodeId", node)))).andExpect(status().isNotFound());
+        acl(admin, member, node, "r");
+        String token = ticket(member, node).get("ticket").asText();
+        drainDueJobs(jobs);
+
+        List<String> routes = List.of("/direct", "/master.m3u8", "/source/index.m3u8", "/source/seg_00000.ts");
+        for (String route : routes) {
+            mvc.perform(get(path(node, route))).andExpect(status().isUnauthorized());
+            mvc.perform(get(path(node, route)).param("ticket", "a".repeat(43))).andExpect(status().isUnauthorized());
+            mvc.perform(get(path(other, route)).param("ticket", token)).andExpect(status().isUnauthorized());
+        }
+        mvc.perform(get(path(node, "/master.m3u8")).param("ticket", token)).andExpect(status().isOk());
+        mvc.perform(get(path(node, "/unknown/index.m3u8")).param("ticket", token)).andExpect(status().isNotFound());
+        mvc.perform(get(path(node, "/source/..evil.ts")).param("ticket", token)).andExpect(status().isNotFound());
+
+        int traversalStatus = mvc.perform(get(URI.create(path(node, "/source/%2e%2e%2fseg_00000.ts?ticket=" + token))))
+            .andReturn().getResponse().getStatus();
+        assertThat(traversalStatus).isIn(400, 404);
+
+        jdbc.update("update stream_tickets set expires_at = now() - interval '1 second' where node_id = ?", node);
+        for (String route : routes) {
+            mvc.perform(get(path(node, route)).param("ticket", token)).andExpect(status().isUnauthorized());
+        }
+        String current = ticket(member, node).get("ticket").asText();
+        assertThat(jdbc.queryForObject("select count(*) from stream_tickets where node_id = ?", Integer.class, node))
+            .isEqualTo(1);
+        auth(admin, put("/api/v1/nodes/" + node + "/acl").contentType(MediaType.APPLICATION_JSON).content("[]"))
+            .andExpect(status().isOk());
+        for (String route : routes) {
+            mvc.perform(get(path(node, route)).param("ticket", current)).andExpect(status().isNotFound());
+        }
+        acl(admin, member, node, "r");
+        jdbc.update("update users set status = 'DISABLED' where id = ?", member.user().getId());
+        mvc.perform(get(path(node, "/master.m3u8")).param("ticket", current)).andExpect(status().isUnauthorized());
+
+        String adminTicket = ticket(admin, node).get("ticket").asText();
+        files.trash(admin.principal(), node);
+        mvc.perform(get(path(node, "/master.m3u8")).param("ticket", adminTicket)).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void recordsFailedProbeWithoutLeavingSourceOrQueuingDuplicateRetry() throws Exception {
+        Auth admin = login("admin", "admin-secret");
+        UUID node = upload(admin, home(admin), UUID.randomUUID() + ".mkv", new byte[]{42});
+        ticket(admin, node);
+        UUID jobId = jdbc.queryForObject(
+            "select id from jobs where type = 'stream.transcode' and payload ->> 'nodeId' = ?", UUID.class, node.toString());
+        try {
+            drainDueJobs(jobs);
+            auth(admin, get(path(node, "/status"))).andExpect(status().isOk())
+                .andExpect(jsonPath("$.transcodeStatus").value("FAILED"))
+                .andExpect(jsonPath("$.error").value(org.hamcrest.Matchers.startsWith("ffprobe 退出码")));
+            var version = versions.findTopByNodeIdOrderByVersionNoDesc(node).orElseThrow();
+            assertThat(derived.transcodeDir(version.getManifestSha256())).doesNotExist();
+            try (var files = Files.list(properties.dataDir().resolve("tmp"))) {
+                assertThat(files.map(file -> file.getFileName().toString()).toList())
+                    .noneMatch(name -> name.startsWith("stream-source-"));
+            }
+            assertThat(ticket(admin, node).get("transcodeStatus").asText()).isEqualTo("PENDING");
+            assertThat(jobCount(node)).isEqualTo(1);
+            assertThat(jobs.get(jobId).orElseThrow().getState()).isEqualTo("FAILED");
+        } finally {
+            jobs.cancel(jobId);
+        }
+    }
+
+    @Test
+    void collectsOutputOnlyAfterTheLastVersionReferenceIsRemoved() throws Exception {
+        Auth admin = login("admin", "admin-secret");
+        UUID node = mkv(admin, 360);
+        ticket(admin, node);
+        drainDueJobs(jobs);
+        var version = versions.findTopByNodeIdOrderByVersionNoDesc(node).orElseThrow();
+        Path bundle = derived.transcodeDir(version.getManifestSha256());
+        assertThat(bundle.resolve("master.m3u8")).exists();
+        transcode.collectUnreferenced();
+        assertThat(bundle).exists();
+        versions.deleteById(version.getId());
+        transcode.collectUnreferenced();
+        assertThat(bundle).doesNotExist();
+    }
+
+    @Test
+    void keepsSessionAndCsrfRequirementsForControlEndpoints() throws Exception {
+        Auth admin = login("admin", "admin-secret");
+        UUID id = UUID.randomUUID();
+        mvc.perform(post(STREAM + "/ticket")).andExpect(status().isUnauthorized());
+        mvc.perform(get(path(id, "/status"))).andExpect(status().isUnauthorized());
+        mvc.perform(post(path(id, "/transcode"))).andExpect(status().isUnauthorized());
+        mvc.perform(get(STREAM + "/progress/" + id)).andExpect(status().isUnauthorized());
+        mvc.perform(post(STREAM + "/ticket").cookie(admin.cookie())).andExpect(status().isForbidden());
+        mvc.perform(post(path(id, "/transcode")).cookie(admin.cookie())).andExpect(status().isForbidden());
+    }
+
+    private String playlist(String url, String token) throws Exception {
+        var response = mvc.perform(get(URI.create(url))).andExpect(status().isOk())
+            .andExpect(content().contentType(PLAYLIST_TYPE)).andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+            .andReturn().getResponse().getContentAsString();
+        assertThat(response).startsWith("#EXTM3U").contains("?ticket=" + token);
+        return response;
+    }
+
+    private HttpResponse<byte[]> download(String url, String range) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + url)).timeout(Duration.ofSeconds(5));
+        if (range != null) request.header(HttpHeaders.RANGE, range);
+        try (var client = HttpClient.newHttpClient()) {
+            return client.send(request.GET().build(), HttpResponse.BodyHandlers.ofByteArray());
+        }
+    }
+
+    private static String uriLine(String playlist) {
+        return playlist.lines().filter(line -> !line.isBlank() && !line.startsWith("#")).findFirst().orElseThrow();
+    }
+
+    private JsonNode ticket(Auth auth, UUID node) throws Exception {
+        return body(auth(auth, post(STREAM + "/ticket").contentType(MediaType.APPLICATION_JSON)
+            .content(json.writeValueAsBytes(Map.of("nodeId", node)))).andExpect(status().isOk()));
+    }
+
+    private void acl(Auth admin, Auth member, UUID node, String perms) throws Exception {
+        auth(admin, put("/api/v1/nodes/" + node + "/acl").contentType(MediaType.APPLICATION_JSON).content(
+            json.writeValueAsBytes(List.of(Map.of("principalType", "USER", "principalId", member.user().getId(),
+                "perms", perms, "inherit", true))))).andExpect(status().isOk());
+    }
+
+    private int jobCount(UUID node) {
+        return jdbc.queryForObject("select count(*) from jobs where type = 'stream.transcode' and payload ->> 'nodeId' = ?",
+            Integer.class, node.toString());
+    }
+
+    private UUID mkv(Auth admin, int height) throws Exception {
+        byte[] bytes = Files.readAllBytes(FfmpegTranscodeEngineTest.video(tmp.resolve("clip.mkv"), height, "mpeg4", false));
+        return upload(admin, home(admin), UUID.randomUUID() + ".mkv", bytes);
+    }
+
+    private UUID home(Auth owner) {
+        return files.ensureUserHome(owner.user()).getId();
+    }
+
+    private UUID upload(Auth owner, UUID parent, String filename, byte[] bytes) {
+        UUID upload = uploads.start(owner.user(), parent, filename, bytes.length);
+        uploads.acceptChunk(owner.user().getId(), upload, 0, new ByteArrayInputStream(bytes), Sha256.hex(bytes));
+        return uploads.complete(owner.user().getId(), upload).nodeId();
+    }
+
+    private record Auth(User user, Cookie cookie, String csrf) {
+        SessionPrincipal principal() {
+            return new SessionPrincipal(user.getId(), user.getUsername(), user.getRole(), null);
+        }
+    }
+
+    private Auth login(String username, String password) throws Exception {
+        var response = mvc.perform(post("/api/v1/auth/login").contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("username", username, "password", password))))
+            .andExpect(status().isOk()).andReturn().getResponse();
+        return new Auth(users.findByUsername(username).orElseThrow(), response.getCookie("PNAS_SESSION"),
+            response.getHeader("X-CSRF-Token"));
+    }
+
+    private ResultActions auth(Auth auth, MockHttpServletRequestBuilder request) throws Exception {
+        return mvc.perform(request.cookie(auth.cookie()).header("X-CSRF", auth.csrf()));
+    }
+
+    private JsonNode body(ResultActions result) throws Exception {
+        return json.readTree(result.andReturn().getResponse().getContentAsByteArray());
+    }
+
+    private static String path(UUID node, String suffix) {
+        return STREAM + "/" + node + suffix;
+    }
+}

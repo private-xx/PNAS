@@ -19,6 +19,7 @@ public class SecurityConfig {
 
     public static final String COOKIE = "PNAS_SESSION";
     public static final String CSRF_HEADER = "X-CSRF";
+    private static final String STREAM_FILE = "/api/v1/stream/{nodeId:[a-fA-F0-9-]{36}}";
 
     @Bean
     PasswordEncoder passwordEncoder() { return Argon2PasswordEncoder.defaultsForSpringSecurity_v5_8(); }
@@ -37,9 +38,15 @@ public class SecurityConfig {
                 .dispatcherTypeMatchers(DispatcherType.ASYNC).permitAll()
                 .requestMatchers(HttpMethod.POST, "/api/v1/auth/login").permitAll()
                 .requestMatchers(HttpMethod.GET, "/api/v1/auth/session").permitAll()
+                .requestMatchers(HttpMethod.GET, STREAM_FILE + "/direct", STREAM_FILE + "/master.m3u8",
+                    STREAM_FILE + "/{profile}/index.m3u8", STREAM_FILE + "/{profile}/{segment:.+\\.ts}").permitAll()
                 .requestMatchers("/actuator/health", "/actuator/info").permitAll()
                 .requestMatchers("/api/v1/audit/**", "/api/v1/backup/outbound/**", "/api/v1/backup/scrub/**")
                     .hasRole("ADMIN")
+                .requestMatchers(HttpMethod.POST, "/api/v1/libraries", "/api/v1/libraries/**").hasRole("ADMIN")
+                .requestMatchers(HttpMethod.PATCH, "/api/v1/libraries/**").hasRole("ADMIN")
+                .requestMatchers(HttpMethod.DELETE, "/api/v1/libraries/**").hasRole("ADMIN")
+                .requestMatchers(HttpMethod.PUT, "/api/v1/libraries/**").hasRole("ADMIN")
                 .anyRequest().authenticated())
             // 未登录 → 401,已登录但无权 → 403(统一 JSON 错误体,避免默认 HTML/403 混淆)
             .exceptionHandling(e -> e
