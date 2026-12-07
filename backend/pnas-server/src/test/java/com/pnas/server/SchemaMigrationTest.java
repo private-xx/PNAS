@@ -125,6 +125,35 @@ class SchemaMigrationTest extends AbstractIntegrationTest {
             && i.endsWith("(user_id, dedupe_key, created_at DESC) WHERE (dedupe_key IS NOT NULL)"));
     }
 
+    @Test
+    void streamingTablesHaveExpectedColumnsAndIndexes() {
+        assertThat(columnsOf("libraries")).containsExactlyInAnyOrder(
+            "id", "name", "root_node_id", "type", "options", "created_by", "created_at", "updated_at");
+        assertThat(columnsOf("library_items")).containsExactlyInAnyOrder(
+            "id", "library_id", "node_id", "title", "release_year", "season_no", "episode_no",
+            "overview", "poster_sha", "meta", "manual_override", "created_at", "updated_at");
+        assertThat(columnsOf("transcode_assets")).containsExactlyInAnyOrder(
+            "id", "file_version_id", "node_id", "version_sha", "status", "video_codec", "audio_codec",
+            "width", "height", "duration_ms", "profiles", "error", "created_at", "updated_at");
+        assertThat(columnsOf("playback_progress")).containsExactlyInAnyOrder(
+            "user_id", "node_id", "position_sec", "duration_sec", "completed", "updated_at");
+        assertThat(columnsOf("stream_tickets")).containsExactlyInAnyOrder(
+            "id", "token_hash", "user_id", "node_id", "expires_at", "created_at");
+
+        var indexes = jdbc.queryForList("""
+            select indexdef from pg_indexes where schemaname = 'public'
+            and tablename in ('library_items', 'transcode_assets', 'playback_progress', 'stream_tickets')
+            """, String.class);
+        assertThat(indexes).anyMatch(i -> i.contains("ix_library_items_lib_title")
+            && i.endsWith("(library_id, title, id)"));
+        assertThat(indexes).anyMatch(i -> i.contains("ix_library_items_node") && i.endsWith("(node_id)"));
+        assertThat(indexes).anyMatch(i -> i.contains("ix_transcode_assets_node") && i.endsWith("(node_id)"));
+        assertThat(indexes).anyMatch(i -> i.contains("ix_transcode_assets_sha") && i.endsWith("(version_sha)"));
+        assertThat(indexes).anyMatch(i -> i.contains("ix_playback_progress_user_updated")
+            && i.endsWith("(user_id, updated_at DESC)"));
+        assertThat(indexes).anyMatch(i -> i.contains("ix_stream_tickets_expires") && i.endsWith("(expires_at)"));
+    }
+
     private List<String> columnsOf(String table) {
         return jdbc.queryForList("""
             select column_name from information_schema.columns
