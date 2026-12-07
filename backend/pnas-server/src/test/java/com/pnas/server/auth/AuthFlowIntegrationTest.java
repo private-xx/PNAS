@@ -11,6 +11,7 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 
+import java.util.Locale;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -123,14 +124,22 @@ class AuthFlowIntegrationTest extends AbstractIntegrationTest {
 
     @Test
     void repeatedFailuresLockTheAccount() throws Exception {
-        String username = "lock-" + java.util.UUID.randomUUID().toString().substring(0, 8);
-        String bad = "{\"username\":\"" + username + "\",\"password\":\"wrong-password\"}";
+        String username = "lock-" + UUID.randomUUID();
+        users.save(User.create(username, "Locked member", encoder.encode("secret123"), User.Role.MEMBER));
 
         for (int i = 0; i < 5; i++) {
+            String spelling = i % 2 == 0 ? " " + username + " " : username.toUpperCase(Locale.ROOT);
             mvc.perform(post("/api/v1/auth/login")
-                    .contentType(MediaType.APPLICATION_JSON).content(bad))
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content("""
+                        {"username":"%s","password":"wrong-password"}
+                        """.formatted(spelling)))
                 .andExpect(status().isUnauthorized());
         }
+        assertThat(jdbc.queryForList("""
+            select lock_level from login_attempts
+            where scope = 'USER' and key = ? and locked_until > now()
+            """, Integer.class, username)).containsExactly(1);
         // 第 6 次即使密码正确也应被锁定(FR-AUTH-03 失败锁定)
         mvc.perform(post("/api/v1/auth/login")
                 .contentType(MediaType.APPLICATION_JSON)

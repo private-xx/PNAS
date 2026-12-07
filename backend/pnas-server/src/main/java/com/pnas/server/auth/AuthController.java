@@ -9,14 +9,19 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseCookie;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 @RestController
 @RequestMapping("/api/v1/auth")
@@ -34,8 +39,10 @@ public class AuthController {
     public record LoginRequest(String username, String password) {}
 
     @PostMapping("/login")
-    public Map<String, String> login(@RequestBody LoginRequest req, HttpServletResponse res) {
-        String combined = auth.createSession(req.username(), req.password());
+    public Map<String, String> login(@RequestBody LoginRequest req,
+                                     @RequestHeader(name = HttpHeaders.USER_AGENT, required = false) String userAgent,
+                                     HttpServletResponse res) {
+        String combined = auth.createSession(req.username(), req.password(), sanitizeUserAgent(userAgent));
         String[] parts = combined.split("\\|", 2);
         ResponseCookie c = ResponseCookie.from("PNAS_SESSION", parts[0])
             .httpOnly(true)
@@ -82,5 +89,34 @@ public class AuthController {
         return Map.of("username", u.getUsername(),
             "displayName", u.getDisplayName(),
             "role", u.getRole().name());
+    }
+
+    @GetMapping("/sessions")
+    public List<AuthService.SessionDto> sessions(@AuthenticationPrincipal SessionPrincipal me) {
+        return auth.listSessions(requireSession(me));
+    }
+
+    @DeleteMapping("/sessions/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void revokeSession(@AuthenticationPrincipal SessionPrincipal me, @PathVariable UUID id) {
+        auth.revokeSession(requireSession(me), id);
+    }
+
+    @PostMapping("/sessions/revoke-others")
+    public Map<String, Integer> revokeOtherSessions(@AuthenticationPrincipal SessionPrincipal me) {
+        return Map.of("revoked", auth.revokeOtherSessions(requireSession(me)));
+    }
+
+    private static SessionPrincipal requireSession(SessionPrincipal me) {
+        if (me == null || me.sessionId() == null) {
+            throw new BusinessException(ErrorCode.UNAUTHORIZED, HttpStatus.UNAUTHORIZED, "未登录会话");
+        }
+        return me;
+    }
+
+    private static String sanitizeUserAgent(String value) {
+        if (value == null) return null;
+        return value.codePoints().filter(cp -> !Character.isISOControl(cp)).limit(256)
+            .collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append).toString();
     }
 }
