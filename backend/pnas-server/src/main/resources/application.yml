@@ -61,6 +61,10 @@ pnas:
   jobs:
     scheduler-enabled: ${PNAS_JOBS_SCHEDULER:true}
     interval-ms: ${PNAS_JOBS_INTERVAL_MS:5000}
+  notify:
+    webhook-allow-private-addresses: ${PNAS_NOTIFY_WEBHOOK_ALLOW_PRIVATE_ADDRESSES:false}
+    webhook-timeout-seconds: ${PNAS_NOTIFY_WEBHOOK_TIMEOUT_SECONDS:10}
+    webhook-max-retries: ${PNAS_NOTIFY_WEBHOOK_MAX_RETRIES:2}
 
 logging:
   level:

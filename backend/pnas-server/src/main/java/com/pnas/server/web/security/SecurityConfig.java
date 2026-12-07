@@ -61,6 +61,7 @@ public class SecurityConfig {
                 .requestMatchers(HttpMethod.GET, STREAM_FILE + "/direct", STREAM_FILE + "/master.m3u8",
                     STREAM_FILE + "/{profile}/index.m3u8", STREAM_FILE + "/{profile}/{segment:.+\\.ts}").permitAll()
                 .requestMatchers("/actuator/health", "/actuator/info").permitAll()
+                .requestMatchers("/api/v1/admin/**").hasRole("ADMIN")
                 .requestMatchers("/api/v1/users", "/api/v1/users/**").hasRole("ADMIN")
                 .requestMatchers("/api/v1/audit/**", "/api/v1/backup/outbound/**", "/api/v1/backup/scrub/**")
                     .hasRole("ADMIN")
