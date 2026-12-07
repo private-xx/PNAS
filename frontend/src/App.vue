@@ -24,6 +24,7 @@ async function logout() {
         <router-link to="/">文件</router-link>
         <router-link to="/media">媒体</router-link>
         <router-link to="/media/albums">相册</router-link>
+        <router-link to="/cinema">影音</router-link>
         <router-link to="/backup">备份</router-link>
         <router-link v-if="session.isAdmin" to="/admin/jobs">任务</router-link>
         <router-link v-if="session.isAdmin" to="/admin/audit">审计</router-link>
@@ -81,5 +82,18 @@ async function logout() {
 }
 .content {
   flex: 1;
+}
+@media (max-width: 720px) {
+  .topbar {
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+  .nav {
+    order: 1;
+    width: 100%;
+    flex-wrap: wrap;
+    gap: 0.5rem 0.9rem;
+    margin-left: 0;
+  }
 }
 </style>

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import * as mediaApi from '@/api/media'
-import { sizeText } from '@/utils/format'
+import { durationText, sizeText } from '@/utils/format'
 
 const props = defineProps<{ items: mediaApi.TimelineItem[] }>()
 const index = defineModel<number>('index', { default: -1 })
@@ -45,16 +45,6 @@ watch(current, (item) => {
 const durationMs = computed<number | null>(
   () => detail.value?.durationMs ?? current.value?.durationMs ?? null,
 )
-
-/** 毫秒 → m:ss / h:mm:ss。 */
-function durationText(ms: number): string {
-  const total = Math.round(ms / 1000)
-  const h = Math.floor(total / 3600)
-  const m = Math.floor((total % 3600) / 60)
-  const s = total % 60
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`
-}
 
 /** 旋转 90°/270° 时交换尺寸约束,避免大图越出舞台(纯 CSS transform,不改布局)。 */
 const imageStyle = computed(() => ({
