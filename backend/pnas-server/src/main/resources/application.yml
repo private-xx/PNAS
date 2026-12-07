@@ -23,7 +23,7 @@ spring:
 
 server:
   port: 8080
-  forward-headers-strategy: framework   # 位于 nginx 之后时保留真实协议/来源
+  forward-headers-strategy: framework   # 内网接收 nginx 转发协议，审计 IP 仍取原始连接
 
 management:
   endpoints:

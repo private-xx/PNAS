@@ -1,0 +1,18 @@
+# 在 deploy/ 下运行 docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d --build
+# PNAS_TLS_CERT_DIR 中应已存在 server.crt 和 server.key。
+services:
+  app:
+    environment:
+      PNAS_REQUIRE_TLS: "true"
+
+  web:
+    environment:
+      PNAS_HTTPS_PORT: "${PNAS_HTTPS_PORT:-8443}"
+    volumes:
+      - ./nginx/tls.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./nginx/security-headers.conf:/etc/nginx/pnas-security-headers.conf:ro
+      - ./nginx/redirect-port.conf.template:/etc/nginx/templates/redirect-port/port.conf.template:ro
+      - ${PNAS_TLS_CERT_DIR:-./certs}:/etc/nginx/certs:ro
+    ports:
+      - "${PNAS_HTTPS_PORT:-8443}:443"
+      - "${PNAS_HTTP_PORT:-8080}:80"

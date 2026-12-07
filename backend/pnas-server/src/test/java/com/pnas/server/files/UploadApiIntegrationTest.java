@@ -80,7 +80,10 @@ class UploadApiIntegrationTest extends AbstractIntegrationTest {
         var download = mvc.perform(get("/api/v1/nodes/{id}/content", nodeId)
                 .header("Cookie", admin.cookie()))
             .andExpect(status().isOk())
+            .andExpect(request().asyncStarted())
             .andReturn();
+        // StreamingResponseBody 完成后才能断言下载字节。
+        assertThat(download.getAsyncResult(5000)).isNull();
         assertThat(download.getResponse().getContentAsByteArray()).isEqualTo(content);
     }
 
