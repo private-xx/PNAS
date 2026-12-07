@@ -42,7 +42,7 @@ class JobQueueTest extends AbstractIntegrationTest {
     void echoJobRunsAndWritesResult() {
         UUID id = jobs.enqueue("echo", Map.of("msg", "hi"));
 
-        int executed = jobs.claimAndRunAllNow();
+        int executed = drainDueJobs(jobs);
 
         assertThat(executed).isGreaterThanOrEqualTo(1);
         Job job = jobs.get(id).orElseThrow();
@@ -75,13 +75,13 @@ class JobQueueTest extends AbstractIntegrationTest {
     void priorityAndDelayAreHonoured() {
         // 延迟任务:到期前不应被领取
         UUID delayed = jobs.enqueue("echo", Map.of("msg", "later"), 0, 3600);
-        jobs.claimAndRunAllNow();
+        drainDueJobs(jobs);
         assertThat(jobs.get(delayed).orElseThrow().getState()).isEqualTo(Job.QUEUED);
 
-        // 优先级:同一轮内高优先级先执行(此处只断言两者都被执行且优先级写入正确)
+        // 优先级:高优先级先执行，共享队列上两条任务可能分属不同批次。
         UUID low = jobs.enqueue("echo", Map.of("msg", "low"), 1, 0);
         UUID high = jobs.enqueue("echo", Map.of("msg", "high"), 9, 0);
-        jobs.claimAndRunAllNow();
+        drainDueJobs(jobs);
         assertThat(jobs.get(low).orElseThrow().getState()).isEqualTo(Job.SUCCESS);
         assertThat(jobs.get(high).orElseThrow().getState()).isEqualTo(Job.SUCCESS);
         assertThat(jobs.get(high).orElseThrow().getPriority()).isEqualTo(9);
@@ -90,7 +90,7 @@ class JobQueueTest extends AbstractIntegrationTest {
     @Test
     void retryRejectsNonTerminalStates() {
         UUID id = jobs.enqueue("echo", Map.of("msg", "x"));
-        jobs.claimAndRunAllNow();
+        drainDueJobs(jobs);
         assertThat(jobs.get(id).orElseThrow().getState()).isEqualTo(Job.SUCCESS);
 
         assertThat(org.junit.jupiter.api.Assertions.assertThrows(

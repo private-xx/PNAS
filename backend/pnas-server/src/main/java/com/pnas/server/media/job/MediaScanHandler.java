@@ -4,7 +4,6 @@ import com.pnas.server.job.domain.Job;
 import com.pnas.server.job.JobHandler;
 import com.pnas.server.job.JobService;
 import com.pnas.server.media.MediaIngestService;
-import com.pnas.server.media.domain.MediaKind;
 import com.pnas.server.media.domain.ThumbStatus;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
@@ -42,7 +41,7 @@ public class MediaScanHandler implements JobHandler {
             return Map.of("skipped", true);
         }
         var r = result.get();
-        if (r.kind() == MediaKind.IMAGE && r.thumbStatus() == ThumbStatus.PENDING) {
+        if (r.thumbStatus() == ThumbStatus.PENDING) {
             for (int size : THUMB_SIZES) {
                 jobs.getObject().enqueue("media.thumb", Map.of(
                     "nodeId", nodeId.toString(),

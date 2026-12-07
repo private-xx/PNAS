@@ -17,6 +17,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.test.context.TestPropertySource;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -34,6 +35,7 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+@TestPropertySource(properties = "pnas.stream.ffmpeg-thumbnails-enabled=false")
 class MediaIngestServiceTest extends AbstractIntegrationTest {
 
     @Autowired MediaIngestService ingest;
@@ -122,7 +124,7 @@ class MediaIngestServiceTest extends AbstractIntegrationTest {
     }
 
     @Test
-    void unsupportedImageIsIngestedAsSkipped() throws Exception {
+    void heicIsIngestedAsSkippedWhenFfmpegThumbnailsAreDisabled() throws Exception {
         var admin = users.findByUsername("admin").orElseThrow();
         var built = upload(admin, "photo-" + UUID.randomUUID() + ".heic",
             TestImages.plainJpeg(64, 64));

@@ -79,7 +79,7 @@ class StreamApiIntegrationTest extends AbstractIntegrationTest {
         assertThat(pending.get("mode").asText()).isEqualTo("TRANSCODING");
         ticket(admin, node);
         assertThat(jobCount(node)).isEqualTo(1);
-        jobs.runDue();
+        drainDueJobs(jobs);
         var ready = ticket(admin, node);
         assertThat(ready.get("mode").asText()).isEqualTo("DIRECT");
         assertThat(ready.get("videoCodec").asText()).isEqualTo("h264");
@@ -98,7 +98,7 @@ class StreamApiIntegrationTest extends AbstractIntegrationTest {
             .andExpect(status().isAccepted())).get("jobId").asText());
         auth(admin, post(path(node, "/transcode"))).andExpect(status().isAccepted())
             .andExpect(jsonPath("$.jobId").value(job.toString()));
-        jobs.runDue();
+        drainDueJobs(jobs);
         auth(admin, get(path(node, "/status"))).andExpect(status().isOk())
             .andExpect(jsonPath("$.transcodeStatus").value("READY"));
         assertThat(jdbc.queryForList("select action from audit_events where resource_id = ?", String.class, node.toString()))
@@ -112,7 +112,7 @@ class StreamApiIntegrationTest extends AbstractIntegrationTest {
         var initial = ticket(admin, node);
         assertThat(initial.get("transcodeStatus").asText()).isEqualTo("PENDING");
         assertThat(initial.get("hlsUrl").isNull()).isTrue();
-        jobs.runDue();
+        drainDueJobs(jobs);
 
         auth(admin, get(path(node, "/status"))).andExpect(status().isOk())
             .andExpect(jsonPath("$.transcodeStatus").value("READY"))
@@ -156,7 +156,7 @@ class StreamApiIntegrationTest extends AbstractIntegrationTest {
             .content(json.writeValueAsBytes(Map.of("nodeId", node)))).andExpect(status().isNotFound());
         acl(admin, member, node, "r");
         String token = ticket(member, node).get("ticket").asText();
-        jobs.runDue();
+        drainDueJobs(jobs);
 
         List<String> routes = List.of("/direct", "/master.m3u8", "/source/index.m3u8", "/source/seg_00000.ts");
         for (String route : routes) {
@@ -201,7 +201,7 @@ class StreamApiIntegrationTest extends AbstractIntegrationTest {
         UUID jobId = jdbc.queryForObject(
             "select id from jobs where type = 'stream.transcode' and payload ->> 'nodeId' = ?", UUID.class, node.toString());
         try {
-            jobs.runDue();
+            drainDueJobs(jobs);
             auth(admin, get(path(node, "/status"))).andExpect(status().isOk())
                 .andExpect(jsonPath("$.transcodeStatus").value("FAILED"))
                 .andExpect(jsonPath("$.error").value(org.hamcrest.Matchers.startsWith("ffprobe 退出码")));
@@ -224,7 +224,7 @@ class StreamApiIntegrationTest extends AbstractIntegrationTest {
         Auth admin = login("admin", "admin-secret");
         UUID node = mkv(admin, 360);
         ticket(admin, node);
-        jobs.runDue();
+        drainDueJobs(jobs);
         var version = versions.findTopByNodeIdOrderByVersionNoDesc(node).orElseThrow();
         Path bundle = derived.transcodeDir(version.getManifestSha256());
         assertThat(bundle.resolve("master.m3u8")).exists();

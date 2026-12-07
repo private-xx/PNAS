@@ -58,19 +58,6 @@ class MediaApiIntegrationTest extends AbstractIntegrationTest {
             res.getResponse().getHeader("X-CSRF-Token"));
     }
 
-    /**
-     * 同步跑完所有已到期任务:scan 会再入队 thumb,reindex 满批时会自链式入队下一批,
-     * 因此必须循环到队列不再有到期任务(与 {@code MediaJobsTest} 的口径一致)。
-     */
-    private void drainJobs() {
-        int rounds = 0;
-        while (jobs.claimAndRunAllNow() > 0) {
-            if (++rounds > 100) {
-                throw new AssertionError("媒体任务队列在 100 轮内未收敛");
-            }
-        }
-    }
-
     /** 上传一份内容到 admin home 并跑完媒体任务,返回节点名(用于在时间线中定位资产)。 */
     private String uploadAndIndex(String name, byte[] content) throws Exception {
         var admin = users.findByUsername("admin").orElseThrow();
@@ -79,7 +66,7 @@ class MediaApiIntegrationTest extends AbstractIntegrationTest {
         uploads.acceptChunk(admin.getId(), uploadId, 0, new ByteArrayInputStream(content),
             Sha256.hex(content));
         uploads.complete(admin.getId(), uploadId);
-        drainJobs();
+        drainDueJobs(jobs);
         return name;
     }
 
@@ -171,7 +158,7 @@ class MediaApiIntegrationTest extends AbstractIntegrationTest {
         }
         var auth = login("admin", "admin-secret");
 
-        mvc.perform(get("/api/v1/media/timeline").header("Cookie", auth.cookie()))
+        mvc.perform(get("/api/v1/media/timeline").param("limit", "200").header("Cookie", auth.cookie()))
             .andExpect(status().isOk())
             .andExpect(jsonPath("$[*].assetId").value(hasItem(assetId)));
 
@@ -255,27 +242,6 @@ class MediaApiIntegrationTest extends AbstractIntegrationTest {
             .contains(currentYear);
         List<String> albumPeriods = JsonPath.read(albumsJson, "$[*].months[*].period");
         assertThat(albumPeriods).as("当前年份应至少有一个月桶").contains(currentPeriod);
-    }
-
-    @Test
-    void heicNamedUploadHasSkippedThumbsAndThumbEndpointIs404() throws Exception {
-        var auth = login("admin", "admin-secret");
-        // 内容是合法 JPEG,但扩展名是 .heic:入库认得是图片并置 SKIPPED(不尝试解码),
-        // 因此缩略图端点必须以 thumb_unsupported 契约返回 404,而不是 500/空响应。
-        byte[] jpeg = TestImages.jpegWithExif(LocalDateTime.of(2026, 6, 3, 10, 0),
-            1.0, 2.0, 1, 64, 48);
-        String assetId = assetIdByName(auth,
-            uploadAndIndex("api-skip-" + UUID.randomUUID() + ".heic", jpeg));
-
-        mvc.perform(get("/api/v1/media/assets/{id}", assetId).header("Cookie", auth.cookie()))
-            .andExpect(status().isOk())
-            .andExpect(jsonPath("$.kind").value("IMAGE"))
-            .andExpect(jsonPath("$.thumbStatus").value("SKIPPED"));
-
-        mvc.perform(get("/api/v1/media/assets/{id}/thumb", assetId)
-                .param("size", "256").header("Cookie", auth.cookie()))
-            .andExpect(status().isNotFound())
-            .andExpect(jsonPath("$.code").value("thumb_unsupported"));
     }
 
     @Test
