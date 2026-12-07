@@ -1,6 +1,6 @@
 # PNAS 进度记录
 
-> 记录每个里程碑的关键结果与断点信息,便于随时恢复。2026-12-04 更新 M4b 交付、合并后加固与恢复演练记录。
+> 记录每个里程碑的关键结果与断点信息,便于随时恢复。2026-12-07 更新 M5a 交付与 M3 兼容复测。
 
 ## M4a/M3/M2 技术债收敛（分支 `chore/tech-debt`）
 
@@ -21,8 +21,19 @@
 | M3 | 媒体(时间线 / 日期相册 / 缩略图 / 视频播放) | ✅ **已合并进 `main`**(PR #2,合并提交 `3b12e96`):13 个任务实现完成;后端全套件 **126/126**、前端构建 PASS;验收 **PASS=42 / FAIL=0**;SC-3 时间线首屏 1000 条实测中位数 **0.0287s / 修复后复测 0.0217s**(预算 ≤2s);交付与决策见 [m3-delivery.md](m3-delivery.md) |
 | M4 | 备份(桌面 Agent) | ✅ **M4a 已合并进 `main`**(PR #3,合并提交 `bcbc4c9`)。里程碑验收 **PASS=36/FAIL=0**,macOS app-image 打包通过。Windows 打包与其余备份范围见下文。 |
 | M4b | NAS 出站备份、完整性巡检、站内告警、整机恢复 | ✅ `m4b-outbound-backup` 已交付。恢复演练 **PASS=22 / FAIL=0**，见 [恢复手册及报告](recovery-playbook.md)。 |
-| M5–M6 | 流媒体加固 / 验收 | 待启动 |
+| M5a | 媒体库、影音流媒体与扩展缩略图 | ✅ `m5a-streaming` 已交付。[设计](superpowers/specs/2026-12-07-m5a-streaming-design.md) · [验收脚本](../scripts/acceptance-m5a.sh) |
+| M5b–M6 | 安全加固、外网访问 / 试运行与文档 | 待启动 |
 | M7 | 后续立项(镜像同步、移动通道评估等 Could 项) | 待启动 |
+
+## M5a 完成情况（2026-12-07）
+
+- V9 新增媒体库、条目、续播进度和转码状态。媒体库支持电影、剧集和照片，按文件名识别标题、年份和季集，重扫保留人工元数据和海报。影院页提供海报墙、标题搜索、管理员编辑和直放/HLS 播放器。库和条目的可见性沿用节点 ACL，进度按用户与节点保存。[M5a 设计](superpowers/specs/2026-12-07-m5a-streaming-design.md)
+- 兼容视频可按 Range 直放，其余视频按需转码为 H.264/AAC HLS，根据源尺寸选择 720p 和 480p。播放票据限时、绑定用户与节点，读取清单和分片时重新校验 ACL。时间线复用 256/512 JPEG 缓存，支持视频首秒封面和 WebP、HEIC/HEIF、AVIF 缩略图。无法解码的文件标记为 `SKIPPED`。
+- 脚本使用 FFmpeg 生成两个 2 秒样本和 JPEG 海报，覆盖 E1/E2/E3/E5/E6。验收检查刮削、条件读取、ACL 与续播隔离、Range 206、两档 HLS、分片、票据及视频封面。撤销成员目录读权限后，原票据实测立即返回 404。[M5a 验收脚本](../scripts/acceptance-m5a.sh)
+- 最新 JAR 在 `pnas-acc-db` 的独立临时库和 `127.0.0.1:8097` 实跑。启用了任务调度、FFmpeg 缩略图和 Tomcat 访问日志，使用带 `libx264` 的本机 FFmpeg。M5a 使用自动探测和 `PNAS_FFMPEG_BIN` 覆盖连续两轮，均为 **PASS=91 / FAIL=0**。同一实例运行 M3 得到 **PASS=42 / FAIL=0**。三轮访问日志分别为 78、77 和 59 条，HTTP 500 和服务端错误均为 0。
+- M3 的 2 KiB 占位 MP4 封面状态为 `SKIPPED`。数据库记录显示上传和重建共执行 2 个成功的 `media.scan` 与 4 个成功跳过的 `media.thumb`，失败和重试均为 0。验收结束后关闭 Java 进程，删除临时库和包含 Tomcat 工作目录的临时目录。[M3 验收脚本](../scripts/acceptance-m3.sh)
+- 全量门禁在 JDK 21 下通过，后端 **243/243 PASS**（含 6 项 ArchUnit），Agent **60/60 PASS**，两套件失败、错误和跳过均为 0。前端在 Node.js 22.17.1 上通过 `npm run typecheck && npm run build`。
+- 后端全量使用 `mvn -o -s ../.tools/maven-settings.xml -Dpnas.stream.ffmpeg-bin=/path/to/ffmpeg test`。将同一个带 `libx264` 的 FFmpeg 所在目录放在 `PATH` 首位，供直接调用 `ffmpeg` 的测试和样本生成器使用。
 
 ## M4b 完成情况（2026-12-04）
 
@@ -85,10 +96,10 @@
   - 删除 → 时间线消失(HTTP 200 + JSON 计数 0)→ 恢复 → 重新出现(HTTP 200 + JSON 计数 1);`POST /media/reindex` → 202,等待完成后条目数不变,且资产详情 `GET /media/assets/{id}` 仍为 200、时间线仍含该节点(非恒真信号)。
 - **性能(SC-3,1000 张首屏 ≤2s)**:`bash scripts/perf-m3-timeline.sh <BASE>`(首次 T13 于 `:8090`;修复波在隔离库/`:8091` 复测)。口径:psql 直插 1000 条 `media_assets`(绕开上传),`taken_at` 从 `now()` 起按 8h 间隔向过去铺开(1000 条约 11 个月,脚本按实际 min/max 计算跨度)、`thumb_status='READY'`、`indexed_at=now()`,全部复用同一已入库版本的 `manifest_sha256/size_bytes`(blob 与缩略图各一份),只测查询 + 首屏 JSON;端点 `GET /api/v1/media/timeline?limit=60`,3 次预热 + 5 次计时,每次断言 HTTP 200 后取 `curl time_total` 中位数。
   - 实测(T13):`[0.029968, 0.029064, 0.027618, 0.028661, 0.027169]s`(N=1000,返回 60 条),**中位数 0.0287s**;**修复波复测**:同样 N=1000,5 次计时**中位数 0.0217s**(`PNAS_PERF_KEEP=1` 复跑 0.0172s、清理后 0.0179s),均判定 ✅ ≤2s(本机单实例、PostgreSQL 16 容器、库与数据盘同机;正式部署需按其硬件复测)。
-- **环境复现**:Postgres 容器 `pnas-acc-db`(host 55432,`acc/acc`,`pnas_m3`);`PNAS_JOBS_SCHEDULER_ENABLED=true`(否则媒体任务不会被领取);服务 `--server.port=8090`;Java 21 与 Maven 见下方工具链。
+- **环境复现**:Postgres 容器 `pnas-acc-db`(host 55432,`acc/acc`,`pnas_m3`);`PNAS_JOBS_SCHEDULER=true`(否则媒体任务不会被领取);服务 `--server.port=8090`;Java 21 与 Maven 见下方工具链。
 - **已知限制与延后项(M3 接受,M5 收敛)**:
-  - HEIC/HEIF/WebP/AVIF 可入库但 `thumb_status='SKIPPED'`(纯 Java 无法解码),缩略图待 M5;
-  - 视频 `thumb_status='SKIPPED'`、无封面/海报帧,播放直接走 Range(`thumb?size=` 对视频返回 404 属预期);
+  - M3 的 HEIC/HEIF、WebP、AVIF 可入库，缩略图状态为 `SKIPPED`。M5a 已加入 FFmpeg 解码回退和 256/512 JPEG 缩略图。
+  - M3 视频使用 Range 直放，缩略图请求返回 404。M5a 已加入视频首秒封面及 256/512 JPEG 缩略图。
   - 时间线可见性按"可读根 + 子树"近似:祖先显式 DENY 时可能"列表可见、单条打开 404"(见 `MediaTimelineService#readableRoots` 注释);
   - 月桶/日期相册按 PostgreSQL 会话时区分组(与 EXIF 无时区字段按本地墙上时间解释一致),跨时区部署会整体偏移;
   - 重建索引按"每节点一个 media.scan"排队,调度器 5s/20 条,超大库重建耗时线性增长(性能脚本默认在测完后清理直插数据,以便验收脚本可重复运行);
