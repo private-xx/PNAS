@@ -50,6 +50,22 @@ class StreamingDownloadIntegrationTest extends AbstractIntegrationTest {
     @Autowired AsyncDispatchProbe asyncProbe;
 
     @Test
+    void zeroByteFileFullDownloadIsEmptyButOk() throws Exception {
+        var owner = users.findByUsername("admin").orElseThrow();
+        var home = files.ensureUserHome(owner);
+        UUID upload = uploads.start(owner, home.getId(), "empty-" + UUID.randomUUID() + ".txt", 0);
+        UUID file = uploads.complete(owner.getId(), upload).nodeId();
+        String path = "/api/v1/nodes/" + file + "/content";
+        try (var client = HttpClient.newHttpClient()) {
+            var response = get(client, path, login(client, "admin", "admin-secret"), null);
+            assertThat(response.statusCode()).isEqualTo(200);
+            assertThat(response.headers().firstValue("Content-Length")).contains("0");
+            assertThat(response.body()).isEmpty();
+            assertAsyncDispatchSucceeded(path);
+        }
+    }
+
+    @Test
     void repeatedFileAndVideoDownloadsFinishWithoutAsyncErrorsAndKeepRequestAuthorization() throws Exception {
         byte[] file = "PNAS streaming download test file".getBytes(StandardCharsets.UTF_8);
         byte[] video = new byte[4096];

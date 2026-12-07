@@ -19,6 +19,7 @@ public class SecurityConfig {
 
     public static final String COOKIE = "PNAS_SESSION";
     public static final String CSRF_HEADER = "X-CSRF";
+    private static final String STREAM_FILE = "/api/v1/stream/{nodeId:[a-fA-F0-9-]{36}}";
 
     @Bean
     PasswordEncoder passwordEncoder() { return Argon2PasswordEncoder.defaultsForSpringSecurity_v5_8(); }
@@ -37,6 +38,8 @@ public class SecurityConfig {
                 .dispatcherTypeMatchers(DispatcherType.ASYNC).permitAll()
                 .requestMatchers(HttpMethod.POST, "/api/v1/auth/login").permitAll()
                 .requestMatchers(HttpMethod.GET, "/api/v1/auth/session").permitAll()
+                .requestMatchers(HttpMethod.GET, STREAM_FILE + "/direct", STREAM_FILE + "/master.m3u8",
+                    STREAM_FILE + "/{profile}/index.m3u8", STREAM_FILE + "/{profile}/{segment:.+\\.ts}").permitAll()
                 .requestMatchers("/actuator/health", "/actuator/info").permitAll()
                 .requestMatchers("/api/v1/audit/**", "/api/v1/backup/outbound/**", "/api/v1/backup/scrub/**")
                     .hasRole("ADMIN")

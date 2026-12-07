@@ -46,13 +46,14 @@ class StreamNodeAccess {
         return acl.hasPermission(me, nodeId, 'r');
     }
 
-    void requireReadableFile(SessionPrincipal me, UUID nodeId, UUID rootId) {
+    Node requireReadableFile(SessionPrincipal me, UUID nodeId, UUID rootId) {
         Node node = nodes.findById(nodeId).orElseThrow(StreamNodeAccess::notFound);
         Set<UUID> path = activePath(node);
         if (node.getKind() != Node.Kind.FILE || path.isEmpty()
                 || (rootId != null && !path.contains(rootId)) || !canRead(me, nodeId)) {
             throw notFound();
         }
+        return node;
     }
 
     /** 回收目录时子节点不打软删除标记，读取前检查完整父链。 */

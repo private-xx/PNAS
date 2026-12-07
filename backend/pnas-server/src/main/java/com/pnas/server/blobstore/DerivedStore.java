@@ -55,7 +55,11 @@ public class DerivedStore {
     }
 
     public Path transcodeDir(String versionSha) {
-        return derivedRoot.resolve("transcode").resolve(versionSha.substring(0, 2)).resolve(versionSha);
+        return transcodeRoot().resolve(versionSha.substring(0, 2)).resolve(versionSha);
+    }
+
+    public Path transcodeRoot() {
+        return derivedRoot.resolve("transcode");
     }
 
     private static void writeJpegAtomic(Path target, byte[] jpeg) throws IOException {
