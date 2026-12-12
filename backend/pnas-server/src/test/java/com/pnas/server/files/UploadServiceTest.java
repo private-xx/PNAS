@@ -18,6 +18,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
+import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.List;
 import java.util.Set;
@@ -294,14 +295,16 @@ class UploadServiceTest extends AbstractIntegrationTest {
         var session = uploads.start(owner, files.ensureUserHome(owner).getId(), "活动-" + UUID.randomUUID(), 1);
         byte[] content = {1};
         for (int attempt = 0; attempt < 2; attempt++) {
-            jdbc.update("update upload_sessions set last_activity_at='2000-01-01' where id=?", session);
+            jdbc.update("update upload_sessions set last_activity_at=? where id=?", Timestamp.from(Instant.EPOCH), session);
             assertThatThrownBy(() -> uploads.acceptChunk(owner.getId(), session, 0,
                 new ByteArrayInputStream(content), Sha256.hex(session.toString().getBytes(StandardCharsets.UTF_8)))).isInstanceOf(BusinessException.class);
-            assertThat(jdbc.queryForObject("select last_activity_at < created_at from upload_sessions where id=?",
-                Boolean.class, session)).isTrue();
+            String activity = "select last_activity_at from upload_sessions where id=?";
+            assertThat(jdbc.queryForObject(activity, Timestamp.class, session).toInstant()).isEqualTo(Instant.EPOCH);
+            // 活动时间来自应用而非数据库的 created_at；只允许 PostgreSQL 微秒精度的舍入差异。
+            Instant before = Instant.now();
             uploads.acceptChunk(owner.getId(), session, 0, new ByteArrayInputStream(content), Sha256.hex(content));
-            assertThat(jdbc.queryForObject("select last_activity_at >= created_at from upload_sessions where id=?",
-                Boolean.class, session)).isTrue();
+            assertThat(jdbc.queryForObject(activity, Timestamp.class, session).toInstant())
+                .isBetween(before.minusNanos(1_000), Instant.now().plusNanos(1_000));
         }
     }
 

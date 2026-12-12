@@ -33,6 +33,8 @@ public abstract class AbstractIntegrationTest {
         r.add("spring.datasource.url", POSTGRES::getJdbcUrl);
         r.add("spring.datasource.username", POSTGRES::getUsername);
         r.add("spring.datasource.password", POSTGRES::getPassword);
+        // 各缓存的 Spring 上下文各有一个池，共用同一测试库；只减少空闲预占，不限制并发峰值。
+        r.add("spring.datasource.hikari.minimum-idle", () -> 1);
         r.add("pnas.data-dir", () -> DATA_DIR);
         r.add("pnas.security.require-tls", () -> "false");
         r.add("pnas.bootstrap.admin-username", () -> "admin");
