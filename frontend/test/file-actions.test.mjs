@@ -20,7 +20,7 @@ before(async () => {
 after(() => vite.close())
 
 const actions = () => vite.ssrLoadModule('/src/components/fileBatch.ts')
-const failure = status => ({ response: { status, data: { message: '操作冲突' } } })
+const failure = (status, code = 'conflict') => ({ response: { status, data: { code, message: '操作冲突' } } })
 
 test('cancelStopsOnlyPendingRows', async () => {
   const { runBatch } = await actions()
@@ -143,7 +143,7 @@ test('同名冲突必须显式改名，只重试冲突项并固定目标', async
   http.defaults.adapter = async ({ url, data }) => {
     const body = JSON.parse(data)
     calls.push([url, body])
-    if (url === '/nodes/b/copy' && !body.name) throw failure(409)
+    if (url === '/nodes/b/copy' && !body.name) throw failure(409, 'name_conflict')
     return { data: {} }
   }
   const scope = effectScope()
@@ -161,6 +161,25 @@ test('同名冲突必须显式改名，只重试冲突项并固定目标', async
   assert.deepEqual(calls.at(-1), ['/nodes/b/copy', { destParentId: 'album', name: '新文件' }])
   assert.deepEqual(batch.results.value.map(row => row.status), ['success', 'success', 'success'])
   scope.stop()
+})
+
+test('权属或版本冲突不提示改名，并清除上一次同名错误的重试入口', async () => {
+  const { useFileBatch } = await actions()
+  for (const op of ['move', 'copy']) {
+    const scope = effectScope()
+    const batch = scope.run(() => useFileBatch(files.slice(0, 2), op, assert.fail, assert.fail))
+    http.defaults.adapter = async ({ url, data }) => {
+      if (url === `/nodes/a/${op}` && !JSON.parse(data).name) throw failure(409, 'name_conflict')
+      throw failure(409)
+    }
+    await batch.start('album')
+    assert.equal(batch.canRetry('a', '新名'), true)
+    assert.equal(batch.canRetry('b', '新名'), false)
+    await batch.retry('a', '新名')
+    assert.equal(batch.canRetry('a', '又一新名'), false)
+    assert.equal(batch.results.value[0].reason, '操作冲突')
+    scope.stop()
+  }
 })
 
 test('批量执行中防重入，离开后不再提交或干扰新操作；当前失权即停止待处理项', async () => {

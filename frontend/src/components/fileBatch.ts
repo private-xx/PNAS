@@ -140,8 +140,10 @@ export function useFileBatch(
         if (isAccessLost(reason)) {
           accessLost = true
           batch.abort()
-        } else if (isConflict(reason) && (op === 'move' || op === 'copy')) {
-          conflicts.value.set(id, name ?? row.name)
+        } else if (op === 'move' || op === 'copy') {
+          const code = (reason as { response?: { data?: { code?: string } } })?.response?.data?.code
+          if (isConflict(reason) && code === 'name_conflict') conflicts.value.set(id, name ?? row.name)
+          else conflicts.value.delete(id)
         }
         throw reason
       }
