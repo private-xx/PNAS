@@ -434,3 +434,41 @@ test('不信任只有序号的旧进度；同名但内容不同的两个任务�
   assert.equal(starts, 2)
   assert.equal(commits.at(-1), `/uploads/${first.tasks.value[1].uploadId}/complete`)
 })
+
+test('队列满时重选在途文件只提交一次；清理已完成项不丢判重，完成后可再次主动上传', async () => {
+  const gates = new Map(['a', 'b', 'c'].map(name => [name, Promise.withResolvers()]))
+  const full = Promise.withResolvers(), finished = Promise.withResolvers()
+  const starts = [], commits = []
+  http.defaults.adapter = async ({ url, data }) => {
+    if (url === '/uploads') {
+      const { filename } = JSON.parse(data)
+      starts.push(filename)
+      return { data: { uploadId: `${filename}-${starts.length}` } }
+    }
+    if (url.endsWith('/complete')) {
+      const name = url.split('/')[2].split('-')[0]
+      commits.push(name)
+      if (commits.length === 3) full.resolve()
+      await gates.get(name).promise
+    }
+    return { data: {} }
+  }
+  const file = name => new File([name], name, { lastModified: 10 })
+  const upload = useUploader(() => 'dir', () => {
+    upload.clearFinished()
+    finished.resolve()
+  })
+  const original = upload.enqueue(['a', 'b', 'c'].map(file))
+  await full.promise
+  const duplicate = upload.enqueue([file('a')]) // 另一个 File 对象，入队时 a 尚未提交成功
+  gates.get('a').resolve()
+  await finished.promise
+  gates.get('b').resolve()
+  gates.get('c').resolve()
+  await Promise.all([original, duplicate])
+  assert.deepEqual(starts.sort(), ['a', 'b', 'c'])
+  assert.deepEqual(commits.sort(), ['a', 'b', 'c'])
+  assert.equal(upload.tasks.value.length, 0)
+  await upload.enqueue([file('a')])
+  assert.deepEqual(commits, ['a', 'b', 'c', 'a'])
+})

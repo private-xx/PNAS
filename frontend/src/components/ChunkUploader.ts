@@ -8,6 +8,7 @@ export type UploadStatus = 'pending' | 'uploading' | 'done' | 'error' | 'cancell
 
 export interface UploadTask {
   id: string
+  queueNo: number
   file: File
   progress: number
   status: UploadStatus
@@ -125,10 +126,14 @@ export function useUploader(
 ) {
   const session = useSessionStore()
   const tasks: Ref<UploadTask[]> = ref([])
+  // 指纹在 worker 中异步计算。按完成时的入队序号界定重叠，即使用户清空已完成项也不能重复发布。
+  let queueNo = 0
+  const completedThrough = new Map<string, number>()
   let viewGeneration = 0
   if (view) watch(view, () => { viewGeneration++ }, { flush: 'sync' })
 
-  function finishTask(task: UploadTask): void {
+  function finishTask(task: UploadTask, fp: string): void {
+    completedThrough.set(fp, queueNo)
     dropResume(task)
     task.progress = 100
     task.status = 'done'
@@ -149,7 +154,8 @@ export function useUploader(
     const fp = task.fingerprint ?? await fingerprint(task, total)
     if (isCancelled(task)) return
     requireUser(task)
-    if (tasks.value.some(t => t.id !== task.id && t.fingerprint === fp &&
+    const alreadyCompleted = task.queueNo <= (completedThrough.get(fp) ?? 0)
+    if (alreadyCompleted || tasks.value.some(t => t.id !== task.id && t.fingerprint === fp &&
       (t.status === 'uploading' || t.status === 'pending' || t.status === 'error'))) {
       tasks.value = tasks.value.filter(t => t.id !== task.id)
       return
@@ -210,7 +216,7 @@ export function useUploader(
       return // 完成请求期间被取消:不标记完成、不触发刷新
     }
     requireUser(task)
-    finishTask(task)
+    finishTask(task, fp)
     if (task.viewGeneration === viewGeneration) onCompleted(parentId)
   }
 
@@ -244,6 +250,7 @@ export function useUploader(
       }
       await Promise.all(workers)
     } while (pending())
+    if (!workers.size) completedThrough.clear()
   }
 
   async function enqueue(files: FileList | File[]): Promise<void> {
@@ -263,6 +270,7 @@ export function useUploader(
       }
       tasks.value.push({
         id: uuid(),
+        queueNo: ++queueNo,
         file,
         progress: 0,
         status: 'pending',
