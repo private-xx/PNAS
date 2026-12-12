@@ -63,9 +63,19 @@ public interface UploadSessionRepository extends JpaRepository<UploadSession, UU
         """, nativeQuery = true)
     List<String> lockTreeSessions(@Param("rootId") UUID rootId);
 
+    /** 树锁和会话锁内按原节点、原版本保留已移出文件的回执。只调整父目录外键，不按旧名找结果。 */
     @Modifying
     @Query(value = NodeRepository.TRASH_TREE + """
+        , moved as (
+            update upload_sessions s set dest_parent_id=n.parent_id, version=s.version+1
+            from nodes n join file_versions v on v.node_id=n.id
+            where s.dest_parent_id in (select id from tree) and s.state='COMPLETE'
+              and n.id=s.completed_node_id and v.id=s.completed_version_id
+              and n.parent_id is not null and n.parent_id not in (select id from tree)
+            returning s.id
+        )
         delete from upload_sessions where dest_parent_id in (select id from tree) and state in ('COMPLETE','CANCELLED')
+          and id not in (select id from moved)
         """, nativeQuery = true)
     int deleteTerminalTreeSessions(@Param("rootId") UUID rootId);
 
