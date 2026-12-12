@@ -1,8 +1,8 @@
 package com.pnas.server.files;
 
-import com.pnas.server.audit.AuditService;
 import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.job.JobHandler;
+import com.pnas.server.job.MaintenanceExecution;
 import com.pnas.server.job.domain.Job;
 import lombok.RequiredArgsConstructor;
 import org.springframework.dao.DataAccessException;
@@ -19,7 +19,7 @@ public class TrashExpiryHandler implements JobHandler {
     static final String TYPE = "trash.expire";
     private final NodeRepository nodes;
     private final TrashPurgeService purge;
-    private final AuditService audit;
+    private final MaintenanceExecution execution;
 
     @Override
     public String type() {
@@ -50,13 +50,15 @@ public class TrashExpiryHandler implements JobHandler {
         Map<String, Integer> reasons = new HashMap<>();
         for (var batch : batches) {
             try {
-                var outcome = purge.expire(batch, actor, preview, trial);
+                var outcome = purge.expire(job, batch, actor, preview, trial);
                 switch (outcome) {
                     case CANDIDATE -> candidates++;
                     case DELETED -> { candidates++; deleted++; }
                     default -> reasons.merge(outcome.name(), 1, Integer::sum);
                 }
             } catch (DataAccessException | TransactionException | BusinessException ex) {
+                // 只有仍能证明本轮资格，才可把异常视作局部失败继续处理下一棵树。
+                execution.require(job);
                 failed++;
                 reasons.merge("TREE_FAILED", 1, Integer::sum);
             }
@@ -65,7 +67,7 @@ public class TrashExpiryHandler implements JobHandler {
         Map<String, Object> result = Map.of("dryRun", preview, "scanned", batches.size(),
             "protected", batches.size() - candidates - failed, "candidates", candidates, "deleted", deleted,
             "failed", failed, "candidateBytes", 0L, "deletedBytes", 0L, "skipReasons", reasons);
-        audit.record(actor, "TRASH_EXPIRE", "JOB", job.getId().toString(), result);
+        execution.summary(job, actor, "TRASH_EXPIRE", result);
         return result;
     }
 }

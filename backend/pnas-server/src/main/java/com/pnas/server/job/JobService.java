@@ -35,12 +35,14 @@ public class JobService {
     private static final Logger log = LoggerFactory.getLogger(JobService.class);
 
     private final JobRepository jobs;
+    private final MaintenanceExecution maintenance;
     private final DataSource sessions;
     private final EntityManager entityManager;
     private final Map<String, JobHandler> handlers = new LinkedHashMap<>();
 
     public JobService(JobRepository jobs, List<JobHandler> handlerList, EntityManager entityManager,
-                      DataSourceProperties properties) {
+                      DataSourceProperties properties, MaintenanceExecution maintenance) {
+        this.maintenance = maintenance;
         this.sessions = new DriverManagerDataSource(properties.determineUrl(), properties.determineUsername(),
             properties.determinePassword());
         this.entityManager = entityManager;
@@ -83,7 +85,13 @@ public class JobService {
     }
 
     private boolean run(Job job, boolean force) {
-        if (!isMaintenance(job)) return claimAndExecute(job, force);
+        if (!isMaintenance(job)) {
+            Instant now = Instant.now();
+            if (jobs.claimDue(job.getId(), job.getAttempt(), now) != 1) return false;
+            job.markRunning(now);
+            execute(job);
+            return true;
+        }
         // 先锁再提交 RUNNING，终态提交后才物理关闭。长任务不占用业务池，也不把会话锁还给池。
         try (var session = sessions.getConnection(); var lock = session.prepareStatement(
                 "select pg_try_advisory_lock(hashtextextended('pnas:maintenance-job:' || ?::text, 0)), pg_backend_pid()")) {
@@ -95,23 +103,20 @@ public class JobService {
                 }
             }
             lock.setObject(1, job.getId());
+            int pid;
             try (var result = lock.executeQuery()) {
                 if (!result.next() || !result.getBoolean(1)) return false;
-                job.setMaintenancePid(result.getInt(2));
+                pid = result.getInt(2);
             }
-            return claimAndExecute(job, force);
+            Instant now = Instant.now();
+            if (force && job.getNextRunAt().isAfter(now)) now = job.getNextRunAt();
+            Job claimed = maintenance.claim(job, now, pid);
+            if (claimed == null) return false;
+            execute(claimed);
+            return true;
         } catch (SQLException e) {
             throw new IllegalStateException("维护任务会话锁不可用", e);
         }
-    }
-
-    private boolean claimAndExecute(Job job, boolean force) {
-        Instant now = Instant.now();
-        if (force && job.getNextRunAt().isAfter(now)) now = job.getNextRunAt();
-        if (jobs.claimDue(job.getId(), job.getAttempt(), now) != 1) return false;
-        job.markRunning(now);
-        execute(job);
-        return true;
     }
 
     /** 测试钩子:同步跑一批到期任务(等价于调度器一轮)。 */
@@ -199,7 +204,7 @@ public class JobService {
         JobHandler handler = handlers.get(job.getType());
         if (handler == null) {
             job.markDead("未注册的任务类型: " + job.getType(), Instant.now());
-            jobs.save(job);
+            finish(job);
             return;
         }
         try {
@@ -217,19 +222,16 @@ public class JobService {
             job.markFailed(message, Instant.now(),
                 Instant.now().plusSeconds((long) BACKOFF_SECONDS * Math.max(1, job.getAttempt())));
         }
-        if ("storage.gc".equals(job.getType()) && !Job.SUCCESS.equals(job.getState())) {
-            jobs.finishFailedGc(job.getId(), job.getAttempt(), job.getState(), job.getError(), job.getFinishedAt(),
-                job.getNextRunAt());
-        } else if (isMaintenance(job)) {
-            jobs.finishMaintenance(job.getId(), job.getAttempt(), job.getState(), job.getError(), job.getFinishedAt(),
-                job.getNextRunAt(), job.getResult());
-        } else {
-            jobs.save(job);
-        }
+        finish(job);
     }
 
     private Job require(UUID id) {
         return jobs.findById(id).orElseThrow(() -> new BusinessException(
             ErrorCode.NOT_FOUND, HttpStatus.NOT_FOUND, "任务不存在: " + id));
+    }
+
+    private void finish(Job job) {
+        if (isMaintenance(job)) maintenance.finish(job);
+        else jobs.save(job);
     }
 }

@@ -110,7 +110,7 @@ public class NodesController {
         if (trashedAt == null) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "缺少删除批次");
         }
-        trashPurge.purge(id, trashedAt, me.userId(), false);
+        trashPurge.purge(id, trashedAt, me.userId());
     }
 
     @PostMapping("/{id}/restore")

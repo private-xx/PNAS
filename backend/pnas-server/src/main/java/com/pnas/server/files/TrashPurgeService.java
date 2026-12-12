@@ -8,6 +8,8 @@ import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.files.domain.Node;
 import com.pnas.server.iam.UserRepository;
 import com.pnas.server.iam.domain.User;
+import com.pnas.server.job.MaintenanceExecution;
+import com.pnas.server.job.domain.Job;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -34,6 +36,7 @@ public class TrashPurgeService {
     }
 
     private final MutationLock lock;
+    private final MaintenanceExecution execution;
     private final NodeRepository nodes;
     private final UserRepository users;
     private final BackupPathPolicy backups;
@@ -44,21 +47,23 @@ public class TrashPurgeService {
     private final AuditService audit;
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
-    public void purge(UUID id, Instant trashedAt, UUID actorId, boolean expiredOnly) {
-        Outcome result = process(id, trashedAt, actorId, expiredOnly ? Mode.EXPIRE : Mode.MANUAL, null);
-        if (!expiredOnly && result != Outcome.DELETED) {
+    public void purge(UUID id, Instant trashedAt, UUID actorId) {
+        Outcome result = process(id, trashedAt, actorId, Mode.MANUAL, null, null);
+        if (result != Outcome.DELETED) {
             throw new BusinessException(ErrorCode.CONFLICT, HttpStatus.CONFLICT, "删除批次已变更或该项受保护");
         }
     }
 
     /** 一个任务可跨多次策略更新。每棵树独立提交，预览走相同校验但不写元数据。 */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
-    public Outcome expire(NodeRepository.TrashBatch batch, UUID actor, boolean preview, Integer trial) {
-        return process(batch.getId(), batch.getTrashedAt(), actor, preview ? Mode.PREVIEW : Mode.EXPIRE, trial);
+    public Outcome expire(Job job, NodeRepository.TrashBatch batch, UUID actor, boolean preview, Integer trial) {
+        if (!TrashExpiryHandler.TYPE.equals(job.getType())) throw new IllegalStateException("非过期任务");
+        return process(batch.getId(), batch.getTrashedAt(), actor, preview ? Mode.PREVIEW : Mode.EXPIRE, trial, job);
     }
 
-    private Outcome process(UUID id, Instant batch, UUID actor, Mode mode, Integer trial) {
+    private Outcome process(UUID id, Instant batch, UUID actor, Mode mode, Integer trial, Job job) {
         lock.acquire();
+        if (mode != Mode.MANUAL) execution.require(job);
         Node root = nodes.findByIdForUpdate(id).orElse(null);
         if (root == null) {
             if (mode != Mode.MANUAL) return Outcome.STALE_BATCH;
@@ -101,9 +106,11 @@ public class TrashPurgeService {
         }
         if (mode == Mode.PREVIEW) return Outcome.CANDIDATE;
 
+        if (mode == Mode.EXPIRE) execution.require(job);
         deleteTree(id, tree);
         audit.record(actor, "NODE_PURGE", "NODE", id.toString(),
             Map.of("expiredOnly", mode == Mode.EXPIRE, "trashedAt", batch.toString(), "nodes", tree.size()));
+        if (mode == Mode.EXPIRE) execution.require(job);
         return Outcome.DELETED;
     }
 

@@ -9,7 +9,6 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
-import java.util.Map;
 import java.util.UUID;
 
 public interface JobRepository extends JpaRepository<Job, UUID> {
@@ -48,24 +47,17 @@ public interface JobRepository extends JpaRepository<Job, UUID> {
         """, nativeQuery = true)
     boolean holdsMaintenanceJob(UUID id, int attempt, int jobPid, int sourcePid);
 
-    /** GC 失败时，最后一次已提交的批次可能新于执行者内存；即使失败报告也断连，仍不改写结果。 */
-    @Modifying
-    @Transactional
-    @Query("""
-        update Job j set j.state = :state, j.error = :error, j.finishedAt = :finishedAt, j.nextRunAt = :nextRunAt
-        where j.id = :id and j.type = 'storage.gc' and j.state = 'RUNNING' and j.attempt = :attempt
-        """)
-    int finishFailedGc(UUID id, int attempt, String state, String error, Instant finishedAt, Instant nextRunAt);
+    @Query(value = """
+        select exists(select 1 from pg_locks where pid=:pid and locktype='advisory' and granted
+            and database=(select oid from pg_database where datname=current_database())
+            and objsubid=1 and mode='ExclusiveLock'
+            and (classid::bigint << 32 | objid::bigint)=hashtextextended('pnas:maintenance-job:' || cast(:id as text), 0))
+        """, nativeQuery = true)
+    boolean holdsJobLock(UUID id, int pid);
 
-    @Modifying
-    @Transactional
-    @Query("""
-        update Job j set j.state = :state, j.error = :error, j.finishedAt = :finishedAt,
-            j.nextRunAt = :nextRunAt, j.result = :result
-        where j.id = :id and j.state = 'RUNNING' and j.attempt = :attempt
-        """)
-    int finishMaintenance(UUID id, int attempt, String state, String error, Instant finishedAt, Instant nextRunAt,
-                          Map<String, Object> result);
+    @Query(value = "select pg_try_advisory_xact_lock(hashtextextended('pnas:maintenance-job:' || cast(:id as text), 0))",
+        nativeQuery = true)
+    boolean tryRecoverLock(UUID id);
 
     @Query(value = """
         select exists (select 1 from jobs where type = :type and state in ('QUEUED', 'RUNNING')

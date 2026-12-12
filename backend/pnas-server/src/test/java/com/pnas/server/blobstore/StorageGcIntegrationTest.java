@@ -434,6 +434,46 @@ class StorageGcIntegrationTest extends GcTestSupport {
     }
 
     @Test
+    void staleDueListMustReloadCommittedResultAfterManualRetry() throws Exception {
+        UUID upload = receive(me.userId(), home, data);
+        when(clock.instant()).thenReturn(START.plus(30, DAYS));
+        UUID barrier = jobs.enqueue("trash.expire", Map.of(), 10, 0);
+        UUID id = jobs.enqueue("storage.gc", Map.of("dryRun", false));
+        var selected = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        // 队首任务进入汇总，确保同一批列表已经预取 attempt=0、result=null 的 GC。
+        doAnswer(call -> {
+            selected.countDown();
+            assertThat(resume.await(15, TimeUnit.SECONDS)).isTrue();
+            return call.callRealMethod();
+        }).when(audit).record(any(), eq("TRASH_EXPIRE"), eq("JOB"), eq(barrier.toString()), any());
+        doThrow(new IOException("模拟取消上传后的扫描中断")).doCallRealMethod().when(inventory).scan();
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            var batch = worker.submit(jobs::runDue);
+            int committed;
+            try {
+                assertThat(selected.await(10, TimeUnit.SECONDS)).isTrue();
+                jobs.forceRun(id);
+                assertThat(state(upload)).isEqualTo("CANCELLED");
+                var failed = jobs.get(id).orElseThrow();
+                assertThat(failed.getState()).isEqualTo("FAILED");
+                committed = (int) failed.getResult().get("cancelledUploads");
+                assertThat(committed).isPositive();
+                jobs.retry(id);
+                assertThat(jobs.get(id).orElseThrow().getAttempt()).isZero();
+            } finally {
+                resume.countDown();
+            }
+            assertThat(batch.get(15, TimeUnit.SECONDS)).isEqualTo(2);
+            var retried = jobs.get(id).orElseThrow();
+            assertThat(retried.getState()).isEqualTo("SUCCESS");
+            assertThat(retried.getAttempt()).isOne();
+            assertThat(retried.getResult()).containsEntry("cancelledUploads", committed)
+                .containsEntry("attemptDelta", Map.of("deleted", 0, "deletedBytes", 0, "cancelledUploads", 0));
+        }
+    }
+
+    @Test
     void committedExpirySurvivesLaterScanFailureAndRetry() throws Exception {
         UUID upload = receive(me.userId(), home, data);
         when(clock.instant()).thenReturn(START.plus(30, DAYS));

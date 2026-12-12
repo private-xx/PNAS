@@ -10,6 +10,7 @@ import com.pnas.server.files.StoragePolicyService;
 import com.pnas.server.files.UploadSessionRepository;
 import com.pnas.server.job.JobHandler;
 import com.pnas.server.job.JobRepository;
+import com.pnas.server.job.MaintenanceExecution;
 import com.pnas.server.job.domain.Job;
 import com.pnas.server.stream.TranscodeAssetRepository;
 import com.pnas.server.stream.TranscodeService;
@@ -37,6 +38,7 @@ public class StorageGcHandler implements JobHandler {
     public static final String TYPE = "storage.gc";
     private static final int LIMIT = 100;
     private final JobRepository jobs;
+    private final MaintenanceExecution execution;
     private final GcInventory inventory;
     private final GcCandidates candidates;
     private final MaintenanceLock maintenance;
@@ -147,12 +149,15 @@ public class StorageGcHandler implements JobHandler {
         } catch (IOException | RuntimeException failure) {
             // 无法证实扫描完整性：废弃旧证据，重试从首次无引用重新计时。
             candidates.invalidateEpoch();
-            recordFailure(progress, failure instanceof IOException || failure instanceof UncheckedIOException
-                ? "SOURCE_FAILED" : "CHECK_FAILED");
+            new TransactionTemplate(transactions).executeWithoutResult(status -> {
+                execution.require(job);
+                recordFailure(progress, failure instanceof IOException || failure instanceof UncheckedIOException
+                    ? "SOURCE_FAILED" : "CHECK_FAILED");
+            });
             throw new IllegalStateException("物理回收检查失败", failure);
         }
         var result = progress.result(progress.committed);
-        audit.record(progress.actor, "STORAGE_GC", "JOB", job.getId().toString(), result);
+        execution.summary(job, progress.actor, "STORAGE_GC", result);
         return result;
     }
 
@@ -203,6 +208,7 @@ public class StorageGcHandler implements JobHandler {
             var pending = p.committed.copy();
             int processed = tx.execute(status -> {
                 tree.acquire();
+                execution.require(p.job);
                 if (!p.preview && !policies.get().gcEnabled()) throw new Deferred("DISABLED");
                 try {
                     validateSource();
