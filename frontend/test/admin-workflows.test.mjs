@@ -30,7 +30,7 @@ function mock(respond) {
     if (method !== 'get') assert.equal(headers.get('X-CSRF'), 'csrf')
     const call = { method, url, body: data && JSON.parse(data) }
     calls.push(call)
-    return { status: 200, data: await respond(call) }
+    return { status: 200, headers: { etag: '"v1"' }, data: await respond(call) }
   }
   return calls
 }
@@ -241,4 +241,46 @@ test('预览计数完整且一致，零候选可保存；任务查询失败立�
   await ui.refresh()
   assert.ok(ui.blocked.value)
   assert.match(ui.tracks.TRASH.message, /任务列表不可用/)
+})
+
+
+test('策略条件写冲突后必须手动重载，旧预览和旧开关不得再提交', async () => {
+  const { useStorageAdmin } = await workflows()
+  const sent = []
+  let tag = '"v1"'
+  http.defaults.adapter = async ({ method, headers, data }) => {
+    if (method === 'get') return { headers: { etag: tag }, data: initial }
+    sent.push(headers.get('If-Match'))
+    if (sent.length === 1) throw Object.assign(new Error('过期'), { response: { status: 412 } })
+    return { headers: { etag: '"v3"' }, data: JSON.parse(data) }
+  }
+  const ui = useStorageAdmin(() => true, async () => true)
+  await ui.load()
+  ui.draft.retentionDays = 60
+  ui.tracks.GC = { ready: true }
+  await ui.save()
+  assert.deepEqual(sent, ['"v1"'])
+  assert.match(ui.error.value, /重载/)
+  assert.equal(ui.tracks.GC, undefined)
+  await ui.save()
+  assert.equal(sent.length, 1)
+  tag = '"v2"'
+  await ui.load()
+  assert.equal(ui.draft.retentionDays, 30)
+  ui.draft.retentionDays = 60
+  await ui.save()
+  assert.deepEqual(sent, ['"v1"', '"v2"'])
+  assert.equal(ui.saved.value.retentionDays, 60)
+})
+
+test('策略缺少强 ETag 时禁止无条件覆盖', async () => {
+  const { getPolicy, putPolicy } = await vite.ssrLoadModule('/src/api/storage.ts')
+  let writes = 0
+  http.defaults.adapter = async ({ method }) => {
+    if (method === 'put') writes++
+    return { headers: {}, data: initial }
+  }
+  await assert.rejects(getPolicy(), /ETag/)
+  for (const tag of ['', '*', 'W/"v1"']) await assert.rejects(putPolicy(initial, tag), /ETag/)
+  assert.equal(writes, 0)
 })

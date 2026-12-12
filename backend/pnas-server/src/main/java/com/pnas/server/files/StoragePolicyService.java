@@ -3,6 +3,7 @@ package com.pnas.server.files;
 import com.pnas.common.error.ErrorCode;
 import com.pnas.server.audit.AuditService;
 import com.pnas.server.auth.SessionPrincipal;
+import com.pnas.server.blobstore.Sha256;
 import com.pnas.server.common.MutationLock;
 import com.pnas.server.common.error.BusinessException;
 import lombok.RequiredArgsConstructor;
@@ -11,6 +12,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.Map;
 
 @Service
@@ -38,19 +41,33 @@ public class StoragePolicyService {
         }
     }
 
+    public record Snapshot(Policy policy, Instant updatedAt) {
+        public String etag() {
+            String data = policy.retentionDays() + ":" + policy.trashEnabled() + ":" + policy.gcEnabled() + ":" + updatedAt;
+            return '"' + Sha256.hex(data.getBytes(StandardCharsets.UTF_8)) + '"';
+        }
+    }
+
     public Policy get() {
+        return snapshot().policy();
+    }
+
+    public Snapshot snapshot() {
         return jdbc.query("""
-            select (value->>'retentionDays')::int, value->'trashEnabled'='true'::jsonb, value->'gcEnabled'='true'::jsonb
+            select (value->>'retentionDays')::int, value->'trashEnabled'='true'::jsonb, value->'gcEnabled'='true'::jsonb, updated_at
             from app_settings where key='storage.policy'
-            """, rs -> rs.next() ? new Policy(rs.getInt(1), rs.getBoolean(2), rs.getBoolean(3))
-                : new Policy(30, false, false));
+            """, rs -> rs.next() ? new Snapshot(new Policy(rs.getInt(1), rs.getBoolean(2), rs.getBoolean(3)),
+                rs.getTimestamp(4).toInstant()) : new Snapshot(new Policy(30, false, false), null));
     }
 
     @Transactional
-    public Policy put(SessionPrincipal me, Policy policy) {
+    public Snapshot put(SessionPrincipal me, Policy policy, String ifMatch) {
         requireAdmin(me);
         // 与每树复核串行化，开关更新提交后不会再按旧策略清除下一棵树。
         lock.acquire();
+        if (!snapshot().etag().equals(ifMatch)) {
+            throw new BusinessException(ErrorCode.CONFLICT, HttpStatus.PRECONDITION_FAILED, "存储策略已变化，请重载策略并重新核对");
+        }
         jdbc.update("""
             insert into app_settings(key,value,updated_by) values ('storage.policy',
                 jsonb_build_object('retentionDays',?,'trashEnabled',?,'gcEnabled',?),?)
@@ -58,6 +75,6 @@ public class StoragePolicyService {
             """, policy.retentionDays(), policy.trashEnabled(), policy.gcEnabled(), me.userId());
         audit.record(me.userId(), "STORAGE_POLICY", "APP_SETTING", "storage.policy", Map.of(
             "retentionDays", policy.retentionDays(), "trashEnabled", policy.trashEnabled(), "gcEnabled", policy.gcEnabled()));
-        return policy;
+        return snapshot();
     }
 }

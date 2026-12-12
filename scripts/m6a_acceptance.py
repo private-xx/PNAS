@@ -147,7 +147,14 @@ def storage(d, admin, owner, shared, history, hashes):
         d.resources.verify()
         d.resources.verify_source(d.work / 'src-data')
         setting = {**DEFAULTS, **changes}
-        d.check(admin.json('PUT', POLICY, setting) == setting, '策略写入与开关一致')
+        endpoint = '/api/v1' + POLICY
+        headers, old = admin.expect(admin.request('GET', endpoint), 200, '读取存储策略')
+        tag = headers['ETag']
+        headers, body = admin.expect(admin.request('PUT', endpoint, setting, {'If-Match': tag}), 200, '条件写策略')
+        d.check(tag and headers['ETag'] and headers['ETag'] != tag and json.loads(body) == setting,
+                '策略写入与开关一致，返回新 ETag')
+        d.check(admin.request('PUT', endpoint, json.loads(old), {'If-Match': tag})[0] == 412
+                and admin.json('GET', POLICY) == setting, '拒绝过期条件且不改动已保存开关')
 
     seen = set()
     def maintain(kind, preview=True):

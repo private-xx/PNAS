@@ -117,8 +117,13 @@ abstract class TrashTestBase extends AbstractIntegrationTest {
         return id;
     }
 
+    String policyTag() throws Exception {
+        return as(admin, get(POLICY)).andExpect(status().isOk()).andExpect(header().exists("ETag"))
+            .andReturn().getResponse().getHeader("ETag");
+    }
+
     ResultActions policy(int days, boolean enabled, boolean gc) throws Exception {
-        return as(admin, put(POLICY).content(json.writeValueAsBytes(Map.of(
+        return as(admin, put(POLICY).header("If-Match", policyTag()).content(json.writeValueAsBytes(Map.of(
             "retentionDays", days, "trashEnabled", enabled, "gcEnabled", gc))));
     }
 
@@ -140,6 +145,21 @@ class StoragePolicyIntegrationTest extends TrashTestBase {
     @Autowired JobRepository queue;
     @Autowired StorageScheduler scheduler;
     @Autowired ApplicationContext context;
+
+    @Test
+    void cannotRestoreAnotherAdminsDisabledSwitch() throws Exception {
+        policy(30, true, true).andExpect(status().isOk());
+        String stale = policyTag();
+        String current = policy(30, false, true).andExpect(status().isOk()).andReturn().getResponse().getHeader("ETag");
+        assertThat(current).isNotEqualTo(stale).isEqualTo(policyTag());
+        String change = "{\"retentionDays\":30,\"trashEnabled\":true,\"gcEnabled\":false}";
+        for (String value : List.of(stale, "*", "W/" + current)) {
+            as(admin, put(POLICY).header("If-Match", value).content(change)).andExpect(status().isPreconditionFailed());
+        }
+        as(admin, put(POLICY).content(change)).andExpect(status().isPreconditionFailed());
+        assertThat(body(as(admin, get(POLICY))).get("trashEnabled").booleanValue()).isFalse();
+        assertThat(policyTag()).isEqualTo(current);
+    }
 
     @Test
     void policyIsPreviewFirst() throws Exception {

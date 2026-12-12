@@ -98,6 +98,7 @@ function samePolicy(a: Policy, b: Policy): boolean {
 
 export function useStorageAdmin(canManage: () => boolean, confirm: ConfirmAction) {
   const saved = ref<Policy>()
+  let savedTag = ''
   const draft = reactive<Policy>({ retentionDays: 30, trashEnabled: false, gcEnabled: false })
   const tracks = reactive<Partial<Record<MaintenanceType, Track>>>({})
   const busy = ref(false)
@@ -118,6 +119,13 @@ export function useStorageAdmin(canManage: () => boolean, confirm: ConfirmAction
     if (tracks.TRASH?.dryRun) delete tracks.TRASH
   }, { flush: 'sync' })
 
+  function invalidatePolicy() {
+    saved.value = undefined
+    savedTag = ''
+    for (const type of types) delete tracks[type]
+    error.value = '存储策略已变化，请重载策略并重新核对。'
+  }
+
   async function run(operation: () => Promise<void>) {
     if (!canManage() || busy.value) return
     busy.value = true
@@ -125,7 +133,9 @@ export function useStorageAdmin(canManage: () => boolean, confirm: ConfirmAction
     try {
       await operation()
     } catch (e) {
-      if (canManage()) error.value = errorMessage(e, '存储操作失败')
+      if (!canManage()) return
+      if ((e as { response?: { status: number } }).response?.status === 412) invalidatePolicy()
+      else error.value = errorMessage(e, '存储操作失败')
     } finally {
       busy.value = false
     }
@@ -133,8 +143,9 @@ export function useStorageAdmin(canManage: () => boolean, confirm: ConfirmAction
 
   function load() {
     return run(async () => {
-      const policy = await getPolicy()
+      const { policy, etag } = await getPolicy()
       if (!canManage()) return
+      savedTag = etag
       saved.value = policy
       Object.assign(draft, policy)
       for (const type of types) delete tracks[type]
@@ -146,8 +157,8 @@ export function useStorageAdmin(canManage: () => boolean, confirm: ConfirmAction
     if (!canManage() || !saved.value) return false
     const current = await getPolicy()
     if (!canManage()) return false
-    if (!samePolicy(saved.value, current)) {
-      error.value = '存储策略已变化，请重载策略并重新核对。'
+    if (savedTag !== current.etag || !samePolicy(saved.value, current.policy)) {
+      invalidatePolicy()
       return false
     }
     return true
@@ -211,10 +222,11 @@ export function useStorageAdmin(canManage: () => boolean, confirm: ConfirmAction
         `将保留期从 ${previous.retentionDays} 天缩短至 ${policy.retentionDays} 天。${tracks.TRASH?.message}。${policy.trashEnabled ? maintenance.TRASH.risk : ''}`,
         '缩短保留期', '确认缩短')) return
       if (!await stillCurrent() || blocked.value || !samePolicy(draft, policy)) return
-      const result = await putPolicy(policy)
+      const result = await putPolicy(policy, savedTag)
       if (!canManage()) return
-      saved.value = result
-      Object.assign(draft, result)
+      savedTag = result.etag
+      saved.value = result.policy
+      Object.assign(draft, result.policy)
       notice.value = '已保存存储策略'
     })
   }

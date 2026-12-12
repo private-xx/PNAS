@@ -7,6 +7,7 @@ import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.files.StoragePolicyService.Policy;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 
@@ -21,15 +22,21 @@ public class StorageAdminController {
     private final StorageScheduler scheduler;
 
     @GetMapping("/policy")
-    public Policy get(@AuthenticationPrincipal SessionPrincipal me) {
+    public ResponseEntity<Policy> get(@AuthenticationPrincipal SessionPrincipal me) {
         StoragePolicyService.requireAdmin(me);
-        return policies.get();
+        return response(policies.snapshot());
     }
 
     @PutMapping("/policy")
-    public Policy put(@AuthenticationPrincipal SessionPrincipal me, @RequestBody JsonNode body) {
+    public ResponseEntity<Policy> put(@AuthenticationPrincipal SessionPrincipal me, @RequestBody JsonNode body,
+                                      @RequestHeader(value = "If-Match", required = false) String ifMatch) {
         StoragePolicyService.requireAdmin(me);
-        return policies.put(me, new Policy(days(body), flag(body, "trashEnabled"), flag(body, "gcEnabled")));
+        var policy = new Policy(days(body), flag(body, "trashEnabled"), flag(body, "gcEnabled"));
+        return response(policies.put(me, policy, ifMatch));
+    }
+
+    private ResponseEntity<Policy> response(StoragePolicyService.Snapshot snapshot) {
+        return ResponseEntity.ok().eTag(snapshot.etag()).body(snapshot.policy());
     }
 
     @PostMapping("/maintenance")
