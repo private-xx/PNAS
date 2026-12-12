@@ -62,8 +62,8 @@ export function maintenanceSummary(job: JobDto): string {
     parts.push(`候选 ${show(r.candidateBytes)} 字节`)
     const totals = (v: Record<string, unknown>) => `实际删除 ${show(v.deleted)} 个 / ${show(v.deletedBytes)} 字节，取消上传 ${show(v.cancelledUploads)} 个`
     parts.push(`累计${totals(r)}`)
-    // 重试入队保留旧 result，执行中也可能尚未写入新批次。
-    const attempt = job.state === 'QUEUED' ? '上次' : job.state === 'RUNNING' ? '最近记录' : '本次'
+    // 取消、失败或中断也可能保留前次结果；只有成功终态能确认增量属于这次执行。
+    const attempt = job.state === 'QUEUED' ? '上次' : job.state === 'SUCCESS' ? '本次' : '最近记录'
     if (r.attemptDelta) parts.push(`${attempt}${totals(record(r.attemptDelta))}`)
   }
   const skipped = Object.entries(record(r.skipReasons)).map(([key, n]) => `${reasons[key] ?? key} ${show(n)}`)

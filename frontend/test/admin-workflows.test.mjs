@@ -170,7 +170,7 @@ test('任务汇总不把部分失败、保护和重试累计误报成当次释�
     result: { ...gc.result, dryRun: false, failed: 1, deleted: 4, deletedBytes: 700, cancelledUploads: 3,
       attemptDelta: { deleted: 1, deletedBytes: 80, cancelledUploads: 0 }, skipReasons: { GRACE: 2 } } })
   assert.match(message, /检查失败/)
-  assert.match(message, /累计.*4.*700.*3.*本次.*1.*80.*0/)
+  assert.match(message, /累计.*4.*700.*3.*最近记录.*1.*80.*0/)
   assert.match(message, /保护期.*2/)
   assert.doesNotMatch(message, /成功/)
   const pending = maintenanceSummary({ ...gc, state: 'QUEUED', payload: { dryRun: false },
@@ -179,6 +179,19 @@ test('任务汇总不把部分失败、保护和重试累计误报成当次释�
   assert.match(pending, /上次.*40/)
   assert.doesNotMatch(pending, /本次实际删除/)
   assert.match(maintenanceSummary({ ...trial, result: { ...trial.result, failed: 1 } }), /部分失败/)
+})
+
+test('GC 重试排队后取消或中断，旧增量只标为最近记录', async () => {
+  const { maintenanceSummary } = await workflows()
+  const saved = { ...gc, payload: { dryRun: false }, result: { ...gc.result, dryRun: false,
+    deleted: 5, deletedBytes: 700, cancelledUploads: 1,
+    attemptDelta: { deleted: 2, deletedBytes: 90, cancelledUploads: 0 } } }
+  for (const [state, error] of [['DEAD', 'cancelled by admin'], ['FAILED', '维护任务执行中断'], ['RUNNING', null]]) {
+    const summary = maintenanceSummary({ ...saved, state, error })
+    assert.match(summary, /累计.*700.*最近记录.*90/)
+    assert.doesNotMatch(summary, /本次实际删除/)
+  }
+  assert.match(maintenanceSummary({ ...saved, state: 'SUCCESS' }), /累计.*700.*本次实际删除.*90/)
 })
 
 test('保存及实删确认后复核服务端策略，拒绝从旧页面意外缩短或覆盖开关', async () => {
