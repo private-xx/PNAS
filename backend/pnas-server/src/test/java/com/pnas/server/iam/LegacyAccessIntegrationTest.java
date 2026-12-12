@@ -146,6 +146,36 @@ class LegacyAccessIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
+    void leavingReadOnlyGroupKeepsInheritedBackupAccessReadOnly() throws Exception {
+        boundary.setParent(nodes.save(Node.dir(alice, root, "自动备份")));
+        nodes.save(boundary);
+        groupService.addMember(group, reader.userId());
+        seed(root, new EntryDto("USER", reader.userId(), "rw", true));
+        seed(boundary, new EntryDto("GROUP", group, "r", true));
+        assertThat(can(leaf, 'r')).isTrue();
+        assertThat(can(leaf, 'w')).isFalse();
+
+        assertThat(request(delete("/api/v1/groups/{id}/members/{user}", group, reader.userId()), null)).isEqualTo(200);
+        assertThat(groups.findGroupIdsByUserId(reader.userId())).isEmpty();
+        assertThat(can(leaf, 'r')).isTrue();
+        assertThat(can(leaf, 'w')).isFalse();
+        assertThat(acl.hasPermission(principal(bob), leaf.getId(), 'w')).isTrue();
+    }
+
+    @Test
+    void leavingGroupCannotRevealReadOnTrashedBackupSubtree() throws Exception {
+        boundary.setParent(nodes.save(Node.dir(alice, root, "自动备份")));
+        boundary.setTrashedAt(Instant.now());
+        nodes.save(boundary);
+        groupService.addMember(group, reader.userId());
+        seed(root, new EntryDto("USER", reader.userId(), "r", true));
+        // 旧写权限被裁剪为空，但仍是最近命中层，不能穿透或补授 r。
+        seed(leaf, new EntryDto("GROUP", group, "wd", true));
+        assertThat(request(delete("/api/v1/groups/{id}/members/{user}", group, reader.userId()), null)).isEqualTo(409);
+        assertThat(groups.findGroupIdsByUserId(reader.userId())).containsExactly(group);
+    }
+
+    @Test
     void ancestorChangeChecksTrashedDescendantsEvenIfBoundaryAccessIsUnchanged() throws Exception {
         groupService.addMember(group, reader.userId());
         seed(boundary, new EntryDto("USER", reader.userId(), "r", false));

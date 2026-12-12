@@ -43,15 +43,19 @@ public class BackupPathPolicy {
         return classifyChild(chain.getFirst(), chain.subList(1, chain.size()));
     }
 
+    /** 共享上限覆盖整个备份区，不依赖设备是否存在或节点是否已回收。 */
+    public static boolean isBackupArea(Node node, List<Node> parents) {
+        if (parents.isEmpty()) return false;
+        Node backup = parents.size() == 1 ? node : parents.get(parents.size() - 2);
+        return backup.getKind() == Node.Kind.DIR && isBackupLocation(parents.getLast(), backup.getName());
+    }
+
     /** 列目录时复用已验证的父链，避免为每个子项再次查祖先。 */
     public Zone classifyChild(Node node, List<Node> parents) {
-        if (parents.isEmpty()) return Zone.ORDINARY;
-        Node home = parents.getLast();
-        Node backup = parents.size() == 1 ? node : parents.get(parents.size() - 2);
-        if (backup.getKind() != Node.Kind.DIR || !isBackupLocation(home, backup.getName())) return Zone.ORDINARY;
+        if (!isBackupArea(node, parents)) return Zone.ORDINARY;
         if (parents.size() == 1) return Zone.BACKUP_ROOT;
         if (parents.size() == 2 && node.getKind() == Node.Kind.DIR
-                && isDevice(node.getName(), home.getOwner().getId())) return Zone.DEVICE_ROOT;
+                && isDevice(node.getName(), parents.getLast().getOwner().getId())) return Zone.DEVICE_ROOT;
         return Zone.DESCENDANT;
     }
 

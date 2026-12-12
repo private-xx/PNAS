@@ -1,12 +1,14 @@
 package com.pnas.server.iam;
 
 import com.pnas.server.auth.SessionPrincipal;
+import com.pnas.server.backup.BackupPathPolicy;
 import com.pnas.server.files.NodeRepository;
 import com.pnas.server.files.domain.Node;
 import com.pnas.server.iam.domain.AclEntry;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -33,13 +35,21 @@ public class AclEvaluator {
     }
 
     Set<Character> permissions(SessionPrincipal me, UUID nodeId) {
-        if (me.isAdmin()) return FULL;
-        Node node = nodes.findById(nodeId).orElse(null);
-        if (node == null) return Set.of();
-        if (node.getOwner().getId().equals(me.userId())) return FULL;
+        // 历史差异检查不能使用 activeChain：回收中的节点也要按恢复后的权限比较。
+        var path = nodes.findAncestorChain(nodeId);
+        if (path.isEmpty()) return Set.of();
+        return permissions(me, path.getFirst(), path.subList(1, path.size()));
+    }
 
+    /** 父链从直接父节点到真实根，活动节点的判权与列表可复用已读取的链。 */
+    public Set<Character> permissions(SessionPrincipal me, Node node, List<Node> parents) {
+        if (me.isAdmin() || node.getOwner().getId().equals(me.userId())) return FULL;
+
+        UUID nodeId = node.getId();
         var groupIds = Set.copyOf(groups.findGroupIdsByUserId(me.userId()));
-        var chain = nodes.findAncestorChainIds(nodeId);
+        var chain = new ArrayList<UUID>(parents.size() + 1);
+        chain.add(nodeId);
+        for (Node parent : parents) chain.add(parent.getId());
         var rules = acls.findByNodeIdIn(chain).stream()
             .filter(e -> e.getPrincipalType() == AclEntry.PrincipalType.USER
                 ? e.getPrincipalId().equals(me.userId()) : groupIds.contains(e.getPrincipalId()))
@@ -62,6 +72,8 @@ public class AclEvaluator {
             }
             matched = true;
         }
+        // 先选层、合并和处理拒绝，再裁剪，不能让纯 w/d 条目穿透到上级的 r。
+        if (BackupPathPolicy.isBackupArea(node, parents)) result.retainAll(Set.of('r'));
         return Set.copyOf(result);
     }
 }

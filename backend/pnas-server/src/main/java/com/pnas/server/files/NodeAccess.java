@@ -17,7 +17,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
-import java.util.function.Predicate;
 
 /** 活动性在授权之前检查。这里不依赖 AclService，历史差异计算仍可独立使用 AclEvaluator。 */
 @Component
@@ -78,10 +77,12 @@ public class NodeAccess {
         boolean structural = "RENAME".equals(action) || "MOVE".equals(action) || "TRASH".equals(action);
         boolean direct = structural && node.getKind() == Node.Kind.DIR && !manages(me, node)
             && entries.findDirectRoots(me.userId()).contains(id);
-        boolean parentWritable = ("RENAME".equals(action) || "MOVE".equals(action)) && chain.size() > 1
-            && hasPermission(me, chain.subList(1, chain.size()), 'w');
-        if (!allowed(me, node, backups.classify(chain), p -> evaluator.hasPermission(me, id, p),
-                parentWritable, direct, action)) throw forbidden();
+        var parents = chain.subList(1, chain.size());
+        boolean parentWritable = ("RENAME".equals(action) || "MOVE".equals(action)) && hasPermission(me, parents, 'w');
+        var perms = evaluator.permissions(me, node, parents);
+        if (!allowed(me, node, backups.classifyChild(node, parents), perms, parentWritable, direct, action)) {
+            throw forbidden();
+        }
         return node;
     }
 
@@ -106,11 +107,7 @@ public class NodeAccess {
 
     public boolean hasPermission(SessionPrincipal me, List<Node> chain, char perm) {
         if (chain.isEmpty()) return false;
-        Node node = chain.getFirst();
-        if ((perm == 'w' || perm == 'd') && !manages(me, node) && backups.classify(chain) != Zone.ORDINARY) {
-            return false;
-        }
-        return evaluator.hasPermission(me, node.getId(), perm);
+        return evaluator.permissions(me, chain.getFirst(), chain.subList(1, chain.size())).contains(perm);
     }
 
     private static final Set<String> ACTIONS = Set.of("READ", "COPY", "CREATE", "UPLOAD", "RENAME", "MOVE",
@@ -122,25 +119,24 @@ public class NodeAccess {
         Zone zone = backups.classifyChild(node, parents);
         var result = new HashSet<String>();
         for (String action : ACTIONS) {
-            if (allowed(me, node, zone, perms::contains, parentWritable, directRoot, action)) result.add(action);
+            if (allowed(me, node, zone, perms, parentWritable, directRoot, action)) result.add(action);
         }
         return Set.copyOf(result);
     }
 
-    private boolean allowed(SessionPrincipal me, Node node, Zone zone, Predicate<Character> has,
+    private boolean allowed(SessionPrincipal me, Node node, Zone zone, Set<Character> perms,
                             boolean parentWritable, boolean directRoot, String action) {
         boolean directory = node.getKind() == Node.Kind.DIR;
         boolean manager = manages(me, node);
-        boolean writableArea = manager || zone == Zone.ORDINARY;
-        boolean mutable = writableArea && node.getParent() != null && !zone.protectedRoot() && (!directRoot || manager);
+        boolean mutable = node.getParent() != null && !zone.protectedRoot() && (!directRoot || manager);
         return switch (action) {
-            case "READ" -> has.test('r');
-            case "COPY" -> node.getParent() != null && has.test('r');
-            case "CREATE", "UPLOAD" -> directory && writableArea && has.test('w');
-            case "OVERWRITE" -> !directory && writableArea && has.test('w');
-            case "RENAME" -> mutable && parentWritable && has.test('w');
-            case "TRASH" -> mutable && has.test('d');
-            case "MOVE" -> mutable && parentWritable && has.test('r') && has.test('d');
+            case "READ" -> perms.contains('r');
+            case "COPY" -> node.getParent() != null && perms.contains('r');
+            case "CREATE", "UPLOAD" -> directory && perms.contains('w');
+            case "OVERWRITE" -> !directory && perms.contains('w');
+            case "RENAME" -> mutable && parentWritable && perms.contains('w');
+            case "TRASH" -> mutable && perms.contains('d');
+            case "MOVE" -> mutable && parentWritable && perms.contains('r') && perms.contains('d');
             case "HISTORY", "ROLLBACK" -> manager && !directory;
             case "SHARE" -> manager && directory && me.sessionId() != null;
             default -> false;

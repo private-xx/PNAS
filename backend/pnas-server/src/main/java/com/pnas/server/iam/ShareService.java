@@ -74,7 +74,7 @@ public class ShareService {
             if (last < 0) throw forbidden();
         }
         for (int i = last; i >= 0; i--) {
-            if (!evaluator.hasPermission(me, chain.get(i).getId(), 'r')) throw forbidden();
+            if (!access.hasPermission(me, chain.subList(i, chain.size()), 'r')) throw forbidden();
         }
         if (chain.getFirst().getKind() != Node.Kind.DIR) {
             throw new BusinessException(ErrorCode.PARENT_NOT_DIRECTORY, HttpStatus.BAD_REQUEST, "目标不是目录");
@@ -88,7 +88,7 @@ public class ShareService {
 
     private Optional<NodeDto> readable(SessionPrincipal me, Node n, List<Node> parents, boolean parentWritable,
                                        boolean direct, boolean hideParent) {
-        var perms = evaluator.permissions(me, n.getId());
+        var perms = evaluator.permissions(me, n, parents);
         if (!perms.contains('r')) return Optional.empty();
         return Optional.of(dto(n, hideParent, access.capabilities(me, n, parents, perms, parentWritable, direct)));
     }
@@ -102,7 +102,7 @@ public class ShareService {
         var chain = access.requireActive(n.getId());
         var parents = chain.subList(1, chain.size());
         boolean writable = access.hasPermission(me, parents, 'w');
-        var perms = evaluator.permissions(me, n.getId());
+        var perms = evaluator.permissions(me, n, parents);
         return dto(n, direct, access.capabilities(me, n, parents, perms, writable, direct));
     }
 
