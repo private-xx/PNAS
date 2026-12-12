@@ -152,12 +152,12 @@ Test=($K/files/TreeTransferIntegrationTest.java $K/backup/ManifestApiIntegration
 ```
 **Interfaces:** `TreeTransferService.move(SessionPrincipal me, UUID id, UUID destParentId, String name): NodeDto` 与 `copy` 同签名，供 `POST /nodes/{id}/move`、`/copy`；`name` 缺省沿用源名。复用 T2.2–T3.3 的锁、边界检测、访问策略、版本和事件服务。
 
-- [ ] 写 `moveKeepsIdentityCopyStartsAtOne`：移动保持 ID、owner、ACL 和历史；复制多层目录 `assertThat(copyVersions).containsExactly(1)`、`assertThat(blobCountAfter).isEqualTo(blobCountBefore)`，无源 ACL、旧版本、回收项、进度和票据。`crossMovesDoNotCycle` 断言互移至多一次成功。补同名、非法名、自身/后代、混合属主、跨根、不可读子项和备份区用例；失败后 `assertThat(treeAfter).isEqualTo(treeBefore)`。
-- [ ] 跑 `be TreeTransferIntegrationTest`，确认新路由缺失。
-- [ ] 每个选中项一个事务，按 T3.3 锁序重读，递归带环检测；拒绝私人根、自身或后代目标、同名（`409`，不合并）。移动限定同一私人根、源 r+d、两父 w，禁止跨历史边界；协作者还须同一有效共享根、两侧继承的主体、权限和拒绝范围相同（不能只比操作者权限）、活动后代全有 r+d 且无独立授权。改父与可选名，提交后刷新新旧库；改名也刷新。
-- [ ] 复制先校验全部活动源项 r 和目标 w，错误不指出不可读子项；父先子后建立新 ID 映射，按目标归属用 `append` 复用当前清单。备份区允许复制出，不接受协作者写入或移入移出。提交后对新版本、目标库发事件。
-- [ ] 跑 `be TreeTransferIntegrationTest,SharedWriteIntegrationTest,ManifestApiIntegrationTest,LibraryApiIntegrationTest`，确认树无环、无部分副本且清单未变。
-- [ ] `save 'feat(files): 原子移动和复制文件及目录'`
+- [x] 写 `moveKeepsIdentityCopyStartsAtOne`：移动保持 ID、owner、ACL 和历史；复制多层目录 `assertThat(copyVersions).containsExactly(1)`、`assertThat(blobCountAfter).isEqualTo(blobCountBefore)`，无源 ACL、旧版本、回收项、进度和票据。`crossMovesDoNotCycle` 断言互移至多一次成功。补同名、非法名、自身/后代、混合属主、跨根、不可读子项和备份区用例；失败后 `assertThat(treeAfter).isEqualTo(treeBefore)`。
+- [x] 跑 `be TreeTransferIntegrationTest`，确认新路由缺失。
+- [x] 每个选中项一个事务，按 T3.3 锁序重读，递归带环检测；拒绝私人根、自身或后代目标、同名（`409`，不合并）。移动限定同一私人根、源 r+d、两父 w，禁止跨历史边界；协作者还须同一有效共享根、两侧继承的主体、权限和拒绝范围相同（不能只比操作者权限）、活动后代全有 r+d 且无独立授权。改父与可选名，提交后刷新新旧库；改名也刷新。
+- [x] 复制先校验全部活动源项 r 和目标 w，错误不指出不可读子项；父先子后建立新 ID 映射，按目标归属用 `append` 复用当前清单。备份区允许复制出，不接受协作者写入或移入移出。提交后对新版本、目标库发事件。
+- [x] 跑 `be TreeTransferIntegrationTest,SharedWriteIntegrationTest,ManifestApiIntegrationTest,LibraryApiIntegrationTest`，确认树无环、无部分副本且清单未变。
+- [x] `save 'feat(files): 原子移动和复制文件及目录'`
 
 ### T5.1 下载固定版本与条件回滚
 
@@ -169,11 +169,11 @@ Test=($K/files/{VersionApiIntegrationTest,RangeSpecTest}.java $K/web/security/St
 ```
 **Interfaces:** `VersionService.download(SessionPrincipal me, UUID id, Integer no, String range): Download`，`Download(UUID versionId, long totalSize, RangeSpec range, InputStream stream)`，`no=null` 表示当前；`rollback(SessionPrincipal me, UUID id, int no, int expectedCurrentVersionNo): VersionDto`。对应 `GET /nodes/{id}/versions/{no}/content` 和 `POST /nodes/{id}/versions/{no}/rollback`。沿用 `RangeSpec.parse(String,long)` 和 T3.3 `VersionWriter`。
 
-- [ ] 写 `rollbackAppendsAndPinsRange`：v1→v2→回滚 v1，`assertThat(numbers).containsExactly(3,2,1)`、`assertThat(sha3).isEqualTo(sha1)`，v2 仍可取。跨 4 MiB 边界 `bytes=4194303-4194304` 返回 `206` 和正确两字节；空文件 `200` 长度 0，越界 `416`。测试并发上传改长度、双回滚、错节点版本、共享者只可下载当前。
-- [ ] 跑 `be VersionApiIntegrationTest,StreamingDownloadIntegrationTest`，确认历史读过宽、回滚接口缺失。
-- [ ] `FilesService.listVersions`、指定版本下载与回滚限活动文件 owner/ADMIN。当前与指定下载只解析一次版本 ID，按该版本计算 Range、响应头、顺序流并关闭；不再先 `sizeOf` 再查最新。锁后核对预期号，过时或选择当前版本 `409`，不存在 `404`。使用 `append` 原样复用大小、类型、源时间和有序块，写本次作者、时间、审计及提交后事件。
-- [ ] 跑 `be VersionApiIntegrationTest,RangeSpecTest,StreamingDownloadIntegrationTest,UploadApiIntegrationTest,SourceMtimeUploadTest`，确认并发发布无重号、陈旧请求无副作用。
-- [ ] `save 'feat(versions): 支持固定版本下载和条件回滚'`
+- [x] 写 `rollbackAppendsAndPinsRange`：v1→v2→回滚 v1，`assertThat(numbers).containsExactly(3,2,1)`、`assertThat(sha3).isEqualTo(sha1)`，v2 仍可取。跨 4 MiB 边界 `bytes=4194303-4194304` 返回 `206` 和正确两字节；空文件 `200` 长度 0，越界 `416`。测试并发上传改长度、双回滚、错节点版本、共享者只可下载当前。
+- [x] 跑 `be VersionApiIntegrationTest,StreamingDownloadIntegrationTest`，确认历史读过宽、回滚接口缺失。
+- [x] `FilesService.listVersions`、指定版本下载与回滚限活动文件 owner/ADMIN。当前与指定下载只解析一次版本 ID，按该版本计算 Range、响应头、顺序流并关闭；不再先 `sizeOf` 再查最新。锁后核对预期号，过时或选择当前版本 `409`，不存在 `404`。使用 `append` 原样复用大小、类型、源时间和有序块，写本次作者、时间、审计及提交后事件。
+- [x] 跑 `be VersionApiIntegrationTest,RangeSpecTest,StreamingDownloadIntegrationTest,UploadApiIntegrationTest,SourceMtimeUploadTest`，确认并发发布无重号、陈旧请求无副作用。
+- [x] `save 'feat(versions): 支持固定版本下载和条件回滚'`
 
 ### T5.2 媒体索引与实时授权一致
 
@@ -185,11 +185,11 @@ Test=($K/media/{MediaApiIntegrationTest,MediaTimelineServiceTest}.java $K/stream
 ```
 **Interfaces:** 保持 `MediaTimelineService.requireReadable(SessionPrincipal me, UUID assetId): MediaAsset`；新增 `VersionService.downloadCurrent(SessionPrincipal me, UUID id, UUID expectedVersionId, String range): Download`，在 T5.1 选版时同时比较 ID。
 
-- [ ] 写 `staleAssetNeverServesNewBytes`：覆盖后暂停扫描，`assertThat(timeline).isEmpty()`，相册、月桶为零，旧详情、缩略图、正文均 `404`；重建后仅新版本出现。`revokedShareStopsPlayback` 覆盖退组、撤 ACL、祖先回收后旧票据的直放、清单、分片；另一条有效授权未撤时仍可读。
-- [ ] 跑 `be MediaApiIntegrationTest,StreamApiIntegrationTest`，确认旧索引仍可返回正文。
-- [ ] 在 `MediaAssetRepository` 的列表、游标和聚合共用可见集上限定 `file_version_id` 为节点最新版本，先过滤再分页。详情、缩略图和正文绑定同一活动版本及完整 ACL；直读、票据每次复核用户与路径，不放宽影音或备份附加限制。保留历史属主测试及文件历史下载能力。
-- [ ] 跑 `be MediaApiIntegrationTest,MediaTimelineServiceTest,MediaAssetRepositoryTest,StreamApiIntegrationTest,VersionApiIntegrationTest`，确认新旧版本绝不串读。
-- [ ] `save 'fix(media): 限定当前索引并逐次复核共享读取'`
+- [x] 写 `staleAssetNeverServesNewBytes`：覆盖后暂停扫描，`assertThat(timeline).isEmpty()`，相册、月桶为零，旧详情、缩略图、正文均 `404`；重建后仅新版本出现。`revokedShareStopsPlayback` 覆盖退组、撤 ACL、祖先回收后旧票据的直放、清单、分片；另一条有效授权未撤时仍可读。
+- [x] 跑 `be MediaApiIntegrationTest,StreamApiIntegrationTest`，确认旧索引仍可返回正文。
+- [x] 在 `MediaAssetRepository` 的列表、游标和聚合共用可见集上限定 `file_version_id` 为节点最新版本，先过滤再分页。详情、缩略图和正文绑定同一活动版本及完整 ACL；直读、票据每次复核用户与路径，不放宽影音或备份附加限制。保留历史属主测试及文件历史下载能力。
+- [x] 跑 `be MediaApiIntegrationTest,MediaTimelineServiceTest,MediaAssetRepositoryTest,StreamApiIntegrationTest,VersionApiIntegrationTest`，确认新旧版本绝不串读。
+- [x] `save 'fix(media): 限定当前索引并逐次复核共享读取'`
 
 ### T6.1 回收、恢复与人工资料保留
 
