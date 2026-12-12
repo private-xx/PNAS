@@ -1,18 +1,23 @@
 package com.pnas.server.iam;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.pnas.common.error.ErrorCode;
 import com.pnas.server.audit.AuditService;
 import com.pnas.server.auth.SessionPrincipal;
+import com.pnas.server.blobstore.Sha256;
 import com.pnas.server.common.MutationLock;
 import com.pnas.server.common.error.BusinessException;
-import com.pnas.server.files.NodeRepository;
+import com.pnas.server.files.NodeAccess;
 import com.pnas.server.files.domain.Node;
 import com.pnas.server.iam.domain.AclEntry;
+import com.pnas.server.iam.domain.User;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -30,7 +35,8 @@ public class AclService {
     public record EntryDto(String principalType, UUID principalId, String perms, Boolean inherit) {}
 
     private final AclRepository acls;
-    private final NodeRepository nodes;
+    private final NodeAccess access;
+    private final ObjectMapper json;
     private final GroupRepository groups;
     private final UserRepository users;
     private final AuditService audit;
@@ -38,11 +44,12 @@ public class AclService {
     private final MutationLock lock;
     private final LegacyAccessGuard guard;
 
-    public AclService(AclRepository acls, NodeRepository nodes,
+    public AclService(AclRepository acls, NodeAccess access, ObjectMapper json,
                       GroupRepository groups, UserRepository users, AuditService audit,
                       AclEvaluator evaluator, MutationLock lock, LegacyAccessGuard guard) {
         this.acls = acls;
-        this.nodes = nodes;
+        this.access = access;
+        this.json = json;
         this.groups = groups;
         this.users = users;
         this.audit = audit;
@@ -53,53 +60,75 @@ public class AclService {
 
     @Transactional(readOnly = true)
     public boolean hasPermission(SessionPrincipal me, UUID nodeId, char perm) {
-        return evaluator.hasPermission(me, nodeId, perm);
+        return !access.activeChain(nodeId).isEmpty() && evaluator.hasPermission(me, nodeId, perm);
     }
 
     @Transactional(readOnly = true)
     public boolean canManage(SessionPrincipal me, UUID nodeId) {
-        if (me.isAdmin()) {
-            return true;
-        }
-        return nodes.findById(nodeId)
-            .map(n -> n.getOwner().getId().equals(me.userId()))
-            .orElse(false);
+        var chain = access.activeChain(nodeId);
+        return !chain.isEmpty() && manages(me, chain.getFirst());
+    }
+
+    private boolean manages(SessionPrincipal me, Node node) {
+        return me.isAdmin() || node.getOwner().getId().equals(me.userId());
     }
 
     @Transactional(readOnly = true)
     public List<EntryDto> listAcl(SessionPrincipal me, UUID nodeId) {
         requireManage(me, nodeId);
-        return acls.findByNodeId(nodeId).stream()
-            .map(e -> new EntryDto(e.getPrincipalType().name(), e.getPrincipalId(),
-                e.getPerms(), e.isInherited()))
+        return sorted(acls.findByNodeId(nodeId));
+    }
+
+    private List<EntryDto> sorted(List<AclEntry> entries) {
+        return entries.stream()
+            .map(e -> new EntryDto(e.getPrincipalType().name(), e.getPrincipalId(), e.getPerms(), e.isInherited()))
+            .sorted(Comparator.comparing(EntryDto::principalType).thenComparing(e -> e.principalId().toString()))
             .toList();
+    }
+
+    String etag(List<EntryDto> sorted) {
+        try {
+            return '"' + Sha256.hex(json.writeValueAsBytes(sorted)) + '"';
+        } catch (JsonProcessingException ex) {
+            throw new IllegalStateException("无法序列化 ACL", ex);
+        }
     }
 
     /** 整表替换某节点的 ACL(不做递归继承展开,继承由判定时沿父链实现)。 */
     @Transactional
     public List<EntryDto> setAcl(SessionPrincipal me, UUID nodeId, List<EntryDto> entries) {
+        return setAcl(me, nodeId, entries, null);
+    }
+
+    @Transactional
+    public List<EntryDto> setAcl(SessionPrincipal me, UUID nodeId, List<EntryDto> entries, String ifMatch) {
         lock.acquire();
-        requireManage(me, nodeId);
+        Node node = requireManage(me, nodeId);
+        var previous = acls.findByNodeId(nodeId);
+        var current = sorted(previous);
+        if (ifMatch != null && !etag(current).equals(ifMatch)) {
+            throw new BusinessException(ErrorCode.CONFLICT, HttpStatus.PRECONDITION_FAILED, "授权已改变，请重新加载");
+        }
         if (entries == null) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "entries 不能为空");
         }
-        Node node = nodes.findById(nodeId).orElseThrow(() -> new BusinessException(
-            ErrorCode.NOT_FOUND, HttpStatus.NOT_FOUND, "节点不存在: " + nodeId));
+        users.lockStatusUpdates(); // 用户状态检查与停用串行
+        var existing = Set.copyOf(current);
         List<AclEntry> toSave = new ArrayList<>();
         Set<String> seen = new HashSet<>();
         for (EntryDto dto : entries) {
-            validate(dto);
-            String key = parseType(dto.principalType()).name() + ":" + dto.principalId();
+            var type = validate(dto, existing);
+            String key = type.name() + ":" + dto.principalId();
             if (!seen.add(key)) {
                 throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST,
                     "同一主体在本次请求中重复: " + key);
             }
-            toSave.add(AclEntry.of(node, parseType(dto.principalType()), dto.principalId(),
+            toSave.add(AclEntry.of(node, type, dto.principalId(),
                 dto.perms(), dto.inherit() == null || dto.inherit()));
         }
         Set<UUID> userIds = new HashSet<>();
         Set<UUID> groupIds = new HashSet<>();
-        Stream.concat(acls.findByNodeId(nodeId).stream(), toSave.stream()).forEach(entry -> {
+        Stream.concat(previous.stream(), toSave.stream()).forEach(entry -> {
             var ids = entry.getPrincipalType() == AclEntry.PrincipalType.USER ? userIds : groupIds;
             ids.add(entry.getPrincipalId());
         });
@@ -110,10 +139,13 @@ public class AclService {
             acls.saveAll(toSave);
         });
         audit.record(me.userId(), "ACL_UPDATE", "NODE", nodeId.toString(), Map.of("entryCount", toSave.size()));
-        return listAcl(me, nodeId);
+        return sorted(toSave);
     }
 
-    private void validate(EntryDto dto) {
+    private AclEntry.PrincipalType validate(EntryDto dto, Set<EntryDto> existing) {
+        if (dto == null || dto.principalId() == null) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "授权主体不能为空");
+        }
         if (dto.perms() == null || dto.perms().isEmpty()) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "perms 不能为空");
         }
@@ -124,13 +156,17 @@ public class AclService {
             }
         }
         var type = parseType(dto.principalType());
-        boolean exists = type == AclEntry.PrincipalType.USER
-            ? users.existsById(dto.principalId())
-            : groups.existsById(dto.principalId());
-        if (!exists) {
-            throw new BusinessException(ErrorCode.NOT_FOUND, HttpStatus.NOT_FOUND,
-                "授权主体不存在: " + dto.principalId());
+        if (type == AclEntry.PrincipalType.USER) {
+            User user = users.findById(dto.principalId()).orElseThrow(() ->
+                new BusinessException(ErrorCode.NOT_FOUND, HttpStatus.NOT_FOUND, "授权主体不存在"));
+            var normalized = new EntryDto(type.name(), dto.principalId(), dto.perms(), !Boolean.FALSE.equals(dto.inherit()));
+            if (user.getStatus() != User.Status.ACTIVE && !existing.contains(normalized)) {
+                throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "不能向停用账号新增或修改授权");
+            }
+        } else if (!groups.existsById(dto.principalId())) {
+            throw new BusinessException(ErrorCode.NOT_FOUND, HttpStatus.NOT_FOUND, "授权主体不存在");
         }
+        return type;
     }
 
     private AclEntry.PrincipalType parseType(String raw) {
@@ -142,9 +178,17 @@ public class AclService {
         }
     }
 
-    private void requireManage(SessionPrincipal me, UUID nodeId) {
-        if (!canManage(me, nodeId)) {
+    static void requireInteractive(SessionPrincipal me) {
+        if (me == null || me.sessionId() == null) {
+            throw new BusinessException(ErrorCode.FORBIDDEN, HttpStatus.FORBIDDEN, "请使用交互式会话管理授权");
+        }
+    }
+
+    Node requireManage(SessionPrincipal me, UUID nodeId) {
+        Node node = access.requireActive(nodeId).getFirst();
+        if (!manages(me, node)) {
             throw new BusinessException(ErrorCode.FORBIDDEN, HttpStatus.FORBIDDEN, "无权管理该节点的权限");
         }
+        return node;
     }
 }

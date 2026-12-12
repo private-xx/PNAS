@@ -9,6 +9,7 @@ import com.pnas.server.files.domain.FileVersion;
 import com.pnas.server.files.domain.Node;
 import com.pnas.server.files.domain.VersionChunk;
 import com.pnas.server.iam.AclService;
+import com.pnas.server.iam.ShareService;
 import com.pnas.server.iam.UserRepository;
 import com.pnas.server.iam.domain.User;
 import org.springframework.http.HttpStatus;
@@ -24,6 +25,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -39,10 +41,13 @@ public class FilesService {
     private final AclService acl;
     private final UserRepository users;
     private final AuditService audit;
+    private final NodeAccess access;
+    private final ShareService shares;
 
     public FilesService(NodeRepository nodes, FileVersionRepository versions,
                         VersionChunkRepository chunks, BlobStore blobs,
-                        AclService acl, UserRepository users, AuditService audit) {
+                        AclService acl, UserRepository users, AuditService audit,
+                        NodeAccess access, ShareService shares) {
         this.nodes = nodes;
         this.versions = versions;
         this.chunks = chunks;
@@ -50,10 +55,13 @@ public class FilesService {
         this.acl = acl;
         this.users = users;
         this.audit = audit;
+        this.access = access;
+        this.shares = shares;
     }
 
     public record NodeDto(UUID id, UUID parentId, String name, String kind, long sizeBytes,
-                          Instant updatedAt, Instant trashedAt) {}
+                          Instant updatedAt, Instant trashedAt, String ownerDisplayName,
+                          Set<String> capabilities) {}
 
     public record VersionDto(int versionNo, long sizeBytes, String mimeType,
                              String manifestSha256, Instant createdAt) {}
@@ -79,19 +87,21 @@ public class FilesService {
     /** 列出目录内容;parentId 为空时返回调用者私有根的内容。 */
     @Transactional
     public List<NodeDto> list(SessionPrincipal me, UUID parentId) {
-        Node parent = parentId == null ? homeOf(me) : requireNode(parentId);
-        requireReadPath(parent, me);
-        if (parent.getKind() != Node.Kind.DIR) {
-            throw new BusinessException(ErrorCode.PARENT_NOT_DIRECTORY, HttpStatus.BAD_REQUEST, "目标不是目录");
+        return list(me, parentId, null);
+    }
+
+    @Transactional
+    public List<NodeDto> list(SessionPrincipal me, UUID parentId, UUID shareRootId) {
+        if (parentId == null && shareRootId != null) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "共享浏览需要 parentId");
         }
-        return nodes.findByParentIdAndTrashedAtIsNullOrderByNameAsc(parent.getId())
-            .stream().map(this::toDto).toList();
+        return shares.children(me, parentId == null ? homeOf(me).getId() : parentId, shareRootId);
     }
 
     @Transactional(readOnly = true)
     public List<NodeDto> listTrash(SessionPrincipal me) {
         return nodes.findByOwnerIdAndTrashedAtIsNotNullOrderByTrashedAtDesc(me.userId())
-            .stream().map(this::toDto).toList();
+            .stream().map(n -> shares.describe(me, n)).toList();
     }
 
     @Transactional(readOnly = true)
@@ -122,12 +132,13 @@ public class FilesService {
         Node node = nodes.save(Node.dir(owner, parent, name));
         audit.record(me.userId(), "NODE_CREATE_DIR", "NODE", node.getId().toString(),
             Collections.singletonMap("name", name));
-        return toDto(node);
+        return shares.describe(me, node);
     }
 
     @Transactional
     public NodeDto rename(SessionPrincipal me, UUID nodeId, String newName) {
-        Node node = requireNode(nodeId);
+        Node node = access.requireActive(nodeId).getFirst();
+        access.requireMutableEntry(me, node);
         if (node.getParent() != null) {
             require(node.getParent(), me, 'w');
             if (nodes.existsByParentIdAndNameAndTrashedAtIsNull(node.getParent().getId(), newName)) {
@@ -143,7 +154,7 @@ public class FilesService {
         detail.put("oldName", oldName);
         detail.put("newName", newName);
         audit.record(me.userId(), "NODE_RENAME", "NODE", nodeId.toString(), detail);
-        return toDto(node);
+        return shares.describe(me, node);
     }
 
     /** 删除 = 进回收站(软删除,可恢复,FR-FS-03)。 */
@@ -151,6 +162,7 @@ public class FilesService {
     public void trash(SessionPrincipal me, UUID nodeId) {
         Node node = requireNodeForUpdate(nodeId);
         require(node, me, 'd');
+        access.requireMutableEntry(me, node);
         if (node.getParent() == null) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "不能删除根目录");
         }
@@ -181,7 +193,7 @@ public class FilesService {
         node.setName(candidate);
         node.setTrashedAt(null);
         audit.record(me.userId(), "NODE_RESTORE", "NODE", nodeId.toString(), Map.of("name", node.getName()));
-        return toDto(node);
+        return shares.describe(me, node);
     }
 
     // ---------------------------------------------------------------- 内容读取
@@ -300,21 +312,7 @@ public class FilesService {
     private void require(Node node, SessionPrincipal me, char perm) {
         if (!acl.hasPermission(me, node.getId(), perm)) {
             throw new BusinessException(ErrorCode.FORBIDDEN, HttpStatus.FORBIDDEN,
-                "无权限(" + perm + ")访问: " + node.getName());
+                "无权访问该节点");
         }
-    }
-
-    /** 目录级操作要求**沿途每一级**都有 R(架构 §6.2 第 4 条)。 */
-    private void requireReadPath(Node node, SessionPrincipal me) {
-        Node current = node;
-        while (current != null) {
-            require(current, me, 'r');
-            current = current.getParent();
-        }
-    }
-
-    private NodeDto toDto(Node n) {
-        return new NodeDto(n.getId(), n.getParent() == null ? null : n.getParent().getId(),
-            n.getName(), n.getKind().name(), n.getSizeBytes(), n.getUpdatedAt(), n.getTrashedAt());
     }
 }

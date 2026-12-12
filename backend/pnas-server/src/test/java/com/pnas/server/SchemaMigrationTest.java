@@ -3,6 +3,7 @@ package com.pnas.server;
 import java.util.List;
 import java.util.UUID;
 
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
@@ -14,6 +15,31 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class SchemaMigrationTest extends AbstractIntegrationTest {
 
     @Autowired JdbcTemplate jdbc;
+
+    @Test
+    void shareLookupUpgradesV10WithoutChangingExistingRules() {
+        // 仅在 Testcontainers 的独立 schema 回放升级，不接触其他测试的表。
+        var flyway = Flyway.configure().dataSource(jdbc.getDataSource()).schemas("share_upgrade");
+        flyway.target("10").load().migrate();
+        UUID id = jdbc.queryForObject("""
+            with owner as (
+                insert into share_upgrade.users(username,password_hash,role) values ('owner','unused','MEMBER') returning id
+            ), home as (
+                insert into share_upgrade.nodes(owner_id,kind,name) select id,'DIR','home' from owner returning id,owner_id
+            )
+            insert into share_upgrade.acl_entries(node_id,principal_type,principal_id,perms,inherited)
+            select id,'USER',owner_id,'w',false from home returning id
+            """, UUID.class);
+        flyway.target("11").load().migrate();
+        for (String schema : List.of("public", "share_upgrade")) {
+            assertThat(jdbc.queryForList("""
+                select indexdef from pg_indexes where schemaname = ? and tablename = 'acl_entries'
+                """, String.class, schema)).anyMatch(index -> index.endsWith("(principal_type, principal_id, node_id)"));
+        }
+        assertThat(jdbc.queryForObject("""
+            select perms from share_upgrade.acl_entries where id = ? and not inherited
+            """, String.class, id)).isEqualTo("w");
+    }
 
     @Test
     void flywayMigratesAllCoreTables() {

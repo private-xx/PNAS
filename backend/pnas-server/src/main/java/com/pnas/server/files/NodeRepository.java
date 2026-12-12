@@ -40,8 +40,8 @@ public interface NodeRepository extends JpaRepository<Node, UUID> {
     /** 列目录(排除回收站)。 */
     List<Node> findByParentIdAndTrashedAtIsNullOrderByNameAsc(UUID parentId);
 
-    /** 从目标节点到根节点，按由近到远的顺序返回 ID。 */
-    @Query(value = """
+    /** 向上追溯，遇到环或断链停止；调用方检查末尾是否为真实根。 */
+    String ANCESTORS = """
         with recursive chain(id, parent_id, depth, visited) as (
             select n.id, n.parent_id, 0, array[n.id]
             from nodes n
@@ -52,9 +52,14 @@ public interface NodeRepository extends JpaRepository<Node, UUID> {
             join nodes n on n.id = chain.parent_id
             where not (n.id = any(chain.visited))
         )
-        select id from chain order by depth asc
-        """, nativeQuery = true)
+        """;
+
+    @Query(value = ANCESTORS + "select id from chain order by depth", nativeQuery = true)
     List<UUID> findAncestorChainIds(@Param("nodeId") UUID nodeId);
+
+    @Query(value = ANCESTORS + "select n.* from chain c join nodes n on n.id = c.id order by c.depth",
+        nativeQuery = true)
+    List<Node> findAncestorChain(@Param("nodeId") UUID nodeId);
 
     /** 先向上判断起点是否已在异属主边界内，再向下传播保护标记。回收节点同样参与。 */
     @Query(value = """

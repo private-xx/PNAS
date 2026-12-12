@@ -1,6 +1,9 @@
 package com.pnas.server.files;
 
+import com.pnas.common.error.ErrorCode;
 import com.pnas.server.auth.SessionPrincipal;
+import com.pnas.server.common.error.BusinessException;
+import com.pnas.server.iam.ShareService;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -19,19 +22,42 @@ import java.util.UUID;
 public class NodesController {
 
     private final FilesService files;
+    private final ShareService shares;
 
-    public NodesController(FilesService files) {
+    public NodesController(FilesService files, ShareService shares) {
+        this.shares = shares;
         this.files = files;
     }
 
     public record CreateDir(UUID parentId, String name) {}
     public record Rename(String name) {}
+    public record Home(UUID id) {}
+
+    @GetMapping("/home")
+    public Home home(@AuthenticationPrincipal SessionPrincipal me) {
+        return new Home(files.homeOf(me).getId());
+    }
+
+    @GetMapping("/shared-with-me")
+    public List<FilesService.NodeDto> shared(@AuthenticationPrincipal SessionPrincipal me) {
+        return shares.roots(me);
+    }
+
+    @GetMapping("/{id}/share-targets")
+    public List<ShareService.Target> targets(@AuthenticationPrincipal SessionPrincipal me,
+                                              @PathVariable UUID id, @RequestParam(defaultValue = "") String q) {
+        return shares.targets(me, id, q);
+    }
 
     @GetMapping
     public List<FilesService.NodeDto> list(@AuthenticationPrincipal SessionPrincipal me,
                                            @RequestParam(required = false) UUID parentId,
+                                           @RequestParam(required = false) UUID shareRootId,
                                            @RequestParam(name = "trash", defaultValue = "false") boolean trash) {
-        return trash ? files.listTrash(me) : files.list(me, parentId);
+        if (trash && shareRootId != null) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "回收站不能指定共享入口");
+        }
+        return trash ? files.listTrash(me) : files.list(me, parentId, shareRootId);
     }
 
     @PostMapping
