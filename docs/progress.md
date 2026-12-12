@@ -1,6 +1,6 @@
 # PNAS 进度记录
 
-> 记录每个里程碑的关键结果与断点信息，便于随时恢复。2026-12-12：M5b 已合并，M6a 进入设计阶段。
+> 记录每个里程碑的关键结果与断点信息，便于随时恢复。2026-12-12：M5b 已合并，M6a 设计已确认，实施计划已编写。
 
 ## M4a/M3/M2 技术债收敛（分支 `chore/tech-debt`）
 
@@ -23,15 +23,15 @@
 | M4b | NAS 出站备份、完整性巡检、站内告警、整机恢复 | ✅ `m4b-outbound-backup` 已交付。恢复演练 **PASS=22 / FAIL=0**，见 [恢复手册及报告](recovery-playbook.md)。 |
 | M5a | 媒体库、影音流媒体与扩展缩略图 | ✅ `m5a-streaming` 已交付。[设计](superpowers/specs/2026-12-07-m5a-streaming-design.md) · [验收脚本](../scripts/acceptance-m5a.sh) |
 | M5b | 安全加固、外网访问与通知 | ✅ 已合并至 `main`（`a803a73`）。R31 已收敛关闭。[接入指南](network-and-security.md) · [验收脚本](../scripts/acceptance-m5b.sh) |
-| M6a | 目录共享、文件操作与安全回收 | 设计中。[设计规格与验收条件](superpowers/specs/2026-12-12-m6a-core-workflows-design.md) |
+| M6a | 目录共享、文件操作与安全回收 | 设计已确认。[T2–T9 实施计划](superpowers/plans/2026-12-12-m6a-core-workflows.md)待审阅。 |
 | M6 整体验收 | 两周试运行与文档 | 尚未开始，M6a 不计入连续试运行天数。 |
 | M7 | 后续立项(镜像同步、移动通道评估等 Could 项) | 待启动 |
 
-## M6a 启动（2026-12-12）
+## M6a 设计与实施计划（2026-12-12）
 
-- 基线：`main@a803a73`，工作分支 `m6a-core-workflows`。仅共享方式已确认：直接授权现有目录，接收者通过「共享给我」进入，不开放私人上级目录，不复制数据。
-- T1：[设计规格](superpowers/specs/2026-12-12-m6a-core-workflows-design.md)待确认，包含共享写入的归属、历史版本的可见范围，以及永久删除和物理回收的保护条件。
-- T2–T9 尚未实施。先补齐成员、组与共享，再处理移动、复制、回滚和回收，最后做跨端与整体验收。当前没有启用任何新的自动清理任务。
+- 基线：`main@a803a73`，工作分支 `m6a-core-workflows`。直接授权现有目录，接收者通过「共享给我」进入，不开放私人上级目录，不复制数据。
+- T1：[设计规格](superpowers/specs/2026-12-12-m6a-core-workflows-design.md)已确认，包含共享写入的归属、历史版本的可见范围，以及永久删除和物理回收的保护条件。
+- [T2–T9 实施计划](superpowers/plans/2026-12-12-m6a-core-workflows.md)拆成 16 个可单独验证的任务。下一项是 T2.1 成员编辑与管理员保护。尚未修改业务代码或启用新的自动清理任务。
 
 ## M5b 完成情况（2026-12-08）
 
