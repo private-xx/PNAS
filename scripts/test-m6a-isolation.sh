@@ -215,6 +215,48 @@ class Cleanup(unittest.TestCase):
             self.run_dir.stop(child)
         self.assertGreaterEqual(len(probes), 2)
 
+    def test_group_timeout_does_not_block_other_groups(self):
+        import time
+        run = self.run_dir
+        sentinel = self.source / 'sentinel'
+        sentinel.write_bytes(b'keep')
+        other = run.spawn([sys.executable, '-I', '-c', 'import time; time.sleep(15)'])
+        late = run.spawn([sys.executable, '-I', '-c', 'pass'])  # 逆序清理，先遇到超时组
+        killpg = os.killpg
+        probes = []
+
+        def timeout(pgid, sig):
+            self.assertIn(pgid, (late.pgid, other.pgid))
+            child = late if pgid == late.pgid else other
+            if child.returncode is not None:
+                self.assertEqual(sig, 0, '不得向已回收的组补发终止信号')
+                if child is late and len(probes) < 2:
+                    probes.append(sig)
+                    return  # 模拟组仍存在，每次探测令模拟时钟推进 6 秒
+            return killpg(pgid, sig)
+
+        try:
+            with patch.object(run, 'cid', 'a' * 64), patch.object(run, 'docker', side_effect=AssertionError) as docker, \
+                    patch('os.killpg', timeout), patch('m6a_isolation.time', wraps=time) as clock:
+                clock.monotonic.side_effect = lambda: time.monotonic() + 6 * len(probes)
+                for attempt in (1, 2):
+                    self.refused(sentinel)
+                    docker.assert_not_called()
+                    self.assertIsNotNone(late.returncode)
+                    self.assertFalse(late.stopped)
+                    with self.subTest(attempt=attempt):
+                        self.assertEqual(probes, [0] * attempt)
+                        self.assertTrue(other.stopped, '其余登记组未退场')
+                run.stop(late)  # 第三次仍拦截非零信号，但允许真实探测确认消失
+                self.assertTrue(late.stopped)
+        finally:
+            # 即使旧实现重试失败，也只用真实的 0 探测确认消失；再由 setUp 的
+            # 清理回调停止其余组、核验并回收根。模拟容器和时钟此时均已撤销。
+            if late.returncode is not None and not late.stopped:
+                with self.assertRaises(ProcessLookupError):
+                    killpg(late.pgid, 0)
+                late.stopped = True
+
     def descendants(self, early):
         # 仅后代写就绪字节；控制端关闭或超时也会自行退出，红灯不遗留进程。
         program = '''

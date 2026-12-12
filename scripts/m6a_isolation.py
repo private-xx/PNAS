@@ -148,13 +148,15 @@ class ProcessGroup(subprocess.Popen):
         if self.stopped:
             return
         with registering(), verified_io():
-            self.send_group(signal.SIGTERM)
-            deadline = time.monotonic() + 20
-            while not self.exited() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            self.send_group(signal.SIGKILL)
-            super().wait(timeout=5)
-            # 此后只探测，绝不再向这个数字发送终止信号。
+            safe(self.pid == self.pgid > 1)
+            if self.returncode is None:
+                self.send_group(signal.SIGTERM)
+                deadline = time.monotonic() + 20
+                while not self.exited() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.send_group(signal.SIGKILL)
+                super().wait(timeout=5)
+            # 首进程已回收：即使上次探测超时，重试也只允许信号 0。
             deadline = time.monotonic() + 5
             while True:
                 try:
@@ -311,8 +313,14 @@ class Run:
 
     def close(self):
         with registering(), verified_io():
+            failed = False
             for child in reversed(self.children):
-                self.stop(child)
+                try:
+                    self.stop(child)
+                except (Unsafe, OSError, subprocess.TimeoutExpired):
+                    failed = True
+            # 一个组无法确权或超时，不阻断其他组退场，但禁止删除容器和目录。
+            safe(not failed)
             snapshot = {}
             self.tree(snapshot)
             if self.cid:
