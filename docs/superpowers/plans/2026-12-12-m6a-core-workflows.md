@@ -271,12 +271,12 @@ Test=($W/files-location.test.mjs $W/sharing.test.mjs)
 ```
 **Interfaces:** 按 T3.1 对齐 `NodeDto`，`capabilities: string[]`。`getHome(): Promise<{id:string}>`、`listSharedRoots(): Promise<NodeDto[]>`、`listNodes(parentId:string|null, trash?:boolean, shareRootId?:string): Promise<NodeDto[]>`。`getAcl(id:string): Promise<{entries:AclEntry[],etag:string}>`、`putAcl(id:string,entries:AclEntry[],etag:string): Promise<void>`、`findTargets(id:string,q:string): Promise<Target[]>`（T3.1 `Target` 的 ID 用字符串）；`AclEntry` 保持四字段，`principalType:'USER'|'GROUP'`、`principalId/perms:string`、`inherit:boolean`。
 
-- [ ] 仿 `auth-session.test.mjs` 经 Vite `ssrLoadModule` 加载实际模块，写 `emptyHomeAndLateNavigation`：`assert.equal(task.parentId, home.id)`，换目录后目标不变；迟到响应不覆盖新页，失权清空，虚拟根不能写。`aclConflictNeedsReload` 断言 `If-Match` 原样发送、`412` 不自动覆盖、非预设权限原样往返。
-- [ ] 跑 `(cd frontend && node --test test/files-location.test.mjs test/sharing.test.mjs)`，确认新导航和条件保存缺失。
-- [ ] `useFileLocation.ts` 保存私人真实根、共享根和当前路径，以请求序号丢弃迟到响应。`FilesView` 提供「我的文件 / 共享给我 / 回收站」，共享根返回虚拟入口，展示来源、写入归属和服务端能力；`ChunkUploader` 保留入队时固定 `parentId` 的行为，仅在虚拟入口或真实 ID 尚未就绪时阻止入队，权限失效不悄悄改投本人空间。
-- [ ] `ShareDialog` 仅查节点的 `share-targets`，提供 `r/rw/rwd/-`、默认继承和撤销；重载冲突时保留本地修改供比对，区分授权移除与历史所有权仍在。普通成员不请求全量管理列表。
-- [ ] 跑 `fe`，确认 Node 测试、类型检查和构建通过。
-- [ ] `save 'feat(web): 支持共享导航和条件授权并固定上传目标'`
+- [x] 仿 `auth-session.test.mjs` 经 Vite `ssrLoadModule` 加载实际模块，写 `emptyHomeAndLateNavigation`：`assert.equal(task.parentId, home.id)`，换目录后目标不变；迟到响应不覆盖新页，失权清空，虚拟根不能写。`aclConflictNeedsReload` 断言 `If-Match` 原样发送、`412` 不自动覆盖、非预设权限原样往返。
+- [x] 跑 `(cd frontend && node --test test/files-location.test.mjs test/sharing.test.mjs)`，确认新导航和条件保存缺失。
+- [x] `useFileLocation.ts` 保存私人真实根、共享根和当前路径，以请求序号丢弃迟到响应。`FilesView` 提供「我的文件 / 共享给我 / 回收站」，共享根返回虚拟入口，展示来源、写入归属和服务端能力；`ChunkUploader` 保留入队时固定 `parentId` 的行为，仅在虚拟入口或真实 ID 尚未就绪时阻止入队，权限失效不悄悄改投本人空间。
+- [x] `ShareDialog` 仅查节点的 `share-targets`，提供 `r/rw/rwd/-`、默认继承和撤销；重载冲突时保留本地修改供比对，区分授权移除与历史所有权仍在。普通成员不请求全量管理列表。
+- [x] 跑 `fe`，确认 Node 测试、类型检查和构建通过。
+- [x] `save 'feat(web): 支持共享导航和条件授权并固定上传目标'`
 
 ### T8.2 整理、版本与回收操作
 
@@ -288,11 +288,11 @@ Test=($W/file-actions.test.mjs)
 ```
 **Interfaces:** `transfer(id:string,op:'move'|'copy',destParentId:string,name?:string): Promise<NodeDto>`、`rollback(id:string,no:number,expectedCurrentVersionNo:number): Promise<VersionDto>`、`purge(id:string,trashedAt:string): Promise<void>`；`versionContentUrl(id:string,no:number): string`、`runBatch(ids:string[],run:(id:string)=>Promise<void>,signal:AbortSignal): Promise<BatchResult[]>`，`BatchResult={id:string,status:'success'|'skipped'|'failed',reason?:string}`。
 
-- [ ] 写 `cancelStopsOnlyPendingRows`：`assert.deepEqual(statuses,['success','failed','skipped'])`；`keepsOriginalDeletionPrecision` 断言微秒字符串未经过 `Date` 转换，`staleRollbackReloads` 断言 `409` 后重载、不自动重放。
-- [ ] 跑 `(cd frontend && node --test test/file-actions.test.mjs)`，确认缺少动作编排。
-- [ ] 目标选择器只接受真实目录，提示共享写入归属和移动可能改变继承；冲突要求明确改名。逐项报告成功、跳过、失败，取消不打断已开始项。版本弹窗下载指定版本，回滚展示来源与已见当前号；恢复提示授权重新生效，永久删除二次确认且注明不会立即释放空间。隐藏无能力操作，`403/404` 清理失效视图。
-- [ ] 跑 `fe`；在 1440px 和 390px 核对路径、长文件名、触控菜单、弹窗及批量结果，不依赖悬停。
-- [ ] `save 'feat(web): 加入移动复制、版本恢复和按项批量反馈'`
+- [x] 写 `cancelStopsOnlyPendingRows`：`assert.deepEqual(statuses,['success','failed','skipped'])`；`keepsOriginalDeletionPrecision` 断言微秒字符串未经过 `Date` 转换，`staleRollbackReloads` 断言 `409` 后重载、不自动重放。
+- [x] 跑 `(cd frontend && node --test test/file-actions.test.mjs)`，确认缺少动作编排。
+- [x] 目标选择器只接受真实目录，提示共享写入归属和移动可能改变继承；冲突要求明确改名。逐项报告成功、跳过、失败，取消不打断已开始项。版本弹窗下载指定版本，回滚展示来源与已见当前号；恢复提示授权重新生效，永久删除二次确认且注明不会立即释放空间。隐藏无能力操作，`403/404` 清理失效视图。
+- [x] 跑 `fe`；在 1440px 和 390px 核对路径、长文件名、触控菜单、弹窗及批量结果，不依赖悬停。
+- [x] `save 'feat(web): 加入移动复制、版本恢复和按项批量反馈'`
 
 ### T8.3 成员、组和存储管理
 
@@ -304,11 +304,11 @@ Test=($W/admin-workflows.test.mjs)
 ```
 **Interfaces:** `updateUser(id:string,patch:Partial<Pick<UserAdminDto,'displayName'|'role'>>): Promise<UserAdminDto>`；`GroupDto={id:string,name:string,members:{id:string,username:string}[]}`，`listGroups(): Promise<GroupDto[]>`、`saveGroup(name:string,id?:string): Promise<GroupDto>`、`setMembership(id:string,userId:string,add:boolean): Promise<GroupDto>`、`deleteGroup(id:string): Promise<void>`。`getPolicy(): Promise<Policy>`、`putPolicy(policy:Policy): Promise<Policy>`、`maintain(type:'TRASH'|'GC',dryRun?:boolean,retentionDays?:number): Promise<{jobId:string}>`，`Policy={retentionDays:number,trashEnabled:boolean,gcEnabled:boolean}`，结果读现有 `JobDto.result`。
 
-- [ ] 写 `adminOnlyAndPreviewFirst`：普通成员 `assert.equal(adminRequests.length,0)`，仅改名不提交角色；`assert.equal(body.dryRun,true)`，缩短前先显示试算数，两个开关不互相启用。覆盖删组影响、间接扩权 `409`、异步任务失败展示。
-- [ ] 跑 `(cd frontend && node --test test/admin-workflows.test.mjs)`，确认缺少对应管理请求和预览流程。
-- [ ] 只在管理员面板加载子组件。复用组 CRUD 与成员增删，提示删组清理组 ACL、角色变更需重新登录及绑定；禁止自降级和停用自己。保留期限制 `1..3650`，试算未完成不提交缩短；实删单独确认。任务中心按 ID 展示预览、保护、实际删除、失败和字节数，区分元数据与物理回收。
-- [ ] 跑 `fe`，在两个宽度核对成员和管理员会话、键盘和触控确认流程。
-- [ ] `save 'feat(web): 补齐成员组管理和存储预览控制'`
+- [x] 写 `adminOnlyAndPreviewFirst`：普通成员 `assert.equal(adminRequests.length,0)`，仅改名不提交角色；`assert.equal(body.dryRun,true)`，缩短前先显示试算数，两个开关不互相启用。覆盖删组影响、间接扩权 `409`、异步任务失败展示。
+- [x] 跑 `(cd frontend && node --test test/admin-workflows.test.mjs)`，确认缺少对应管理请求和预览流程。
+- [x] 只在管理员面板加载子组件。复用组 CRUD 与成员增删，提示删组清理组 ACL、角色变更需重新登录及绑定；禁止自降级和停用自己。保留期限制 `1..3650`，试算未完成不提交缩短；实删单独确认。任务中心按 ID 展示预览、保护、实际删除、失败和字节数，区分元数据与物理回收。
+- [x] 跑 `fe`，在两个宽度核对成员和管理员会话、键盘和触控确认流程。
+- [x] `save 'feat(web): 补齐成员组管理和存储预览控制'`
 
 ### T9 隔离验收、回归与恢复说明
 
