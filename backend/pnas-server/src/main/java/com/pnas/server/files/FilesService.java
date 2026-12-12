@@ -116,7 +116,8 @@ public class FilesService {
     @Transactional(readOnly = true)
     public List<NodeDto> listTrash(SessionPrincipal me) {
         return nodes.findByOwnerIdAndTrashedAtIsNotNullOrderByTrashedAtDesc(me.userId())
-            .stream().map(n -> shares.describe(me, n)).toList();
+            .stream().map(n -> shares.describe(me, n))
+            .filter(dto -> dto.capabilities().contains("RESTORE")).toList();
     }
 
     @Transactional(readOnly = true)
@@ -157,16 +158,21 @@ public class FilesService {
     public void trash(SessionPrincipal me, UUID nodeId) {
         lock.acquire();
         Node node = requireNodeForUpdate(nodeId);
-        if (node.getTrashedAt() != null && (me.isAdmin() || node.getOwner().getId().equals(me.userId()))) return;
+        if (node.getTrashedAt() != null && access.manages(me, node)) return;
         access.require(me, nodeId, "TRASH");
+        access.requireTrashScope(me, node);
         node.setTrashedAt(Instant.now());
-        audit.record(me.userId(), "NODE_TRASH", "NODE", nodeId.toString(), Map.of("name", node.getName()));
+        audit.record(me.userId(), "NODE_TRASH", "NODE", nodeId.toString(), Map.of());
+        events.afterCommit(Set.of(), nodes.findAffectedLibraryIds(nodeId));
     }
 
     @Transactional
     public NodeDto restore(SessionPrincipal me, UUID nodeId) {
         lock.acquire();
         Node node = requireNodeForUpdate(nodeId);
+        if (!access.manages(me, node)) {
+            throw new BusinessException(ErrorCode.FORBIDDEN, HttpStatus.FORBIDDEN, "无权恢复该节点");
+        }
         if (node.getTrashedAt() == null) {
             throw new BusinessException(ErrorCode.TRASH_RESTORE_CONFLICT,
                 HttpStatus.CONFLICT, "节点不在回收站中");
@@ -176,9 +182,10 @@ public class FilesService {
             throw new BusinessException(ErrorCode.TRASH_RESTORE_CONFLICT,
                 HttpStatus.CONFLICT, "根节点不能从回收站恢复");
         }
-        require(parent, me, 'w');
+        if (!access.trashCapabilities(me, node).contains("RESTORE")) {
+            throw new BusinessException(ErrorCode.FORBIDDEN, HttpStatus.FORBIDDEN, "无法恢复到原目录");
+        }
         String base = node.getName();
-        access.requireDestination(me, parent, base);
         String candidate = base;
         for (int suffix = 1; nodes.existsByParentIdAndNameAndTrashedAtIsNull(parent.getId(), candidate); suffix++) {
             candidate = suffix == 1 ? base + " (restored)" : base + " (restored " + suffix + ")";
@@ -186,6 +193,7 @@ public class FilesService {
         node.setName(candidate);
         node.setTrashedAt(null);
         audit.record(me.userId(), "NODE_RESTORE", "NODE", nodeId.toString(), Map.of("name", node.getName()));
+        events.afterCommit(Set.of(), nodes.findAffectedLibraryIds(nodeId));
         return shares.describe(me, node);
     }
 

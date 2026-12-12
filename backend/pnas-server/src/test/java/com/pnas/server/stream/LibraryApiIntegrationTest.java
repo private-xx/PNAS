@@ -14,6 +14,8 @@ import com.pnas.server.job.JobRepository;
 import com.pnas.server.job.JobService;
 import com.pnas.server.media.testfixtures.TestImages;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
@@ -52,6 +54,7 @@ class LibraryApiIntegrationTest extends AbstractIntegrationTest {
     @Autowired FilesService files;
     @Autowired UploadService uploads;
     @Autowired JobService jobs;
+    @Autowired LibraryService libraries;
     @Autowired JobRepository jobRepository;
     @Autowired JdbcTemplate jdbc;
 
@@ -119,12 +122,95 @@ class LibraryApiIntegrationTest extends AbstractIntegrationTest {
         request(admin, get(movie + "/items/" + id), null).andExpect(status().isNotFound());
         request(admin, get(movie + "/items"), null)
             .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(0));
-        scan(admin, movie);
+        runQueuedScan(movie);
 
         assertThat(jdbc.queryForObject("select count(*) from library_items where id = ?", Integer.class,
             UUID.fromString(id))).isZero();
         assertThat(auditActions(movie.substring(movie.lastIndexOf('/') + 1)))
             .contains("LIBRARY_SCAN_TRIGGER", "LIBRARY_SCAN_FINISH");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"文件", "父目录", "库根", "库上级"})
+    void manualItemSurvivesParentTrash(String level) throws Exception {
+        Auth admin = admin();
+        UUID ancestor = dir(admin, null);
+        UUID root = dir(admin, ancestor);
+        UUID parent = dir(admin, root);
+        UUID file = upload(admin, parent, "Film.mp4", new byte[]{1});
+        String library = create(admin, root, "MOVIE");
+        UUID libraryId = UUID.fromString(library.substring(LIBRARIES.length() + 1));
+        scan(admin, library);
+        String item = item(admin, library, "Film");
+        String itemId = item.substring(item.lastIndexOf('/') + 1);
+        request(admin, patch(item), Map.of("title", "保留标题", "overview", "保留简介"))
+            .andExpect(status().isOk());
+        String poster = item + "/poster";
+        poster(admin, poster, TestImages.plainJpeg(40, 20)).andExpect(status().isOk());
+        String sha = Sha256.hex(request(admin, get(poster), null).andExpect(status().isOk())
+            .andReturn().getResponse().getContentAsByteArray());
+
+        UUID selected = Map.of("文件", file, "父目录", parent, "库根", root, "库上级", ancestor).get(level);
+        files.trash(admin.principal(), selected);
+        assertThat(libraries.scan(libraryId)).containsEntry("removed", 0).containsEntry("scanned", 0);
+        runQueuedScan(library);
+        request(admin, get(item), null).andExpect(status().isNotFound());
+        request(admin, get(poster), null).andExpect(status().isNotFound());
+        var wall = request(admin, get(library + "/items"), null);
+        var list = request(admin, get(LIBRARIES), null).andExpect(status().isOk());
+        String selector = "$[?(@.id == '%s')]".formatted(libraryId);
+        if (selected.equals(ancestor) || selected.equals(root)) {
+            wall.andExpect(status().isNotFound());
+            list.andExpect(jsonPath(selector).isEmpty());
+        } else {
+            wall.andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(0));
+            list.andExpect(jsonPath(selector + ".itemCount").value(org.hamcrest.Matchers.contains(0)));
+        }
+
+        files.restore(admin.principal(), selected);
+        runQueuedScan(library);
+        var restored = body(request(admin, get(library + "/items"), null).andExpect(status().isOk())
+            .andExpect(jsonPath("$.length()").value(1))).get(0);
+        String restoredItemId = restored.get("id").asText();
+        assertThat(restoredItemId).isEqualTo(itemId);
+        assertThat(restored.get("title").asText()).isEqualTo("保留标题");
+        assertThat(restored.get("overview").asText()).isEqualTo("保留简介");
+        assertThat(restored.get("posterSha").asText()).isEqualTo(sha);
+        assertThat(Sha256.hex(request(admin, get(poster), null).andExpect(status().isOk())
+            .andReturn().getResponse().getContentAsByteArray())).isEqualTo(sha);
+    }
+
+    @Test
+    void manualOnlyAndPosterOnlyStayInTrashButNotOutsideLibraryScope() throws Exception {
+        Auth admin = admin();
+        UUID root = dir(admin, null);
+        UUID parent = dir(admin, root);
+        upload(admin, parent, "Title.mp4", new byte[]{1});
+        upload(admin, parent, "Poster.mp4", new byte[]{2});
+        String library = create(admin, root, "MOVIE");
+        UUID libraryId = UUID.fromString(library.substring(LIBRARIES.length() + 1));
+        scan(admin, library);
+        request(admin, patch(item(admin, library, "Title")), Map.of("title", "仅改标题"))
+            .andExpect(status().isOk());
+        poster(admin, item(admin, library, "Poster") + "/poster", TestImages.plainJpeg(40, 20))
+            .andExpect(status().isOk());
+        // 旧数据可能仅有海报引用，没有人工覆盖标记。
+        jdbc.update("update library_items set manual_override=false where library_id=? and poster_sha is not null",
+            libraryId);
+        files.trash(admin.principal(), parent);
+        assertThat(libraries.scan(libraryId)).containsEntry("removed", 0);
+        request(admin, patch(library), Map.of("rootNodeId", dir(admin, null))).andExpect(status().isOk());
+        assertThat(libraries.scan(libraryId)).containsEntry("removed", 2);
+    }
+
+    private void runQueuedScan(String library) {
+        var pending = jdbc.queryForList("""
+            select id from jobs where type='library.scan' and state='QUEUED' and payload->>'libraryId'=?
+            """, UUID.class, library.substring(LIBRARIES.length() + 1));
+        assertThat(pending).as("提交后应有且仅有一个刷新任务").hasSize(1);
+        UUID queued = pending.getFirst();
+        jobs.forceRun(queued);
+        assertThat(jobs.get(queued).orElseThrow().getState()).isEqualTo("SUCCESS");
     }
 
     @Test
@@ -193,11 +279,7 @@ class LibraryApiIntegrationTest extends AbstractIntegrationTest {
         files.rename(admin.principal(), node, "Renamed.s03e01.mp4");
         // 改名提交后已自动排队，不再重复启动手动扫描。
         request(admin, post(library + "/scan"), null).andExpect(status().isConflict());
-        UUID queued = jdbc.queryForObject("""
-            select id from jobs where type='library.scan' and state='QUEUED' and payload->>'libraryId'=?
-            """, UUID.class, library.substring(LIBRARIES.length() + 1));
-        jobs.forceRun(queued);
-        assertThat(jobs.get(queued).orElseThrow().getState()).isEqualTo("SUCCESS");
+        runQueuedScan(library);
 
         request(admin, get(item), null).andExpect(status().isOk())
             .andExpect(jsonPath("$.title").value("人工标题"))

@@ -24,6 +24,7 @@ public interface LibraryItemRepository extends JpaRepository<LibraryItem, UUID> 
         UUID getId();
         String getName();
         String getMimeType();
+        boolean getHidden();
     }
 
     interface AssetSummary {
@@ -33,16 +34,25 @@ public interface LibraryItemRepository extends JpaRepository<LibraryItem, UUID> 
         String getTranscodeStatus();
     }
 
-    @Query(value = ACTIVE_TREE + """
-        select node.id, node.name, version.mime_type as "mimeType"
+    /** 同一快照区分活动文件、仍在库范围内的回收资料和已移出的条目。隐藏项不读取版本。 */
+    @Query(value = """
+        with recursive tree(id, hidden) as (
+            select id, not :rootActive or trashed_at is not null from nodes where id = :rootId
+            union
+            select n.id, t.hidden or n.trashed_at is not null from tree t join nodes n on n.parent_id = t.id
+        )
+        select node.id, node.name, version.mime_type as "mimeType", false as hidden
         from tree join nodes node on node.id = tree.id
         left join lateral (
             select file.mime_type from file_versions file where file.node_id = node.id
             order by file.version_no desc limit 1
         ) version on true
-        where node.kind = 'FILE'
+        where not tree.hidden and node.kind = 'FILE'
+        union all
+        select item.node_id, null, null, true from tree join library_items item on item.node_id = tree.id
+        where tree.hidden and item.library_id = :libraryId and (item.manual_override or item.poster_sha is not null)
         """, nativeQuery = true)
-    List<ScanFile> findFilesToScan(UUID rootId);
+    List<ScanFile> findFilesToScan(UUID libraryId, UUID rootId, boolean rootActive);
 
     @Query(value = ACTIVE_TREE + """
         select item.* from library_items item join tree on tree.id = item.node_id

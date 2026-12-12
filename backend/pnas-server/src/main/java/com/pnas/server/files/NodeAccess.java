@@ -90,7 +90,11 @@ public class NodeAccess {
 
     /** 目的节点还不存在时，亦不能从上级共享预占或改名移入备份路径。 */
     public void requireDestination(SessionPrincipal me, Node parent, String name) {
-        if (BackupPathPolicy.isBackupLocation(parent, name) && !manages(me, parent)) throw forbidden();
+        if (!canUseDestination(me, parent, name)) throw forbidden();
+    }
+
+    private boolean canUseDestination(SessionPrincipal me, Node parent, String name) {
+        return !BackupPathPolicy.isBackupLocation(parent, name) || manages(me, parent);
     }
 
     public void requireAvailable(SessionPrincipal me, Node parent, String name) {
@@ -107,7 +111,21 @@ public class NodeAccess {
         if (!shareRoot(me, from, direct).equals(shareRoot(me, to, direct))
                 || !inheritedRules(from).equals(inheritedRules(to))) throw forbidden();
 
-        // 所选项已按 MOVE 检查（包括共享入口）；额外保护活动后代，即便只授权给第三人。
+        requireMutableDescendants(me, tree);
+    }
+
+    /** 所选项已按 TRASH 检查。协作者还必须在可读共享入口内，不能仅凭孤立的 d 删除。 */
+    public void requireTrashScope(SessionPrincipal me, Node node) {
+        if (manages(me, node)) return;
+        UUID parent = node.getParent().getId();
+        shareRoot(me, requireActive(parent), entries.findDirectRoots(me.userId()));
+        if (node.getKind() == Node.Kind.DIR) {
+            requireMutableDescendants(me, nodes.lockActiveTree(node.getId(), parent));
+        }
+    }
+
+    private void requireMutableDescendants(SessionPrincipal me, List<Node> tree) {
+        // 移动和回收都要保护活动后代，即便只授权给第三人。
         // 分批限制 IN 参数数量，避免大目录超出数据库绑定上限。
         final int batchSize = 1000;
         for (int i = 1; i < tree.size(); i += batchSize) {
@@ -148,12 +166,16 @@ public class NodeAccess {
     }
 
     public Set<String> trashCapabilities(SessionPrincipal me, Node node) {
-        if (!manages(me, node) || node.getParent() == null) return Set.of();
-        boolean protectedRoot = backups.classify(node.getId()).protectedRoot();
+        Node parent = node.getParent();
+        if (!manages(me, node) || parent == null) return Set.of();
+        var parents = activeChain(parent.getId());
+        if (parents.isEmpty() || parent.getKind() != Node.Kind.DIR || !hasPermission(me, parents, 'w')) return Set.of();
+        if (!canUseDestination(me, parent, node.getName())) return Set.of();
+        boolean protectedRoot = backups.classifyChild(node, parents).protectedRoot();
         return me.sessionId() == null || protectedRoot ? Set.of("RESTORE") : Set.of("RESTORE", "PERMANENT");
     }
 
-    private boolean manages(SessionPrincipal me, Node node) {
+    boolean manages(SessionPrincipal me, Node node) {
         return me.isAdmin() || node.getOwner().getId().equals(me.userId());
     }
 

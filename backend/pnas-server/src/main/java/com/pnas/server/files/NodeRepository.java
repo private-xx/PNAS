@@ -80,6 +80,19 @@ public interface NodeRepository extends JpaRepository<Node, UUID> {
         nativeQuery = true)
     List<Node> findAncestorChain(@Param("nodeId") UUID nodeId);
 
+    /** 包含选中项的库，以及库根在选中目录内的库。从各库根向上找，避免展开大目录。 */
+    @Query(value = ANCESTORS + """
+        , paths(library_id, id) as (
+            select id, root_node_id from libraries
+            union
+            select p.library_id, n.parent_id from paths p join nodes n on n.id = p.id
+            where n.parent_id is not null and n.trashed_at is null
+        )
+        select id from libraries where root_node_id in (select id from chain)
+        union select library_id from paths where id = :nodeId
+        """, nativeQuery = true)
+    Set<UUID> findAffectedLibraryIds(@Param("nodeId") UUID nodeId);
+
     /** 先向上判断起点是否已在异属主边界内，再向下传播保护标记。回收节点同样参与。 */
     @Query(value = """
         with recursive roots as (

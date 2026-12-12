@@ -156,22 +156,26 @@ public class LibraryService {
             .collect(Collectors.toMap(LibraryItem::getNodeId, item -> item));
         List<LibraryItem> added = new ArrayList<>();
         int scanned = 0;
-        if (access.isActiveDirectory(target.getRootNodeId())) {
-            for (var file : items.findFilesToScan(target.getRootNodeId())) {
-                MediaKind kind = MediaTypes.classify(file.getName(), file.getMimeType());
-                if (kind != MediaKind.VIDEO && (kind != MediaKind.IMAGE || target.getType() != LibraryType.PHOTO)) {
-                    continue;
-                }
-                scanned++;
-                LibraryItem item = existing.remove(file.getId());
-                if (item == null) {
-                    item = new LibraryItem(libraryId, file.getId());
-                    added.add(item);
-                }
-                if (!item.isManualOverride()) {
-                    var scraped = scraper.scrape(file.getName(), target.getType());
-                    item.applyScrape(scraped.title(), scraped.releaseYear(), scraped.seasonNo(), scraped.episodeNo());
-                }
+        UUID rootId = target.getRootNodeId();
+        // 库根以上也可能被回收。隐藏资料只从待删除集合移除，不刮削、不计入本次扫描。
+        for (var file : items.findFilesToScan(libraryId, rootId, access.isActiveDirectory(rootId))) {
+            if (file.getHidden()) {
+                existing.remove(file.getId());
+                continue;
+            }
+            MediaKind kind = MediaTypes.classify(file.getName(), file.getMimeType());
+            if (kind != MediaKind.VIDEO && (kind != MediaKind.IMAGE || target.getType() != LibraryType.PHOTO)) {
+                continue;
+            }
+            scanned++;
+            LibraryItem item = existing.remove(file.getId());
+            if (item == null) {
+                item = new LibraryItem(libraryId, file.getId());
+                added.add(item);
+            }
+            if (!item.isManualOverride()) {
+                var scraped = scraper.scrape(file.getName(), target.getType());
+                item.applyScrape(scraped.title(), scraped.releaseYear(), scraped.seasonNo(), scraped.episodeNo());
             }
         }
         items.saveAll(added);
