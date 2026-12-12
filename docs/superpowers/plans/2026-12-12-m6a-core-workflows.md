@@ -235,12 +235,12 @@ Test=($K/blobstore/MaintenanceLockIntegrationTest.java $K/backup/outbound/Outbou
 ```
 **Interfaces:** `MaintenanceLock.shared(): Lease`、`sharedUntilCompletion(): void`、`tryExclusive(): Optional<Lease>`，`Lease extends AutoCloseable`。同一 PostgreSQL advisory key `pnas:source-maintenance`，跨流使用会话级锁，事务内用事务级锁；不把连接上的锁留给下一个借用者。
 
-- [ ] 写 `snapshotHoldsLeaseThroughLastCopy`：导出结束后阻塞最后一次 `syncBlob`，另一连接 `assertThat(lock.tryExclusive()).isEmpty()`；完成或异常后可取得并释放。`activeUseDefersGc` 覆盖去重写块到引用提交/回滚、巡检、异步下载中断、生成与发布 HLS、海报读取。
-- [ ] 跑 `be MaintenanceLockIntegrationTest,OutboundBackupIntegrationTest`，确认缺少使用期保护。
-- [ ] 共享锁先于树锁、行锁和转码发布锁，复制和回滚也在入口获取。写块前取得，直到 OPEN 哈希或版本引用事务结束；复用清单、读块、缩略图、海报、HLS、巡检覆盖真实 I/O，异步流关闭、异常和取消均释放。`OutboundSnapshotStore.publish` 从导出前持到最后一次源块复制完，不能在导出事务提交时释放。GC 取不到排他锁直接延后，不排队阻塞业务。
-- [ ] 移除 `TranscodeService.collectUnreferenced` 独立定时实删，保留发布锁供 T7.2 调用。将原立即删除测试改为断言不能绕过保护期；跨期删除在 T7.2 补齐。验证并发流不会耗尽连接池或嵌套等待同一把锁。
-- [ ] 跑 `be MaintenanceLockIntegrationTest,OutboundBackupIntegrationTest,ScrubIntegrationTest,StreamApiIntegrationTest,StreamingDownloadIntegrationTest,MediaJobsTest,UploadServiceTest`，检查正常、取消、异常三条路径无遗留锁。
-- [ ] `save 'feat(storage): 用维护锁保护源数据读写及快照复制'`
+- [x] 写 `snapshotHoldsLeaseThroughLastCopy`：导出结束后阻塞最后一次 `syncBlob`，另一连接 `assertThat(lock.tryExclusive()).isEmpty()`；完成或异常后可取得并释放。`activeUseDefersGc` 覆盖去重写块到引用提交/回滚、巡检、异步下载中断、生成与发布 HLS、海报读取。
+- [x] 跑 `be MaintenanceLockIntegrationTest,OutboundBackupIntegrationTest`，确认缺少使用期保护。
+- [x] 共享锁先于树锁、行锁和转码发布锁，复制和回滚也在入口获取。写块前取得，直到 OPEN 哈希或版本引用事务结束；复用清单、读块、缩略图、海报、HLS、巡检覆盖真实 I/O，异步流关闭、异常和取消均释放。`OutboundSnapshotStore.publish` 从导出前持到最后一次源块复制完，不能在导出事务提交时释放。GC 取不到排他锁直接延后，不排队阻塞业务。
+- [x] 移除 `TranscodeService.collectUnreferenced` 独立定时实删，保留发布锁供 T7.2 调用。将原立即删除测试改为断言不能绕过保护期；跨期删除在 T7.2 补齐。验证并发流不会耗尽连接池或嵌套等待同一把锁。
+- [x] 跑 `be MaintenanceLockIntegrationTest,OutboundBackupIntegrationTest,ScrubIntegrationTest,StreamApiIntegrationTest,StreamingDownloadIntegrationTest,MediaJobsTest,UploadServiceTest`，检查正常、取消、异常三条路径无遗留锁。
+- [x] `save 'feat(storage): 用维护锁保护源数据读写及快照复制'`
 
 ### T7.2 两轮复查的物理回收
 
@@ -253,13 +253,13 @@ Test=($K/blobstore/{StorageGcIntegrationTest,GcInventoryTest}.java $K/stream/{Li
 ```
 **Interfaces:** 消费 T6.2 `Policy` 和 T7.1 `tryExclusive`。`GcInventory.scan(): Stream<PhysicalObject>`，键 `ObjectKey(String kind,String sha,String variant)`，`PhysicalObject(ObjectKey key,Path path,String identity,long bytes)`；`GcCandidates.referenced(ObjectKey key): boolean`、`invalidate(ObjectKey key): void`。`storage.gc` 与 `trash.expire` 结果统一用 `scanned/protected/candidates/deleted/failed` 数量及 `candidateBytes/deletedBytes`，另记 `dryRun` 与跳过原因。
 
-- [ ] 写 `collectsOnlyAfterSecondUnreferencedScan`：预览和 `24h−1µs` 均 `assertThat(deleted).isZero()`，满 24h 另轮才删。覆盖历史、回收站、其他用户副本、OPEN、重新引用再释放、身份变化、中断重试、对象已消失。`interruptedMaintenanceCanResume` 断言已中断的 RUNNING 不阻断后续批次、存活任务不被重复领取。`idleUploadRechecksActivity` 断言 `30d−1µs` 仍 `OPEN`、满 30 天才可取消、锁前收到新块则不取消；`manualPosterSurvivesGcAndRestore` 用 T6.1 夹具跨期实跑后 `assertThat(restoredPosterSha).isEqualTo(originalSha)`。另测链接、错分片、未知 HLS 文件、异常挂载和查询失败。
-- [ ] 跑 `be StorageGcIntegrationTest,GcInventoryTest,LibraryApiIntegrationTest`，确认无候选和二次复查。
-- [ ] V14 持久化键、首次无引用 UTC 时间、文件身份与大小；补 OPEN 活动时间及 JSONB 引用索引，复用 V5/V8。`GcInventory` 只认源端 `FileBlobStore.blobPath`、`DerivedStore` 的 256/512 缩略图、海报、经 `HlsFiles` 验证的发布目录。逐层拒绝链接、非预期路径和未知对象，不遍历临时目录、备份目标或快照池。挂载、读取或引用查询异常立即停止实删并报告。
-- [ ] `StorageGcHandler` 预览可记候选但不取消上传、不删文件。实删开启后仅对空闲满 30 天的 OPEN 按锁序复核再置 `CANCELLED`；未取消全部保护。原块查所有 `version_chunks.blob_hash` 与 OPEN 哈希值，缩略图/HLS 查全部 `file_versions.manifest_sha256`，海报查全部 `library_items.poster_sha`。引用发布即撤候选；身份改变、重新引用或无法确认时不得沿用旧计时。
-- [ ] 每批最多 100 个，排他锁下以新快照重读开关、引用、身份和首次时间，HLS 再取发布锁；只统计实际成功删除，分批持久化进度和审计。每日去重投递；只对两类维护任务以任务级会话锁核实遗留 RUNNING，无活跃执行者才转 FAILED 重试。手动和重试同一策略；已消失的对象不重复记释放量。恢复旧库必须先禁调度、关闭两个开关、清空候选和处置遗留维护任务，重新预览。
-- [ ] 跑 `be StorageGcIntegrationTest,GcInventoryTest,MaintenanceLockIntegrationTest,StoragePolicyIntegrationTest,SchemaMigrationTest,LibraryApiIntegrationTest,StreamApiIntegrationTest,ScrubIntegrationTest,OutboundBackupIntegrationTest`，确认保留对象哈希不变、HLS 仅由统一策略回收。
-- [ ] `save 'feat(storage): 预览和分批回收经两轮确认的无引用对象'`
+- [x] 写 `collectsOnlyAfterSecondUnreferencedScan`：预览和 `24h−1µs` 均 `assertThat(deleted).isZero()`，满 24h 另轮才删。覆盖历史、回收站、其他用户副本、OPEN、重新引用再释放、身份变化、中断重试、对象已消失。`interruptedMaintenanceCanResume` 断言已中断的 RUNNING 不阻断后续批次、存活任务不被重复领取。`idleUploadRechecksActivity` 断言 `30d−1µs` 仍 `OPEN`、满 30 天才可取消、锁前收到新块则不取消；`manualPosterSurvivesGcAndRestore` 用 T6.1 夹具跨期实跑后 `assertThat(restoredPosterSha).isEqualTo(originalSha)`。另测链接、错分片、未知 HLS 文件、异常挂载和查询失败。
+- [x] 跑 `be StorageGcIntegrationTest,GcInventoryTest,LibraryApiIntegrationTest`，确认无候选和二次复查。
+- [x] V14 持久化键、首次无引用 UTC 时间、文件身份与大小；补 OPEN 活动时间及 JSONB 引用索引，复用 V5/V8。`GcInventory` 只认源端 `FileBlobStore.blobPath`、`DerivedStore` 的 256/512 缩略图、海报、经 `HlsFiles` 验证的发布目录。逐层拒绝链接、非预期路径和未知对象，不遍历临时目录、备份目标或快照池。挂载、读取或引用查询异常立即停止实删并报告。
+- [x] `StorageGcHandler` 预览可记候选但不取消上传、不删文件。实删开启后仅对空闲满 30 天的 OPEN 按锁序复核再置 `CANCELLED`；未取消全部保护。原块查所有 `version_chunks.blob_hash` 与 OPEN 哈希值，缩略图/HLS 查全部 `file_versions.manifest_sha256`，海报查全部 `library_items.poster_sha`。引用发布即撤候选；身份改变、重新引用或无法确认时不得沿用旧计时。
+- [x] 每批最多 100 个，排他锁下以新快照重读开关、引用、身份和首次时间，HLS 再取发布锁；只统计实际成功删除，分批持久化进度和审计。每日去重投递；只对两类维护任务以任务级会话锁核实遗留 RUNNING，无活跃执行者才转 FAILED 重试。手动和重试同一策略；已消失的对象不重复记释放量。恢复旧库必须先禁调度、关闭两个开关、清空候选和处置遗留维护任务，重新预览。
+- [x] 跑 `be StorageGcIntegrationTest,GcInventoryTest,MaintenanceLockIntegrationTest,StoragePolicyIntegrationTest,SchemaMigrationTest,LibraryApiIntegrationTest,StreamApiIntegrationTest,ScrubIntegrationTest,OutboundBackupIntegrationTest`，确认保留对象哈希不变、HLS 仅由统一策略回收。
+- [x] `save 'feat(storage): 预览和分批回收经两轮确认的无引用对象'`
 
 ### T8.1 文件导航、授权与上传队列
 
