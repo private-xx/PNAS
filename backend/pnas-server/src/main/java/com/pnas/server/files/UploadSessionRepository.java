@@ -4,6 +4,7 @@ import com.pnas.server.files.domain.UploadSession;
 import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
@@ -40,6 +41,17 @@ public interface UploadSessionRepository extends JpaRepository<UploadSession, UU
         order by id for update
         """, nativeQuery = true)
     List<UUID> lockResult(@Param("nodeId") UUID nodeId);
+
+    @Query(value = NodeRepository.TRASH_TREE + """
+        select s.state from upload_sessions s join tree t on s.dest_parent_id=t.id order by s.id for update of s
+        """, nativeQuery = true)
+    List<String> lockTreeSessions(@Param("rootId") UUID rootId);
+
+    @Modifying
+    @Query(value = NodeRepository.TRASH_TREE + """
+        delete from upload_sessions where dest_parent_id in (select id from tree) and state in ('COMPLETE','CANCELLED')
+        """, nativeQuery = true)
+    int deleteTerminalTreeSessions(@Param("rootId") UUID rootId);
 
     /** 行级悲观锁:串行化同一会话的 complete,避免并发下创建重复版本。 */
     @Lock(LockModeType.PESSIMISTIC_WRITE)

@@ -1,0 +1,250 @@
+package com.pnas.server.files;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.pnas.server.AbstractIntegrationTest;
+import com.pnas.server.auth.SessionPrincipal;
+import com.pnas.server.iam.UserRepository;
+import com.pnas.server.iam.UserService;
+import com.pnas.server.iam.domain.User;
+import com.pnas.server.job.JobService;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.context.ApplicationContext;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+
+import java.sql.Timestamp;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+import static java.time.temporal.ChronoUnit.DAYS;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+/** 在 Testcontainers 内另建 schema，过期扫描看不到其他套件的回收项。 */
+@SpringBootTest(properties = {"spring.flyway.default-schema=trash_tests", "spring.datasource.hikari.schema=trash_tests"})
+@AutoConfigureMockMvc
+abstract class TrashTestBase extends AbstractIntegrationTest {
+    static final String POLICY = "/api/v1/admin/storage/policy";
+    static final String MAINTAIN = "/api/v1/admin/storage/maintenance";
+    static final String PERMANENT = "/api/v1/nodes/{id}/permanent";
+    static final String DELETE = "{\"type\":\"TRASH\",\"dryRun\":false}";
+    static final Instant NOW = Instant.parse("2026-12-12T00:00:00.123456Z");
+    static final Instant DUE = NOW.minus(30, DAYS);
+    @MockBean Clock clock;
+    @Autowired MockMvc mvc;
+    @Autowired JdbcTemplate jdbc;
+    @Autowired ObjectMapper json;
+    @Autowired UserRepository users;
+    @Autowired UserService members;
+    @Autowired FilesService files;
+    @Autowired JobService jobs;
+    @Autowired NodeRepository nodes;
+    Actor admin, owner;
+    UUID home;
+
+    record Actor(User user, String cookie, String csrf) {
+        UUID id() { return user.getId(); }
+        SessionPrincipal me() { return new SessionPrincipal(id(), user.getUsername(), user.getRole(), UUID.randomUUID()); }
+    }
+
+    @BeforeEach
+    void setup() throws Exception {
+        assertThat(jdbc.queryForObject("select current_schema()", String.class)).isEqualTo("trash_tests");
+        when(clock.instant()).thenReturn(NOW);
+        admin = login(users.findByUsername("admin").orElseThrow(), "admin-secret");
+        owner = login(members.createMember("trash-" + UUID.randomUUID(), "甲", "secret123"), "secret123");
+        home = files.homeOf(owner.me()).getId();
+    }
+
+    @AfterEach
+    void resetFixture() {
+        jdbc.update("delete from trash_tests.app_settings where key='storage.policy'");
+        jdbc.update("delete from trash_tests.jobs where type in ('trash.expire','storage.gc')");
+        jdbc.update("update trash_tests.nodes set trashed_at=null where trashed_at is not null");
+    }
+
+    Actor login(User user, String password) throws Exception {
+        var res = mvc.perform(post("/api/v1/auth/login").contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("username", user.getUsername(), "password", password))))
+            .andExpect(status().isOk()).andReturn().getResponse();
+        return new Actor(user, res.getHeader("Set-Cookie").split(";")[0], res.getHeader("X-CSRF-Token"));
+    }
+
+    ResultActions as(Actor actor, MockHttpServletRequestBuilder request) throws Exception {
+        return mvc.perform(request.header("Cookie", actor.cookie()).header("X-CSRF", actor.csrf())
+            .contentType(MediaType.APPLICATION_JSON));
+    }
+
+    JsonNode body(ResultActions result) throws Exception {
+        return json.readTree(result.andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray());
+    }
+
+    String bearer() throws Exception {
+        return "Bearer " + body(as(admin, post("/api/v1/devices").content("{\"name\":\"电脑\",\"platform\":\"MAC\"}")))
+            .get("token").asText();
+    }
+
+    UUID dir(UUID parent) { return files.createDir(owner.me(), parent, UUID.randomUUID().toString()).id(); }
+
+    UUID trash(UUID id, Instant at) {
+        jdbc.update("update nodes set trashed_at=? where id=?", Timestamp.from(at), id);
+        return id;
+    }
+
+    ResultActions policy(int days, boolean enabled, boolean gc) throws Exception {
+        return as(admin, put(POLICY).content(json.writeValueAsBytes(Map.of(
+            "retentionDays", days, "trashEnabled", enabled, "gcEnabled", gc))));
+    }
+
+    UUID enqueue(String request) throws Exception {
+        return UUID.fromString(body(as(admin, post(MAINTAIN).content(request))).get("jobId").asText());
+    }
+
+    JsonNode run(UUID id) {
+        jobs.forceRun(id);
+        var job = jobs.get(id).orElseThrow();
+        assertThat(job.getState()).as(job.getError()).isEqualTo("SUCCESS");
+        return json.valueToTree(job.getResult());
+    }
+}
+
+class StoragePolicyIntegrationTest extends TrashTestBase {
+    @Autowired StorageScheduler scheduler;
+    @Autowired ApplicationContext context;
+
+    @Test
+    void policyIsPreviewFirst() throws Exception {
+        as(admin, get(POLICY)).andExpect(status().isOk()).andExpect(content().json(
+            "{\"retentionDays\":30,\"trashEnabled\":false,\"gcEnabled\":false}", true));
+        UUID old = trash(dir(home), NOW.minus(5, DAYS));
+        for (int days : List.of(0, 3651)) {
+            policy(days, true, false).andExpect(status().isBadRequest());
+            as(admin, post(MAINTAIN).content("{\"type\":\"TRASH\",\"retentionDays\":" + days + "}"))
+                .andExpect(status().isBadRequest());
+        }
+        for (String invalid : List.of("{}", "{\"type\":\"GC\",\"retentionDays\":1}",
+                "{\"type\":\"TRASH\",\"dryRun\":false,\"retentionDays\":1}", "{\"type\":\"TRASH\",\"dryRun\":0}")) {
+            as(admin, post(MAINTAIN).content(invalid)).andExpect(status().isBadRequest());
+        }
+        as(admin, post(MAINTAIN).content(DELETE)).andExpect(status().isConflict());
+        var estimate = run(enqueue("{\"type\":\"TRASH\",\"retentionDays\":1}"));
+        assertThat(estimate.get("dryRun").booleanValue()).isTrue();
+        assertThat(estimate.get("candidates").intValue()).isOne();
+        for (String field : List.of("deleted", "failed", "candidateBytes", "deletedBytes", "protected")) {
+            assertThat(estimate.get(field).intValue()).isZero();
+        }
+        assertThat(nodes.existsById(old)).isTrue();
+        assertThat(body(as(admin, get(POLICY))).get("retentionDays").intValue()).isEqualTo(30);
+        policy(3650, false, true).andExpect(status().isOk());
+        for (String gc : List.of("{\"type\":\"GC\"}", "{\"type\":\"GC\",\"dryRun\":false}")) {
+            as(admin, post(MAINTAIN).content(gc)).andExpect(status().isConflict());
+        }
+        assertThat(jdbc.queryForObject("select count(*) from jobs where type='storage.gc'", Integer.class)).isZero();
+        policy(1, true, false).andExpect(status().isOk());
+        assertThat(run(enqueue("{\"type\":\"TRASH\"}")).get("deleted").intValue()).isZero();
+        UUID pending = enqueue(DELETE);
+        policy(1, false, false).andExpect(status().isOk());
+        assertThat(run(pending).at("/skipReasons/DISABLED").intValue()).isOne();
+        assertThat(nodes.existsById(old)).isTrue();
+        assertThat(jdbc.queryForObject("select count(*) from audit_events where resource_id=? and actor_id=?",
+            Integer.class, pending.toString(), admin.id())).isGreaterThanOrEqualTo(2);
+    }
+
+    @Test
+    void maintenanceRequiresInteractiveAdminIncludingJobControls() throws Exception {
+        String pat = bearer();
+        for (var request : List.of(get(POLICY), put(POLICY), post(MAINTAIN))) {
+            as(owner, request.content("{}")).andExpect(status().isForbidden());
+        }
+        for (var request : List.of(get(POLICY), put(POLICY), post(MAINTAIN))) {
+            mvc.perform(request.header("Authorization", pat).contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isForbidden());
+        }
+        mvc.perform(post(MAINTAIN).header("Cookie", admin.cookie()).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"type\":\"TRASH\"}")).andExpect(status().isForbidden());
+        for (String type : List.of("trash.expire", "storage.gc")) {
+            UUID id = jdbc.queryForObject("insert into jobs(type,state) values (?,'FAILED') returning id", UUID.class, type);
+            for (String op : List.of("cancel", "retry")) {
+                mvc.perform(post("/api/v1/jobs/{id}/" + op, id).header("Authorization", pat))
+                    .andExpect(status().isForbidden());
+            }
+            if (type.equals("storage.gc")) {
+                as(admin, post("/api/v1/jobs/{id}/retry", id)).andExpect(status().isConflict());
+            }
+        }
+    }
+
+    @Test
+    void dailyDispatchPreviewsByDefaultAndDeduplicatesActiveWork() throws Exception {
+        assertThat(context.getBeansOfType(StorageScheduler.Daily.class)).isEmpty();
+        UUID due = trash(dir(home), DUE);
+        scheduler.daily();
+        scheduler.daily();
+        var queued = jdbc.queryForList("select id from jobs where type='trash.expire'", UUID.class);
+        assertThat(queued).hasSize(1);
+        assertThat(run(queued.getFirst()).get("dryRun").booleanValue()).isTrue();
+        policy(30, true, false).andExpect(status().isOk());
+        assertThat(run(jobs.enqueue("trash.expire", Map.of())).get("dryRun").booleanValue()).isTrue();
+        assertThat(nodes.existsById(due)).isTrue();
+        scheduler.daily();
+        UUID real = jdbc.queryForObject("select id from jobs where type='trash.expire' and state='QUEUED'", UUID.class);
+        for (String state : List.of("RUNNING", "FAILED")) {
+            jdbc.update("update jobs set state=? where id=?", state, real);
+            scheduler.daily();
+            assertThat(jdbc.queryForList("select id from jobs where type='trash.expire' and state<>'SUCCESS'"))
+                .hasSize(1);
+        }
+        assertThat(run(real).get("deleted").intValue()).isOne();
+        assertThat(jdbc.queryForList("select id from audit_events where resource_id=? and actor_id is null and action='NODE_PURGE'",
+            due.toString())).hasSize(1);
+    }
+
+    @Test
+    void retryCannotBypassSwitchOrQueueDuplicate() throws Exception {
+        policy(30, true, false).andExpect(status().isOk());
+        UUID old = enqueue(DELETE);
+        as(admin, post("/api/v1/jobs/{id}/cancel", old)).andExpect(status().isOk());
+        policy(30, false, false).andExpect(status().isOk());
+        as(admin, post("/api/v1/jobs/{id}/retry", old)).andExpect(status().isConflict());
+        policy(30, true, false).andExpect(status().isOk());
+        UUID next = enqueue(DELETE);
+        as(admin, post("/api/v1/jobs/{id}/retry", old)).andExpect(status().isConflict());
+        assertThat(jobs.get(old).orElseThrow().getState()).isEqualTo("DEAD");
+        run(next);
+        as(admin, post("/api/v1/jobs/{id}/retry", old)).andExpect(status().isOk());
+    }
+
+    @Test
+    void concurrentEquivalentRequestsShareOneQueuedJob() throws Exception {
+        var barrier = new CyclicBarrier(2);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            Callable<UUID> request = () -> {
+                barrier.await(10, TimeUnit.SECONDS);
+                return enqueue("{\"type\":\"TRASH\"}");
+            };
+            var requests = pool.invokeAll(List.of(request, request));
+            UUID first = requests.getFirst().get();
+            assertThat(requests.getLast().get()).isEqualTo(first);
+            assertThat(enqueue("{\"type\":\"TRASH\",\"retentionDays\":1}")).isNotEqualTo(first);
+        }
+    }
+}

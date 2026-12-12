@@ -17,6 +17,27 @@ class SchemaMigrationTest extends AbstractIntegrationTest {
     @Autowired JdbcTemplate jdbc;
 
     @Test
+    void expiryUpgradeIndexesOldTrashWithoutEnablingDeletion() {
+        var flyway = Flyway.configure().dataSource(jdbc.getDataSource()).schemas("expiry_upgrade");
+        flyway.target("12").load().migrate();
+        jdbc.update("""
+            with u as (insert into expiry_upgrade.users(username,password_hash,role)
+                values ('owner','unused','MEMBER') returning id)
+            insert into expiry_upgrade.nodes(owner_id,name,kind,trashed_at) select id,'旧项','DIR',now()-interval '90 days' from u
+            """);
+        flyway.target("13").load().migrate();
+        for (String schema : List.of("expiry_upgrade", "public")) {
+            var indexes = jdbc.queryForList("select indexdef from pg_indexes where schemaname=?", String.class, schema);
+            assertThat(indexes).anyMatch(i -> i.contains("nodes USING btree (trashed_at, id)"));
+            assertThat(indexes).anyMatch(i -> i.contains("upload_sessions USING btree (dest_parent_id, state)"));
+        }
+        assertThat(jdbc.queryForList("select id from expiry_upgrade.nodes where trashed_at is not null")).hasSize(1);
+        assertThat(jdbc.queryForList("select id from expiry_upgrade.jobs")).isEmpty();
+        assertThat(jdbc.queryForList("select key from expiry_upgrade.app_settings where key='storage.policy' "
+            + "and (value->>'trashEnabled'='true' or value->>'gcEnabled'='true')")).isEmpty();
+    }
+
+    @Test
     void shareLookupUpgradesV10WithoutChangingExistingRules() {
         // 仅在 Testcontainers 的独立 schema 回放升级，不接触其他测试的表。
         var flyway = Flyway.configure().dataSource(jdbc.getDataSource()).schemas("share_upgrade");

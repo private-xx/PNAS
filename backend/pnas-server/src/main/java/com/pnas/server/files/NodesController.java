@@ -13,6 +13,7 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 import java.io.InputStream;
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
@@ -25,8 +26,11 @@ public class NodesController {
     private final ShareService shares;
     private final TreeTransferService transfers;
     private final VersionService versions;
+    private final TrashPurgeService trashPurge;
 
-    public NodesController(FilesService files, ShareService shares, TreeTransferService transfers, VersionService versions) {
+    public NodesController(FilesService files, ShareService shares, TreeTransferService transfers,
+                           VersionService versions, TrashPurgeService trashPurge) {
+        this.trashPurge = trashPurge;
         this.versions = versions;
         this.transfers = transfers;
         this.shares = shares;
@@ -94,6 +98,19 @@ public class NodesController {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void trash(@AuthenticationPrincipal SessionPrincipal me, @PathVariable UUID id) {
         files.trash(me, id);
+    }
+
+    @DeleteMapping("/{id}/permanent")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void permanent(@AuthenticationPrincipal SessionPrincipal me, @PathVariable UUID id,
+                          @RequestParam(required = false) Instant trashedAt) {
+        if (me == null || me.sessionId() == null) {
+            throw new BusinessException(ErrorCode.FORBIDDEN, HttpStatus.FORBIDDEN, "永久删除需要交互式会话");
+        }
+        if (trashedAt == null) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "缺少删除批次");
+        }
+        trashPurge.purge(id, trashedAt, me.userId(), false);
     }
 
     @PostMapping("/{id}/restore")

@@ -8,6 +8,7 @@ import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -130,6 +131,47 @@ public interface NodeRepository extends JpaRepository<Node, UUID> {
         select exists (select 1 from tree t join nodes p on p.id = t.parent_id where p.owner_id <> t.owner_id)
         """, nativeQuery = true)
     boolean containsBoundary(@Param("rootId") UUID rootId);
+
+    interface TrashBatch {
+        UUID getId();
+        Instant getTrashedAt();
+    }
+
+    /** 只扫描最外层批次，内层删除标记必须随整棵树复核，不能单独绕过保护。 */
+    @Query(value = """
+        with recursive hidden(id) as (
+            select c.id from nodes p join nodes c on c.parent_id=p.id where p.trashed_at is not null
+            union
+            select c.id from nodes c join hidden h on c.parent_id=h.id
+        )
+        select id, trashed_at as "trashedAt" from nodes n where trashed_at is not null
+          and not exists (select 1 from hidden h where h.id=n.id)
+        order by trashed_at, id
+        """, nativeQuery = true)
+    List<TrashBatch> findTrashBatches();
+
+    /** 先确认父链到达真实根、没有环，再向下遍历。不得套用活动树过滤。 */
+    String TRASH_TREE = """
+        with recursive tree(id, depth) as (
+            select id, 0 from nodes where id=:rootId
+            union all
+            select c.id, t.depth+1 from tree t join nodes c on c.parent_id=t.id
+        )
+        """;
+
+    @Query(value = TRASH_TREE + """
+        select n.id from nodes n join tree t on n.id=t.id order by n.id for update of n
+        """, nativeQuery = true)
+    List<UUID> lockTrashTree(@Param("rootId") UUID rootId);
+
+    @Query(value = TRASH_TREE + """
+        select n.* from nodes n join tree t on n.id=t.id order by t.depth desc, n.id
+        """, nativeQuery = true)
+    List<Node> trashTreeLeavesFirst(@Param("rootId") UUID rootId);
+
+    @Query(value = TRASH_TREE + "select exists(select 1 from libraries l join tree t on l.root_node_id=t.id)",
+        nativeQuery = true)
+    boolean containsLibraryRoot(@Param("rootId") UUID rootId);
 
     /** 回收站列表(本人被删除的节点,最近删除在前)。 */
     List<Node> findByOwnerIdAndTrashedAtIsNotNullOrderByTrashedAtDesc(UUID ownerId);
