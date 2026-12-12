@@ -40,6 +40,25 @@ public interface NodeRepository extends JpaRepository<Node, UUID> {
     /** 列目录(排除回收站)。 */
     List<Node> findByParentIdAndTrashedAtIsNullOrderByNameAsc(UUID parentId);
 
+    /** 树锁下按 UUID 一次锁定活动子树、原父与目标父；外层只返回父先子后的活动子树。 */
+    @Query(value = """
+        with recursive tree(id, depth, visited) as (
+            select id, 0, array[id] from nodes where id = :source and trashed_at is null
+            union all
+            select c.id, t.depth + 1, t.visited || c.id
+            from tree t join nodes c on c.parent_id = t.id
+            where c.trashed_at is null and not (c.id = any(t.visited))
+        ), targets as (
+            select id from tree
+            union select parent_id from nodes where id = :source
+            union select id from nodes where id = :destination
+        ), locked as (
+            select n.* from nodes n join targets t on t.id = n.id order by n.id for update of n
+        )
+        select l.* from locked l join tree t on t.id = l.id order by t.depth, l.id
+        """, nativeQuery = true)
+    List<Node> lockActiveTree(@Param("source") UUID source, @Param("destination") UUID destination);
+
     /** 向上追溯，遇到环或断链停止；调用方检查末尾是否为真实根。 */
     String ANCESTORS = """
         with recursive chain(id, parent_id, depth, visited) as (

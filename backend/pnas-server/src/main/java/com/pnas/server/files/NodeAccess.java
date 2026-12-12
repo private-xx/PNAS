@@ -8,6 +8,7 @@ import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.files.domain.Node;
 import com.pnas.server.iam.AclEvaluator;
 import com.pnas.server.iam.AclRepository;
+import com.pnas.server.iam.domain.AclEntry;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
@@ -17,6 +18,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 /** 活动性在授权之前检查。这里不依赖 AclService，历史差异计算仍可独立使用 AclEvaluator。 */
 @Component
@@ -89,6 +91,60 @@ public class NodeAccess {
     /** 目的节点还不存在时，亦不能从上级共享预占或改名移入备份路径。 */
     public void requireDestination(SessionPrincipal me, Node parent, String name) {
         if (BackupPathPolicy.isBackupLocation(parent, name) && !manages(me, parent)) throw forbidden();
+    }
+
+    public void requireAvailable(SessionPrincipal me, Node parent, String name) {
+        requireDestination(me, parent, name);
+        if (nodes.existsByParentIdAndNameAndTrashedAtIsNull(parent.getId(), name)) {
+            throw new BusinessException(ErrorCode.NAME_CONFLICT, HttpStatus.CONFLICT, "同目录下已存在同名节点");
+        }
+    }
+
+    /** 两条父链均从直接父开始。直接入口须实际可读，根以下不能跳过不可读的中间目录。 */
+    public void requireMoveScope(SessionPrincipal me, List<Node> tree, List<Node> from, List<Node> to) {
+        if (manages(me, tree.getFirst())) return;
+        var direct = entries.findDirectRoots(me.userId());
+        if (!shareRoot(me, from, direct).equals(shareRoot(me, to, direct))
+                || !inheritedRules(from).equals(inheritedRules(to))) throw forbidden();
+
+        // 所选项已按 MOVE 检查（包括共享入口）；额外保护活动后代，即便只授权给第三人。
+        // 分批限制 IN 参数数量，避免大目录超出数据库绑定上限。
+        final int batchSize = 1000;
+        for (int i = 1; i < tree.size(); i += batchSize) {
+            var batch = tree.subList(i, Math.min(i + batchSize, tree.size()));
+            if (!entries.findByNodeIdIn(batch.stream().map(Node::getId).toList()).isEmpty()) throw forbidden();
+        }
+        for (Node child : tree.subList(1, tree.size())) {
+            var path = requireActive(child.getId());
+            var perms = evaluator.permissions(me, child, path.subList(1, path.size()));
+            if (!perms.contains('r') || !perms.contains('d')) throw forbidden();
+        }
+    }
+
+    private UUID shareRoot(SessionPrincipal me, List<Node> chain, Set<UUID> direct) {
+        for (int i = 0; i < chain.size(); i++) {
+            if (!hasPermission(me, chain.subList(i, chain.size()), 'r')) throw forbidden();
+            UUID id = chain.get(i).getId();
+            if (direct.contains(id)) return id;
+        }
+        throw forbidden();
+    }
+
+    private record Rule(AclEntry.PrincipalType type, UUID subject, Set<Character> permissions) {
+        static Rule of(AclEntry entry) {
+            String perms = entry.getPerms();
+            Set<Character> rights = perms.contains("-") ? Set.of('-')
+                : perms.chars().mapToObj(c -> (char) c).collect(Collectors.toSet());
+            return new Rule(entry.getPrincipalType(), entry.getPrincipalId(), rights);
+        }
+    }
+
+    /** 保留非空授权层的先后与同层并集关系；全链拒绝也参与比较，不能只比较操作者。 */
+    private List<Set<Rule>> inheritedRules(List<Node> chain) {
+        var ids = chain.stream().map(Node::getId).toList();
+        var levels = entries.findByNodeIdIn(ids).stream().filter(AclEntry::isInherited)
+            .collect(Collectors.groupingBy(e -> e.getNode().getId(), Collectors.mapping(Rule::of, Collectors.toSet())));
+        return ids.stream().filter(levels::containsKey).map(levels::get).toList();
     }
 
     public Set<String> trashCapabilities(SessionPrincipal me, Node node) {

@@ -191,7 +191,13 @@ class LibraryApiIntegrationTest extends AbstractIntegrationTest {
         request(admin, put(poster).contentType(MediaType.IMAGE_PNG).content(png.toByteArray()), null)
             .andExpect(status().isOk());
         files.rename(admin.principal(), node, "Renamed.s03e01.mp4");
-        scan(admin, library);
+        // 改名提交后已自动排队，不再重复启动手动扫描。
+        request(admin, post(library + "/scan"), null).andExpect(status().isConflict());
+        UUID queued = jdbc.queryForObject("""
+            select id from jobs where type='library.scan' and state='QUEUED' and payload->>'libraryId'=?
+            """, UUID.class, library.substring(LIBRARIES.length() + 1));
+        jobs.forceRun(queued);
+        assertThat(jobs.get(queued).orElseThrow().getState()).isEqualTo("SUCCESS");
 
         request(admin, get(item), null).andExpect(status().isOk())
             .andExpect(jsonPath("$.title").value("人工标题"))

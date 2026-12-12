@@ -24,6 +24,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
 
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
@@ -199,6 +200,18 @@ class ManifestApiIntegrationTest extends AbstractIntegrationTest {
         }
         assertThat(files.list(owner, backup).getFirst().capabilities()).contains("UPLOAD", "CREATE")
             .doesNotContain("RENAME", "MOVE", "TRASH");
+        Auth collaborator = login(bob.getUsername(), "secret123");
+        UUID outside = files.createDir(owner, ordinary, "待整理").id();
+        for (String op : List.of("move", "copy")) {
+            transfer(collaborator, op, outside, folder).andExpect(status().isForbidden());
+        }
+        transfer(collaborator, "move", file, ordinary).andExpect(status().isForbidden());
+        transfer(collaborator, "copy", file, ordinary).andExpect(status().isOk())
+            .andExpect(jsonPath("$.name").value("照片"));
+        Auth deviceOwner = login(alice.getUsername(), "secret123");
+        for (UUID protectedRoot : List.of(backup, root)) {
+            transfer(deviceOwner, "move", protectedRoot, ordinary).andExpect(status().isForbidden());
+        }
         var after = manifests.page(owner, device, null, 50);
         assertThat(after.items()).isEqualTo(before.items());
 
@@ -214,6 +227,12 @@ class ManifestApiIntegrationTest extends AbstractIntegrationTest {
         mvc.perform(post("/api/v1/uploads/{id}/complete", uploadId).header("Authorization", bearer))
             .andExpect(status().isOk());
         assertThat(manifest(ctx.token(), ctx.deviceId(), null, 50)).contains("agent.txt");
+    }
+
+    private ResultActions transfer(Auth auth, String operation, UUID source, UUID destination) throws Exception {
+        return mvc.perform(post("/api/v1/nodes/{id}/{operation}", source, operation)
+            .header("Cookie", auth.cookie()).header("X-CSRF", auth.csrf()).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"destParentId\":\"" + destination + "\"}"));
     }
 
     @Test

@@ -13,6 +13,7 @@ import com.pnas.server.iam.AclService;
 import com.pnas.server.iam.ShareService;
 import com.pnas.server.iam.UserRepository;
 import com.pnas.server.iam.domain.User;
+import com.pnas.server.stream.LibraryRepository;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -43,11 +44,16 @@ public class FilesService {
     private final MutationLock lock;
     private final NodeAccess access;
     private final ShareService shares;
+    private final LibraryRepository libraries;
+    private final FileEvents events;
 
     public FilesService(NodeRepository nodes, FileVersionRepository versions,
                         VersionChunkRepository chunks, BlobStore blobs,
                         AclService acl, UserRepository users, AuditService audit,
-                        NodeAccess access, ShareService shares, MutationLock lock) {
+                        NodeAccess access, ShareService shares, MutationLock lock,
+                        LibraryRepository libraries, FileEvents events) {
+        this.libraries = libraries;
+        this.events = events;
         this.nodes = nodes;
         this.versions = versions;
         this.chunks = chunks;
@@ -126,7 +132,7 @@ public class FilesService {
         NodeNames.validate(name);
         lock.acquire();
         Node parent = access.require(me, parentId == null ? homeOf(me).getId() : parentId, "CREATE");
-        requireAvailable(me, parent, name);
+        access.requireAvailable(me, parent, name);
         Node node = nodes.save(Node.dir(parent.getOwner(), parent, name));
         audit.record(me.userId(), "NODE_CREATE_DIR", "NODE", node.getId().toString(), Map.of("name", name));
         return shares.describe(me, node);
@@ -137,19 +143,13 @@ public class FilesService {
         NodeNames.validate(newName);
         lock.acquire();
         Node node = access.require(me, nodeId, "RENAME");
-        requireAvailable(me, node.getParent(), newName);
+        access.requireAvailable(me, node.getParent(), newName);
         String oldName = node.getName();
         node.setName(newName);
+        events.afterCommit(Set.of(), libraries.findIdsByRoots(nodes.findAncestorChainIds(nodeId)));
         audit.record(me.userId(), "NODE_RENAME", "NODE", nodeId.toString(),
             Map.of("oldName", oldName, "newName", newName));
         return shares.describe(me, node);
-    }
-
-    private void requireAvailable(SessionPrincipal me, Node parent, String name) {
-        access.requireDestination(me, parent, name);
-        if (nodes.existsByParentIdAndNameAndTrashedAtIsNull(parent.getId(), name)) {
-            throw new BusinessException(ErrorCode.NAME_CONFLICT, HttpStatus.CONFLICT, "同目录下已存在同名节点");
-        }
     }
 
     /** 删除 = 进回收站(软删除,可恢复,FR-FS-03)。 */

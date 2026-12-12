@@ -23,13 +23,16 @@ public class NodesController {
 
     private final FilesService files;
     private final ShareService shares;
+    private final TreeTransferService transfers;
 
-    public NodesController(FilesService files, ShareService shares) {
+    public NodesController(FilesService files, ShareService shares, TreeTransferService transfers) {
+        this.transfers = transfers;
         this.shares = shares;
         this.files = files;
     }
 
     public record CreateDir(UUID parentId, String name) {}
+    public record Transfer(UUID destParentId, String name) {}
     public record Rename(String name) {}
     public record Home(UUID id) {}
 
@@ -70,6 +73,18 @@ public class NodesController {
     public FilesService.NodeDto rename(@AuthenticationPrincipal SessionPrincipal me,
                                        @PathVariable UUID id, @RequestBody Rename req) {
         return files.rename(me, id, req.name());
+    }
+
+    @PostMapping("/{id}/move")
+    public FilesService.NodeDto move(@AuthenticationPrincipal SessionPrincipal me,
+                                     @PathVariable UUID id, @RequestBody Transfer req) {
+        return transfers.move(me, id, req.destParentId(), req.name());
+    }
+
+    @PostMapping("/{id}/copy")
+    public FilesService.NodeDto copy(@AuthenticationPrincipal SessionPrincipal me,
+                                     @PathVariable UUID id, @RequestBody Transfer req) {
+        return transfers.copy(me, id, req.destParentId(), req.name());
     }
 
     @DeleteMapping("/{id}")
