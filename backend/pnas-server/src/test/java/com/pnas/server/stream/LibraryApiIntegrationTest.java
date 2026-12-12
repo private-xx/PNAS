@@ -181,6 +181,42 @@ class LibraryApiIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
+    void manualItemSurvivesRepeatedRestoreNameConflicts() throws Exception {
+        Auth admin = admin();
+        UUID root = dir(admin, null);
+        String name = "Film.mp4";
+        UUID file = upload(admin, root, name, new byte[]{1});
+        String library = create(admin, root, "MOVIE");
+        scan(admin, library);
+        String item = item(admin, library, "Film");
+        var original = body(request(admin, patch(item), Map.of("title", "原片", "overview", "人工简介"))
+            .andExpect(status().isOk()));
+        String poster = item + "/poster";
+        poster(admin, poster, TestImages.plainJpeg(40, 20)).andExpect(status().isOk());
+        String sha = Sha256.hex(request(admin, get(poster), null).andExpect(status().isOk())
+            .andReturn().getResponse().getContentAsByteArray());
+
+        for (int round = 1; round <= 2; round++) {
+            files.trash(admin.principal(), file);
+            runQueuedScan(library);
+            upload(admin, root, name, new byte[]{2});
+            // 第二轮连默认恢复名也占用，原文件应得到叠加的编号后缀。
+            if (round == 2) upload(admin, root, name + " (restored)", new byte[]{3});
+            name += round == 1 ? " (restored)" : " (restored 2)";
+            assertThat(files.restore(admin.principal(), file).name()).isEqualTo(name);
+            runQueuedScan(library);
+            var restored = body(request(admin, get(item), null).andExpect(status().isOk()));
+            assertThat(restored.get("id")).isEqualTo(original.get("id"));
+            assertThat(restored.get("nodeId").asText()).isEqualTo(file.toString());
+            assertThat(restored.get("title").asText()).isEqualTo("原片");
+            assertThat(restored.get("overview").asText()).isEqualTo("人工简介");
+            assertThat(restored.get("posterSha").asText()).isEqualTo(sha);
+            assertThat(Sha256.hex(request(admin, get(poster), null).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsByteArray())).isEqualTo(sha);
+        }
+    }
+
+    @Test
     void manualOnlyAndPosterOnlyStayInTrashButNotOutsideLibraryScope() throws Exception {
         Auth admin = admin();
         UUID root = dir(admin, null);

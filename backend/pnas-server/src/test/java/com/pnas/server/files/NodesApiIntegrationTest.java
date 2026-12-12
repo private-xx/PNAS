@@ -17,6 +17,7 @@ import org.springframework.test.web.servlet.ResultActions;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -347,8 +348,8 @@ class NodesApiIntegrationTest extends AbstractIntegrationTest {
         mvc.perform(get("/api/v1/audit").param("action", "NODE_RESTORE")
                 .header("Cookie", admin.cookie()))
             .andExpect(status().isOk())
-            .andExpect(jsonPath("$.items[?(@.resourceId == '%s')].detail.name".formatted(second))
-                .value(org.hamcrest.Matchers.contains("a.txt (restored 2)")));
+            .andExpect(jsonPath("$.items[?(@.resourceId == '%s')].detail".formatted(second))
+                .value(org.hamcrest.Matchers.contains(Map.of())));
     }
 
     private UUID uploadEmptyFile(User owner, UUID parentId, String name) {

@@ -18,6 +18,20 @@ class MediaTypesTest {
     }
 
     @Test
+    void recognizesOnlyCompleteRestoreSuffixesAfterExtension() {
+        String binary = "application/octet-stream";
+        assertThat(MediaTypes.classify("Film.mp4 (restored)", binary)).isEqualTo(MediaKind.VIDEO);
+        assertThat(MediaTypes.classify("Film.MKV (restored 2) (restored) (restored 10)", binary))
+            .isEqualTo(MediaKind.VIDEO);
+        assertThat(MediaTypes.canJavaThumbnail(MediaKind.IMAGE, "照片.JPG (restored 2)")).isTrue();
+        assertThat(MediaTypes.canFfmpegThumbnail(MediaKind.IMAGE, "照片.heic (restored)")).isTrue();
+        assertThat(MediaTypes.classify("Film.mp4 (restored 1)", binary)).isNull();
+        assertThat(MediaTypes.classify("Film.mp4 (restored) 副本", binary)).isNull();
+        assertThat(MediaTypes.classify("Film.mp4 (restored).txt", binary)).isNull();
+        assertThat(MediaTypes.classify("Film.mp4 (other) (restored)", binary)).isNull();
+    }
+
+    @Test
     void classifiesByMimeWhenExtensionUnknown() {
         assertThat(MediaTypes.classify("noext", "image/png")).isEqualTo(MediaKind.IMAGE);
         assertThat(MediaTypes.classify("noext", "video/mp4")).isEqualTo(MediaKind.VIDEO);

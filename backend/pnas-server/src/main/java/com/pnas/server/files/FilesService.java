@@ -192,7 +192,7 @@ public class FilesService {
         }
         node.setName(candidate);
         node.setTrashedAt(null);
-        audit.record(me.userId(), "NODE_RESTORE", "NODE", nodeId.toString(), Map.of("name", node.getName()));
+        audit.record(me.userId(), "NODE_RESTORE", "NODE", nodeId.toString(), Map.of());
         events.afterCommit(Set.of(), nodes.findAffectedLibraryIds(nodeId));
         return shares.describe(me, node);
     }

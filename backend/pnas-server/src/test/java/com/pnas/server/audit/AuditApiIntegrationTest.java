@@ -172,8 +172,7 @@ class AuditApiIntegrationTest extends AbstractIntegrationTest {
         assertThat(event(admin, "ACL_UPDATE", dirId, "admin").path("detail").path("entryCount").asInt())
             .isEqualTo(1);
         event(admin, "NODE_TRASH", dirId, "admin");
-        assertThat(event(admin, "NODE_RESTORE", dirId, "admin").path("detail").path("name").asText())
-            .isEqualTo(newName);
+        assertThat(event(admin, "NODE_RESTORE", dirId, "admin").get("detail")).isEqualTo(json.createObjectNode());
 
         String deviceId = perform(admin, post("/api/v1/devices"),
             Map.of("name", "Audit Mac", "platform", "MAC")).path("device").path("id").asText();
