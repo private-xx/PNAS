@@ -217,7 +217,10 @@ public class JobService {
             job.markFailed(message, Instant.now(),
                 Instant.now().plusSeconds((long) BACKOFF_SECONDS * Math.max(1, job.getAttempt())));
         }
-        if (isMaintenance(job)) {
+        if ("storage.gc".equals(job.getType()) && !Job.SUCCESS.equals(job.getState())) {
+            jobs.finishFailedGc(job.getId(), job.getAttempt(), job.getState(), job.getError(), job.getFinishedAt(),
+                job.getNextRunAt());
+        } else if (isMaintenance(job)) {
             jobs.finishMaintenance(job.getId(), job.getAttempt(), job.getState(), job.getError(), job.getFinishedAt(),
                 job.getNextRunAt(), job.getResult());
         } else {

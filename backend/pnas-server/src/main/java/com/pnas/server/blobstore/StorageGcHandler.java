@@ -1,5 +1,6 @@
 package com.pnas.server.blobstore;
 
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.pnas.server.audit.AuditService;
 import com.pnas.server.blobstore.GcInventory.ObjectKey;
@@ -144,19 +145,35 @@ public class StorageGcHandler implements JobHandler {
         } catch (Deferred deferred) {
             progress.committed.skip(deferred.getMessage());
         } catch (IOException | RuntimeException failure) {
-            progress.committed.failed++;
-            progress.committed.skip(failure instanceof IOException || failure instanceof UncheckedIOException
-                ? "SOURCE_FAILED" : "CHECK_FAILED");
-            var result = progress.result(progress.committed);
-            job.setResult(result);
             // 无法证实扫描完整性：废弃旧证据，重试从首次无引用重新计时。
             candidates.invalidateEpoch();
-            audit.record(progress.actor, "STORAGE_GC", "JOB", job.getId().toString(), result);
+            recordFailure(progress, failure instanceof IOException || failure instanceof UncheckedIOException
+                ? "SOURCE_FAILED" : "CHECK_FAILED");
             throw new IllegalStateException("物理回收检查失败", failure);
         }
         var result = progress.result(progress.committed);
         audit.record(progress.actor, "STORAGE_GC", "JOB", job.getId().toString(), result);
         return result;
+    }
+
+    private void recordFailure(Progress p, String reason) {
+        // 提交可能成功但回执丢失。锁行更新在未决事务之后生效，只在本次尚无新进度时用初始结果。
+        // 否则保留库内整份批次（含累计量及本次增量），只追加失败信息，审计使用同一份结果。
+        p.committed.failed++;
+        p.committed.skip(reason);
+        try {
+            String stored = jdbc.queryForObject("""
+                update jobs set result = case when result is null or result=?::jsonb then ?::jsonb
+                    else result || jsonb_build_object('failed', 1,
+                        'skipReasons', (result->'skipReasons') || jsonb_build_object(?::text, 1)) end
+                where id=? and state='RUNNING' and attempt=? returning result::text
+                """, String.class, json.writeValueAsString(p.previous), json.writeValueAsString(p.result(p.committed)),
+                reason, p.job.getId(), p.job.getAttempt());
+            audit.record(p.actor, "STORAGE_GC", "JOB", p.job.getId().toString(),
+                json.readValue(stored, new TypeReference<>() {}));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     private void validateSource() throws IOException {
@@ -203,7 +220,6 @@ public class StorageGcHandler implements JobHandler {
                 }
             });
             p.committed = pending;
-            p.job.setResult(p.result(pending));
             return processed;
         }
     }

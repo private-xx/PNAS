@@ -50,21 +50,7 @@ final class GcUnlink {
         require(parent.get("fileKey").equals(pinned.fileKey()));
         Path name = path.getFileName();
         var target = directory.getFileAttributeView(name, BasicFileAttributeView.class, NOFOLLOW_LINKS);
-        verifyLeases.run();
-        // 不能仅核对末级父目录的 inode：更高一级可能已经移走，再被软链接指回。
-        Path cursor = path.getRoot();
-        for (Path part : path.getParent()) {
-            cursor = cursor.resolve(part);
-            var live = Files.readAttributes(cursor, BasicFileAttributes.class, NOFOLLOW_LINKS);
-            require(live.isDirectory());
-            if (cursor.equals(path.getParent())) require(parent.get("fileKey").equals(live.fileKey()));
-        }
-        if (Boolean.TRUE.equals(entry.get("isRegularFile"))) {
-            var live = Files.readAttributes(path, "unix:ino,dev,nlink,ctime", NOFOLLOW_LINKS);
-            for (var attr : live.entrySet()) require(attr.getValue().equals(entry.get(attr.getKey())));
-        }
-        // 逐层复核可能耗时，在句柄相对操作前重新确认两条原会话。
-        verifyLeases.run();
+        verifyForUnlink(path, entry, parent, verifyLeases);
         var current = target.readAttributes();
         require(entry.get("fileKey").equals(current.fileKey()));
         if (current.isDirectory()) directory.deleteDirectory(name);
@@ -72,6 +58,31 @@ final class GcUnlink {
             require(current.isRegularFile() && entry.get("size").equals(current.size())
                 && entry.get("lastModifiedTime").equals(current.lastModifiedTime()));
             directory.deleteFile(name);
+        }
+    }
+
+    private static void verifyForUnlink(Path path, Map<String, Object> entry, Map<String, Object> parent,
+                                        Runnable verifyLeases) throws IOException {
+        verifyLeases.run();
+        checkPath(path, entry, parent);
+        // 逐层检查可能耗时；再次验锁也可能阻塞，期间已固定的目录可能被移出源树。
+        verifyLeases.run();
+        checkPath(path, entry, parent);
+    }
+
+    private static void checkPath(Path path, Map<String, Object> entry, Map<String, Object> parent) throws IOException {
+        // 不能仅核对末级父目录的 inode：更高一级可能已经移走，再被软链接指回。
+        Path cursor = path.getRoot();
+        for (Path part : path.getParent()) {
+            cursor = cursor.resolve(part);
+            var live = Files.readAttributes(cursor, BasicFileAttributes.class, NOFOLLOW_LINKS);
+            if (!live.isDirectory() || (cursor.equals(path.getParent()) && !parent.get("fileKey").equals(live.fileKey()))) {
+                throw new IOException("源目录链已变化");
+            }
+        }
+        if (Boolean.TRUE.equals(entry.get("isRegularFile"))) {
+            var live = Files.readAttributes(path, "unix:ino,dev,nlink,ctime", NOFOLLOW_LINKS);
+            for (var attr : live.entrySet()) require(attr.getValue().equals(entry.get(attr.getKey())));
         }
     }
 
@@ -98,7 +109,7 @@ final class GcUnlink {
             require(fd >= 0);
             try (var stat = new Memory(144)) {
                 check(fd, ".", stat, parent, true);
-                verifyLeases.run();
+                verifyForUnlink(path, entry, parent, verifyLeases);
                 check(AT_FDCWD, path.getParent().toString(), stat, parent, true);
                 check(fd, name, stat, entry, directory);
                 require(LIB.unlinkat(fd, name, directory ? AT_REMOVEDIR : 0) == 0);

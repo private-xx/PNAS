@@ -19,6 +19,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.SpyBean;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.ByteArrayInputStream;
@@ -449,6 +451,54 @@ class StorageGcIntegrationTest extends GcTestSupport {
         assertThat(success.getResult()).containsEntry("cancelledUploads", committed);
         assertThat(success.getResult().get("attemptDelta")).isEqualTo(Map.of("deleted", 0,
             "deletedBytes", 0, "cancelledUploads", 0));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"deleted", "cancelledUploads"})
+    void lostCommitAcknowledgementKeepsCommittedBatch(String effect) throws Exception {
+        boolean deleting = effect.equals("deleted");
+        Path file = deleting ? orphan() : null;
+        UUID upload = deleting ? null : receive(me.userId(), home, data);
+        gc(true);
+        when(clock.instant()).thenReturn(START.plus(deleting ? 1 : 30, DAYS));
+        UUID id = jobs.enqueue("storage.gc", Map.of("dryRun", false));
+        var lost = new AtomicBoolean();
+        doAnswer(call -> {
+            call.callRealMethod();
+            Map<String, Object> result = call.getArgument(4);
+            if (((Number) result.get(effect)).longValue() > 0 && !lost.get()) {
+                // PostgreSQL 真正提交任务进度与批次审计后，事务模板尚未向处理器返回。
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override public void afterCommit() {
+                        lost.set(true);
+                        throw new IllegalStateException("模拟提交回执丢失");
+                    }
+                });
+            }
+            return null;
+        }).when(audit).record(any(), eq("STORAGE_GC_BATCH"), eq("JOB"), eq(id.toString()), any());
+        jobs.forceRun(id);
+        assertThat(lost).isTrue();
+        if (deleting) assertThat(file).doesNotExist();
+        else assertThat(state(upload)).isEqualTo("CANCELLED");
+        var failed = jobs.get(id).orElseThrow();
+        assertThat(failed.getState()).isEqualTo("FAILED");
+        var batch = jdbc.queryForMap("""
+            select (detail->>'deleted')::int as deleted, (detail->>'deletedBytes')::int as "deletedBytes",
+                   (detail->>'cancelledUploads')::int as "cancelledUploads"
+            from audit_events where action='STORAGE_GC_BATCH' and resource_id=? and (detail->>?)::int > 0
+            """, id.toString(), effect);
+        assertThat(failed.getResult()).containsAllEntriesOf(batch).containsEntry("failed", 1)
+            .containsEntry("attemptDelta", batch);
+        assertThat(jdbc.queryForObject("""
+            select detail = j.result from audit_events a join jobs j on a.resource_id=j.id::text
+            where a.action='STORAGE_GC' and j.id=?
+            """, Boolean.class, id)).isTrue();
+        jobs.forceRun(id);
+        var retried = jobs.get(id).orElseThrow();
+        assertThat(retried.getState()).isEqualTo("SUCCESS");
+        assertThat(retried.getResult()).containsAllEntriesOf(batch).containsEntry("attemptDelta",
+            Map.of("deleted", 0, "deletedBytes", 0, "cancelledUploads", 0));
     }
 
     @Test

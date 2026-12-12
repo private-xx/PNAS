@@ -11,6 +11,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -123,6 +124,27 @@ class GcInventoryTest {
         })).isInstanceOf(IOException.class);
         assertThat(pool.resolve(sha)).hasContent("独立快照");
         assertThat(detached.resolve(sha)).hasContent("原卷");
+    }
+
+    @Test
+    void movingShardDuringSecondLeaseCheckPreservesBothDirectories() throws Exception {
+        Path blob = blobs.blobPath(sha);
+        write(blob, "原分片");
+        var observed = inventory.current(new GcInventory.ObjectKey("BLOB", sha, ""));
+        Path detached = temp.resolve("detached");
+        var checks = new AtomicInteger();
+        var failure = catchThrowable(() -> inventory.delete(observed, () -> {
+            if (checks.incrementAndGet() != 2) return;
+            try {
+                Files.move(blob.getParent(), detached);
+                write(blob, "新分片");
+            } catch (IOException e) { throw new AssertionError(e); }
+        }));
+        assertThat(checks).hasValue(2);
+        assertThat(detached.resolve(sha)).hasContent("原分片");
+        assertThat(blob).hasContent("新分片");
+        // 必须由两个平台共用的末次复核拒绝，不能靠 Darwin 后续的 fstatat 兜底。
+        assertThat(failure).isInstanceOf(IOException.class).hasMessage("源目录链已变化");
     }
 
     @Test
