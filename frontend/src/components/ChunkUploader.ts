@@ -1,4 +1,4 @@
-import { ref, type Ref } from 'vue'
+import { ref, watch, type Ref, type WatchSource } from 'vue'
 import * as uploadsApi from '@/api/uploads'
 import { errorMessage } from '@/api/http'
 import { uuid } from '@/api/sha256'
@@ -12,6 +12,8 @@ export interface UploadTask {
   status: UploadStatus
   /** 目标目录(入队时冻结,避免切换到别的目录后写错位置) */
   parentId: string
+  /** 入队时的视图代次，仅用于隔离页面回调，不参与续传或重试寻址。 */
+  viewGeneration: number
   /** 目标目录 + 文件元信息:续传记录键与并发去重键 */
   fingerprint: string
   uploadId?: string
@@ -97,8 +99,11 @@ export function useUploader(
   destParentId: () => string | null,
   onCompleted: (parentId: string) => void,
   onFailed?: (parentId: string, error: unknown) => void,
+  view?: WatchSource,
 ) {
   const tasks: Ref<UploadTask[]> = ref([])
+  let viewGeneration = 0
+  if (view) watch(view, () => { viewGeneration++ }, { flush: 'sync' })
 
   function finishTask(task: UploadTask): void {
     dropResume(task.fingerprint)
@@ -172,7 +177,7 @@ export function useUploader(
       return // 完成请求期间被取消:不标记完成、不触发刷新
     }
     finishTask(task)
-    onCompleted(parentId)
+    if (task.viewGeneration === viewGeneration) onCompleted(parentId)
   }
 
   // 所有入队和重试共享并发上限；领取时同步置为 uploading，不重复消费队列快照。
@@ -188,7 +193,7 @@ export function useUploader(
         if (!isCancelled(next)) {
           next.status = 'error'
           next.message = errorMessage(error, '上传失败')
-          onFailed?.(next.parentId, error)
+          if (next.viewGeneration === viewGeneration) onFailed?.(next.parentId, error)
         }
       }
       next = pending()
@@ -226,6 +231,7 @@ export function useUploader(
         progress: 0,
         status: 'pending',
         parentId,
+        viewGeneration,
         fingerprint: fp,
       })
     }

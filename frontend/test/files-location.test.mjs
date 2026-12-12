@@ -289,3 +289,93 @@ test('连续入队不重复领取等待中的任务，切换目录后仍按各�
   assert.equal(finishes.length, 5)
   assert.deepEqual(starts.sort(), ['album/1', 'album/2', 'album/3', 'album/4', 'home/5'])
 })
+
+for (const status of [200, 403, 404]) {
+  test(`不同共享根进入同一目录，旧上传迟到的 ${status} 不刷新也不退出新视图`, async () => {
+    const { useFileLocation } = await vite.ssrLoadModule('/src/components/useFileLocation.ts')
+    const location = useFileLocation()
+    const trip = { ...child, capabilities: ['READ', 'UPLOAD'] }
+    const direct = { ...trip, parentId: null }
+    const reached = Promise.withResolvers(), complete = Promise.withResolvers()
+    const lists = [], targets = [], effects = []
+    http.defaults.adapter = async ({ url, params, data }) => {
+      if (url === '/uploads') {
+        targets.push(JSON.parse(data).destParentId)
+        return { data: { uploadId: 'old' } }
+      }
+      if (url === '/uploads/old/complete') {
+        reached.resolve()
+        return complete.promise
+      }
+      lists.push([url, params])
+      if (url === '/nodes/shared-with-me') return { data: [root, direct] }
+      if (params.parentId === 'album') return { data: [trip] }
+      return { data: [{ id: `来自-${params.shareRootId}` }] }
+    }
+    const upload = useUploader(
+      () => location.uploadParentId.value,
+      () => effects.push(location.reload()),
+      () => effects.push(location.backToEntry()),
+      location.crumbs,
+    )
+    await location.switchArea('shared')
+    await location.openDir(root)
+    await location.openDir(trip)
+    const pending = upload.enqueue([new File([], '旧任务')])
+    await reached.promise
+    await location.goCrumb(-1)
+    await location.openDir(direct)
+    assert.equal(location.currentParentId.value, 'trip')
+    const listCount = lists.length
+    if (status === 200) complete.resolve({ data: {} })
+    else complete.reject(failure(status))
+    await pending
+    await Promise.all(effects)
+    const [task] = upload.tasks.value
+    assert.equal(task.status, status === 200 ? 'done' : 'error')
+    assert.equal(task.parentId, 'trip')
+    if (status !== 200) await upload.retryTask(task.id)
+    assert.deepEqual(targets, ['trip'])
+    assert.equal(location.shareRootId.value, 'trip')
+    assert.equal(location.nodes.value[0].id, '来自-trip')
+    assert.equal(lists.length, listCount)
+    assert.equal(effects.length, 0)
+  })
+}
+
+test('同视图并发完成均可刷新，先发的刷新晚到不覆盖末次结果', async () => {
+  const { useFileLocation } = await vite.ssrLoadModule('/src/components/useFileLocation.ts')
+  const location = useFileLocation()
+  const firstRefresh = Promise.withResolvers(), secondComplete = Promise.withResolvers()
+  const refreshing = Promise.withResolvers(), effects = []
+  let reads = 0
+  http.defaults.adapter = async ({ url, data }) => {
+    if (url === '/uploads') return { data: { uploadId: JSON.parse(data).filename } }
+    if (url === '/uploads/second/complete') return secondComplete.promise
+    if (url === '/uploads/first/complete') return { data: {} }
+    if (url === '/nodes/shared-with-me') return { data: [root] }
+    if (++reads === 2) {
+      refreshing.resolve()
+      return firstRefresh.promise
+    }
+    return { data: [{ id: `列表${reads}` }] }
+  }
+  await location.switchArea('shared')
+  await location.openDir(root)
+  const upload = useUploader(
+    () => location.uploadParentId.value,
+    () => effects.push(location.reload()),
+    undefined,
+    location.crumbs,
+  )
+  const pending = upload.enqueue([new File([], 'first'), new File([], 'second')])
+  await refreshing.promise
+  secondComplete.resolve({ data: {} })
+  await pending
+  assert.equal(effects.length, 2)
+  await effects[1]
+  firstRefresh.resolve({ data: [{ id: '旧列表' }] })
+  await effects[0]
+  assert.equal(location.nodes.value[0].id, '列表3')
+  assert.deepEqual(upload.tasks.value.map(task => task.status), ['done', 'done'])
+})

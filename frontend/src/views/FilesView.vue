@@ -28,6 +28,8 @@ const { tasks, enqueue, retryTask, cancelTask, clearFinished } = useUploader(
   (parentId, reason) => {
     if (parentId === currentParentId.value && isAccessLost(reason)) void backToEntry()
   },
+  // 导航会替换路径数组；同一视图的刷新只更新数组内的目录能力。
+  crumbs,
 )
 
 watch(crumbs, () => {
