@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
 
 import java.nio.charset.StandardCharsets;
@@ -21,6 +22,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class UploadApiIntegrationTest extends AbstractIntegrationTest {
 
     @Autowired MockMvc mvc;
+    @Autowired JdbcTemplate jdbc;
 
     private record Auth(String cookie, String csrf) {}
 
@@ -85,6 +87,41 @@ class UploadApiIntegrationTest extends AbstractIntegrationTest {
         // StreamingResponseBody 完成后才能断言下载字节。
         assertThat(download.getAsyncResult(5000)).isNull();
         assertThat(download.getResponse().getContentAsByteArray()).isEqualTo(content);
+    }
+
+    @Test
+    void missingCompletedResultIsConflictNotRestartableSession() throws Exception {
+        var admin = login("admin", "admin-secret");
+        var parent = newProbeDir(admin)[0];
+        for (boolean legacy : new boolean[]{true, false}) {
+            String response = mvc.perform(post("/api/v1/uploads")
+                    .header("Cookie", admin.cookie()).header("X-CSRF", admin.csrf())
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content("""
+                        {"destParentId":"%s","filename":"文件","size":0}
+                        """.formatted(parent)))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+            UUID id = UUID.fromString(JsonPath.read(response, "$.uploadId"));
+            var done = mvc.perform(post("/api/v1/uploads/{id}/complete", id)
+                    .header("Cookie", admin.cookie()).header("X-CSRF", admin.csrf()))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+            UUID node = UUID.fromString(JsonPath.read(done, "$.nodeId"));
+            if (legacy) {
+                jdbc.update("""
+                    update upload_sessions set completed_node_id=null, completed_version_id=null, completed_dedup=null
+                    where id=?
+                    """, id);
+            } else {
+                // 仅清理本夹具的待扫任务，避免共享测试库中的后续调度消费已删节点。
+                jdbc.update("delete from jobs where type='media.scan' and payload->>'nodeId'=?", node.toString());
+                assertThat(jdbc.update("delete from nodes where id=?", node)).isOne();
+            }
+            mvc.perform(post("/api/v1/uploads/{id}/complete", id)
+                    .header("Cookie", admin.cookie()).header("X-CSRF", admin.csrf()))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("conflict"));
+            assertThat(jdbc.queryForObject("select count(*) from nodes where parent_id=?", Integer.class,
+                UUID.fromString(parent))).isEqualTo(legacy ? 1 : 0);
+        }
     }
 
     @Test

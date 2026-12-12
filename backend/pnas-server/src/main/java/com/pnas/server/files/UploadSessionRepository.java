@@ -7,10 +7,39 @@ import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
 public interface UploadSessionRepository extends JpaRepository<UploadSession, UUID> {
+
+    /** 只投影确定锁范围所需的字段，避免锁会话前把未加锁的实体放进一级缓存。 */
+    interface LockHint {
+        String getState();
+        UUID getParentId();
+        String getFilename();
+        UUID getCompletedNodeId();
+    }
+
+    @Query("""
+        select s.state as state, s.destParent.id as parentId, s.filename as filename, s.completedNodeId as completedNodeId
+        from UploadSession s where s.id = :id and s.user.id = :actorId
+        """)
+    Optional<LockHint> lockHint(@Param("id") UUID id, @Param("actorId") UUID actorId);
+
+    @Query(value = """
+        select id from nodes where id = :parentId
+            or (parent_id = :parentId and name = :name and trashed_at is null)
+        order by id for update
+        """, nativeQuery = true)
+    List<UUID> lockDestination(@Param("parentId") UUID parentId, @Param("name") String name);
+
+    /** 已完成会话只锁原文件和它现在的父目录，旧名不参与定位。 */
+    @Query(value = """
+        select id from nodes where id = :nodeId or id = (select parent_id from nodes where id = :nodeId)
+        order by id for update
+        """, nativeQuery = true)
+    List<UUID> lockResult(@Param("nodeId") UUID nodeId);
 
     /** 行级悲观锁:串行化同一会话的 complete,避免并发下创建重复版本。 */
     @Lock(LockModeType.PESSIMISTIC_WRITE)

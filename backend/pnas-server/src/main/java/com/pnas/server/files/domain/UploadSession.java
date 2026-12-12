@@ -41,6 +41,18 @@ public class UploadSession {
     @Column(nullable = false)
     private String state = "OPEN";
 
+    @Column(name = "completed_node_id")
+    private UUID completedNodeId;
+
+    @Column(name = "completed_version_id")
+    private UUID completedVersionId;
+
+    @Column(name = "completed_dedup")
+    private Boolean completedDedup;
+
+    @Column(name = "last_activity_at", nullable = false)
+    private Instant lastActivityAt = Instant.now();
+
     @JdbcTypeCode(SqlTypes.JSON)
     @Column(name = "received_chunks", nullable = false)
     private List<Integer> receivedChunks = new ArrayList<>();

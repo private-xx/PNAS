@@ -42,6 +42,32 @@ class SchemaMigrationTest extends AbstractIntegrationTest {
     }
 
     @Test
+    void uploadResultsUpgradeDoesNotGuessHistoryOrExpireOldOpenSessions() {
+        var flyway = Flyway.configure().dataSource(jdbc.getDataSource()).schemas("upload_upgrade");
+        flyway.target("11").load().migrate();
+        jdbc.update("""
+            with owner as (
+                insert into upload_upgrade.users(username,password_hash,role) values ('owner','unused','MEMBER') returning id
+            ), home as (
+                insert into upload_upgrade.nodes(owner_id,kind,name) select id,'DIR','home' from owner returning id,owner_id
+            )
+            insert into upload_upgrade.upload_sessions(user_id,dest_parent_id,filename,total_size,chunk_size,state,created_at)
+            select owner_id,id,'old',0,4194304,state,'2000-01-01' from home cross join (values ('OPEN'),('COMPLETE')) s(state)
+            """);
+        var before = jdbc.queryForObject("select now()", java.sql.Timestamp.class);
+        flyway.target("12").load().migrate();
+        assertThat(jdbc.queryForList("""
+            select state from upload_upgrade.upload_sessions where last_activity_at between ? and now()
+              and completed_node_id is null and completed_version_id is null and completed_dedup is null
+            """, String.class, before)).containsExactlyInAnyOrder("OPEN", "COMPLETE");
+        assertThat(jdbc.queryForList("""
+            select column_name || ':' || udt_name || ':' || is_nullable from information_schema.columns
+            where table_schema='public' and table_name='upload_sessions'
+            """, String.class)).contains("completed_node_id:uuid:YES", "completed_version_id:uuid:YES",
+                "completed_dedup:bool:YES", "last_activity_at:timestamptz:NO");
+    }
+
+    @Test
     void flywayMigratesAllCoreTables() {
         Integer n = jdbc.queryForObject("""
             select count(*) from information_schema.tables
