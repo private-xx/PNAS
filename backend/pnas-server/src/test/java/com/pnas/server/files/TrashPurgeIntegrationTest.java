@@ -80,7 +80,8 @@ class TrashPurgeIntegrationTest extends TrashTestBase {
         policy(31, true, false).andExpect(status().isOk());
         assertThat(run(job).get("deleted").intValue()).isZero();
         policy(30, true, false).andExpect(status().isOk());
-        var result = run(job);
+        // 成功的任务不可重新领取；下一次扫描需按当前策略另行入队。
+        var result = run(enqueue(DELETE));
         assertThat(result.get("scanned").intValue()).isEqualTo(7);
         assertThat(result.get("deleted").intValue()).isOne();
         assertThat(result.get("protected").intValue()).isEqualTo(6);
@@ -93,7 +94,7 @@ class TrashPurgeIntegrationTest extends TrashTestBase {
             assertThat(nodes.existsById(retained)).isTrue();
         }
         assertThat(jdbc.queryForObject("select state from upload_sessions where id=?", String.class, open)).isEqualTo("OPEN");
-        assertThat(run(job).get("deleted").intValue()).isZero();
+        assertThat(run(enqueue(DELETE)).get("deleted").intValue()).isZero();
     }
 
     @Test
@@ -215,8 +216,11 @@ class TrashPurgeIntegrationTest extends TrashTestBase {
         } finally {
             jdbc.execute("drop table purge_guard");
         }
-        assertThat(run(job).get("deleted").intValue()).isOne();
-        assertThat(run(job).get("deleted").intValue()).isZero();
+        var retry = run(enqueue(DELETE));
+        assertThat(retry.get("failed").intValue()).isZero();
+        assertThat(retry.get("deleted").intValue()).isOne();
+        assertThat(nodes.existsById(root)).isFalse();
+        assertThat(run(enqueue(DELETE)).get("deleted").intValue()).isZero();
     }
 
     @Test
