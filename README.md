@@ -16,7 +16,7 @@
 | M4b | NAS 出站备份、完整性巡检、站内告警与整机恢复 | ✅ 已交付，恢复演练通过，见 [恢复手册](docs/recovery-playbook.md) |
 | M5a | 影音媒体库、刮削、直放与 HLS、视频封面与扩展图片缩略图 | ✅ `m5a-streaming` 已交付。[设计](docs/superpowers/specs/2026-12-07-m5a-streaming-design.md) · [验收脚本](scripts/acceptance-m5a.sh) |
 | M5b | 安全加固与外网访问 | ✅ 已合并至 `main`（`a803a73`）。[网络与安全](docs/network-and-security.md) · [验收脚本](scripts/acceptance-m5b.sh) |
-| M6a | 目录共享、文件操作与安全回收 | 实施中。见 [T2–T9 实施计划](docs/superpowers/plans/2026-12-12-m6a-core-workflows.md)和[验证进度](docs/progress.md)。 |
+| M6a | 目录共享、文件操作与安全回收 | T9 隔离验收已执行，待评审。[交付与复验](docs/m6a-delivery.md) · [进度](docs/progress.md) |
 | M6 整体验收 | 两周试运行与文档 | 尚未开始，按[需求分析 §1.3](docs/requirements-analysis.md) 的 SC-1 至 SC-6 验收。 |
 
 **已实现能力**包括服务端会话 + CSRF、RBAC(仅管理员建用户)与目录级 ACL(默认拒绝/显式 DENY 全链优先)、4 MiB 分块断点续传与 sha256 内容寻址去重、版本化写入(绝不静默覆盖)、回收站恢复、EXIF/MP4 元数据入库、异步缩略图(256/512)、时间线(本地日期分组 + 月桶)、日期相册、图片查看器、直放视频(Range)、任务中心(重试/取消/重建媒体索引)、只追加审计日志与管理员审计页 `/admin/audit`(支持按动作筛选和翻页)。
@@ -31,11 +31,14 @@
 
 [网络与安全指南](docs/network-and-security.md) · [自签证书脚本](scripts/gen-self-signed-cert.sh) · [Compose TLS 覆盖](deploy/docker-compose.tls.yml) · [M5b 验收脚本](scripts/acceptance-m5b.sh)
 
-## 质量门禁(最近一次实测)
+**M6a 文件协作**：属主在目录「共享」里添加成员或组。接收者从「共享给我」进入真实目录，上传归目标目录属主。移动保留历史，复制只取当前版；回滚生成新版本。回收站默认保留 30 天，过期清除和物理回收是两个独立任务，实删默认都关。不要用真实资料试删。
 
-- 后端全套件 **305/305 PASS**（2026-12-08，JDK 21、Testcontainers PostgreSQL 16、带 `libx264` 的 FFmpeg，含 6 项 ArchUnit）
-- Agent 模块 **60/60 PASS**（2026-12-08，JDK 21）
-- 前端 `npm run typecheck && npm run build` **PASS**（2026-12-08，Node.js 22.17.1）
+**发布前**先保留同一恢复点的数据库与源目录快照。新建、升级和恢复都要按[恢复手册](docs/recovery-playbook.md)停调度、核实库卷、离线登记 V15 源卷并重新预览；否则连 GC 预览也不能通过。异常先停清理，留存候选和审计，永久清除后只能从独立备份恢复。
+
+## 质量门禁
+
+- M6a（2026-12-12）：后端 **465/465**（含 ArchUnit 6 项）、Agent **60/60**、前端 **43/43**、类型检查与构建通过。另一次后端运行有一项时间窗口断言失败；[逐轮记录与未验项](docs/m6a-delivery.md)。
+- 本轮隔离 M6a **37/37**、恢复 **28/28**。下列为各旧阶段历史实测，不能代替 M6 连续两周试运行。
 - M5a 端到端验收连续两轮均为 **PASS=91 / FAIL=0**，Tomcat 访问日志中 HTTP 500 为 0。[验收脚本](scripts/acceptance-m5a.sh)
 - M4b 整机恢复演练 **PASS=22 / FAIL=0**，SC-6 实测 **RTO 11.425 秒，≤ 12 小时**。[演练报告](docs/recovery-playbook.md#本机实测报告)
 - M4a 端到端验收 **PASS=36 / FAIL=0**(`scripts/acceptance-m4.sh`,连跑两轮;设备/令牌/4 文件备份/增量/verify `checked=4`/restore `cmp`/吊销 401)
@@ -61,25 +64,22 @@ mvn -s ../.tools/maven-settings.xml -pl pnas-server -am spring-boot:run
 # 4) 前端(开发态 :5173,代理 /api → :8080)
 cd frontend && npm install && npm run dev
 
-# 5) 验收（服务启动时设 PNAS_JOBS_SCHEDULER=true）
-#    M5a 服务端需可调用 ffmpeg 和 ffprobe，脚本本机需 python3 和带 libx264 的 ffmpeg
-bash scripts/acceptance-m3.sh http://localhost:8080
-bash scripts/acceptance-m5a.sh http://127.0.0.1:8080
-BASE_URL=http://127.0.0.1:8080 scripts/acceptance-m5b.sh   # 纯 HTTP 隔离实例需设 PNAS_REQUIRE_TLS=false
-bash scripts/perf-m3-timeline.sh  http://localhost:8080   # 可选:1000 条时间线首屏
+# 5) 验收：另开干净终端，从仓库根执行，不连接上面的开发实例。
+#    需本地 postgres:16-alpine、离线 Maven 依赖、Python 3.11+、lsof、FFmpeg 和 ffprobe。
+bash scripts/test-m6a-isolation.sh
+bash scripts/acceptance-m6a.sh --regression  # 含 M2–M5b 和独立恢复；省略参数只测 M6a
 
 # 6) 备份 Agent(独立模块)
 cd agent && /path/to/mvn -s ../.tools/maven-settings.xml package -DskipTests
 #   由 Web「备份」页创建设备 → 一次性令牌;或 agent init --server ... --token ... --device ... --root ...
 java -cp "target/classes:<jackson 等依赖>" com.pnas.agent.Main backup --once --config ~/.pnas-agent/config.json
-bash scripts/acceptance-m4.sh http://localhost:8080        # M4a 端到端验收
 ```
 
 常用环境变量:`PNAS_DB_URL` / `PNAS_DB_USER` / `PNAS_DB_PASSWORD`、`PNAS_DATA_DIR`(blobs/derived/tmp 根目录)、`PNAS_REQUIRE_TLS`、`PNAS_JOBS_SCHEDULER`、`PNAS_BOOTSTRAP_ADMIN_USERNAME` / `PNAS_BOOTSTRAP_ADMIN_PASSWORD`。
 
 服务端通过 `PNAS_STREAM_FFMPEG_BIN` 和 `PNAS_STREAM_FFPROBE_BIN` 指定程序路径。`PNAS_STREAM_FFMPEG_THUMBNAILS_ENABLED` 默认开启。M5a 验收脚本优先使用 `PNAS_FFMPEG_BIN`，其次探测 `.tools/m5a-ffmpeg/bin/ffmpeg` 和 `PATH` 中的 `ffmpeg`。每轮验收会创建随机成员、目录和媒体库。
 
-本机整机恢复演练在仓库根执行 `bash scripts/restore-drill.sh`。PostgreSQL 容器、端口和报告路径配置见 [恢复手册](docs/recovery-playbook.md#4-本机演练)。
+单独演练执行 `bash scripts/restore-drill.sh`，自建一次性容器、数据库和回环端口，不接受外部目标。见[恢复手册](docs/recovery-playbook.md#4-本机演练)。
 
 > Maven 直连私有镜像不可达时,使用仓库内的 `.tools/maven-settings.xml`(阿里云公共镜像 + 本地仓库,见 `docs/progress.md`)。
 
@@ -107,7 +107,7 @@ backend/    Maven 多模块:pnas-common / pnas-server(单体服务;media 模块�
 frontend/   Vue 3 + TypeScript(Vite),Element Plus;生产由 nginx 托管
 deploy/     docker-compose、Dockerfile、nginx 配置、env 示例
 docs/       需求/架构/进度/交付记录,以及 superpowers 下的 spec 与实施计划
-scripts/    acceptance-m2.sh / acceptance-m3.sh / acceptance-m4.sh / acceptance-m5a.sh / acceptance-m5b.sh / restore-drill.sh
+scripts/    acceptance-m6a.sh / test-m6a-isolation.sh / restore-drill.sh / 旧阶段验收脚本
 agent/      M4a 桌面备份 Agent(独立 Maven 模块:扫描/增量/HTTP/运行器/恢复/打包)
 ```
 

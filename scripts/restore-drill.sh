@@ -5,19 +5,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 command -v python3 >/dev/null || { echo "需要 python3" >&2; exit 2; }
 
-# 将中断传给演练进程，等待它关闭 Java 并清理自己创建的数据库和目录。
-child=
-cleanup() {
-  if [ -n "$child" ]; then
-    kill -TERM "$child" 2>/dev/null || true
-    wait "$child" || true
-  fi
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-python3 - "$ROOT" "$@" <<'PY' &
+exec python3 -IB - "$ROOT" "$@" <<'PY'
 import contextlib
 import datetime as dt
 import hashlib
@@ -29,7 +17,6 @@ import re
 import secrets
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -38,7 +25,9 @@ import urllib.error
 import urllib.request
 import uuid
 
-ROOT = Path(sys.argv[1])
+ROOT = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(ROOT / "scripts"))
+from m6a_isolation import Run, Unsafe, clean_environment, interrupt, port, safe
 SNAPSHOT_ID = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}\.[0-9]{3}Z_[0-9a-f]{8}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 CHUNK_SIZE = 4 * 1024 * 1024
@@ -145,14 +134,21 @@ def poll(label, predicate, timeout=120):
     raise RuntimeError(f"等待超时 {label}")
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_):
+        return None
+
+
 class Api:
-    def __init__(self, port):
+    def __init__(self, port, process, tag):
+        self.process, self.tag = process, tag
         self.base = f"http://127.0.0.1:{port}"
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+        self.opener = urllib.request.build_opener(NoRedirect(), urllib.request.ProxyHandler({}),
             urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
         self.csrf = ""
 
     def request(self, method, path, payload=None, headers=None):
+        safe(self.process.poll() is None)
         headers = dict(headers or {})
         if self.csrf and method != "GET":
             headers["X-CSRF"] = self.csrf
@@ -165,6 +161,7 @@ class Api:
         except urllib.error.HTTPError as error:
             response = error
         with response:
+            safe(response.headers.get("Server") == self.tag)
             return response.code, response.headers, response.read()
 
     @staticmethod
@@ -219,11 +216,11 @@ def java_home():
 
 
 class Drill:
-    def __init__(self):
+    def __init__(self, run):
+        self.resources = run
         self.report = {"startedAt": utc_now(), "status": "FAIL", "snapshotId": None,
             "rtoLimitSeconds": RTO_LIMIT, "rtoSeconds": None, "rtoWithin12h": None,
             "phaseSeconds": {}, "assertions": []}
-        self.keep = os.environ.get("PNAS_DRILL_KEEP") == "1"
         self.work = None
         self.processes = {}
         self.databases = []
@@ -254,37 +251,32 @@ class Drill:
         return ["docker", "exec", *args]
 
     def psql(self, database, *args):
+        self.resources.verify()
+        safe(database == "postgres" or database in self.databases)
         return self.docker("-i", "--env", "PGPASSWORD", self.container, "psql", "-X", "-qAt",
             "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-U", self.db_user, "-d", database, *args)
 
     def sql(self, database, query):
-        return subprocess.check_output(self.psql(database, "-c", query), env=self.db_env, text=True).strip()
+        return subprocess.check_output(self.psql(database, "-c", query), env=self.db_env,
+            stderr=subprocess.PIPE, text=True).strip()
 
     def create_database(self, database):
-        # 创建和登记由同一次临界操作完成。中断后只清理由本轮成功创建的库。
-        with register_resource():
-            self.sql("postgres", f'CREATE DATABASE "{database}" TEMPLATE template0')
-            self.databases.append(database)
+        safe(database in (self.src_db, self.dst_db) and database not in self.databases)
+        self.sql("postgres", f'CREATE DATABASE "{database}" TEMPLATE template0')
+        self.databases.append(database)
+        safe(self.sql(database, "SELECT current_database() || ':' || current_user") == database + ':' + self.db_user)
 
     def prepare(self):
-        with register_resource():
-            self.work = Path(tempfile.mkdtemp(prefix="pnas-restore-drill-")).resolve()
+        run = self.resources
+        run.verify()
+        self.work = Path(tempfile.mkdtemp(prefix="drill-", dir=run.root))
         self.target = self.work / "outbound"
         self.java = java_home() / "bin/java"
-        self.container = os.environ.get("PNAS_DRILL_DB_CONTAINER", "pnas-acc-db")
-        self.src_port = int(os.environ.get("PNAS_DRILL_SRC_PORT", "8094"))
-        self.dst_port = int(os.environ.get("PNAS_DRILL_DST_PORT", "8095"))
-        require(self.src_port != self.dst_port, "源和恢复端口必须不同")
-        for port in (self.src_port, self.dst_port):
-            require(0 < port <= 65535, "演练端口超出范围")
-            with socket.socket() as listener:
-                listener.bind(("127.0.0.1", port))
-        ports = subprocess.check_output(["docker", "port", self.container, "5432/tcp"], text=True)
-        mapping = re.search(r"(?m)^(?:0\.0\.0\.0|127\.0\.0\.1):([0-9]+)$", ports)
-        require(mapping, "容器必须把 PostgreSQL 5432 映射到本机 IPv4 端口")
-        self.db_port = int(mapping[1])
-        self.db_user, self.db_password = subprocess.check_output(self.docker(self.container, "sh", "-c",
-            'printf "%s\n%s" "${POSTGRES_USER:-postgres}" "${POSTGRES_PASSWORD:-}"'), text=True).split("\n", 1)
+        self.container = os.environ["PNAS_DRILL_DB_CONTAINER"]
+        self.src_port = int(os.environ["PNAS_DRILL_SRC_PORT"])
+        self.dst_port = int(os.environ["PNAS_DRILL_DST_PORT"])
+        safe(self.container == run.cid and self.src_port != self.dst_port)
+        self.db_user, self.db_password, self.db_port = run.user, run.password, run.db_port
         self.db_env = {**os.environ, "PGPASSWORD": self.db_password}
         suffix = secrets.token_hex(5)
         self.src_db = f"pnas_drill_src_{suffix}"
@@ -296,17 +288,24 @@ class Drill:
             "postgresMappedPort": self.db_port, "sourceDatabase": self.src_db,
             "restoredDatabase": self.dst_db, "sourcePort": self.src_port, "restoredPort": self.dst_port,
             "pgDumpBinding": "PNAS_BACKUP_PGDUMPCOMMAND_<index>", "java": "21"}
-        env = {**os.environ, "JAVA_HOME": str(self.java.parent.parent)}
-        maven = ["mvn"]
-        if (ROOT / ".tools/maven-settings.xml").is_file():
-            maven += ["-o", "-s", "../.tools/maven-settings.xml"]
-        with (self.work / "package.log").open("w") as log_file:
-            subprocess.run(maven + ["-pl", "pnas-server", "-am", "package", "-DskipTests"],
-                cwd=ROOT / "backend", env=env, stdout=log_file, stderr=subprocess.STDOUT, check=True)
-        self.jar = self.work / "pnas-server.jar"
-        shutil.copyfile(ROOT / "backend/pnas-server/target/pnas-server-0.1.0-SNAPSHOT.jar", self.jar)
+        self.jar = run.root / "pnas-server.jar"
+        if not self.jar.exists():
+            self.package("backend", "-pl", "pnas-server", "-am")
+            shutil.copyfile(ROOT / "backend/pnas-server/target/pnas-server-0.1.0-SNAPSHOT.jar", self.jar)
 
-    def start(self, role, database, port):
+    def package(self, module, *args):
+        maven = ["mvn", "-B", "-o"]
+        if (ROOT / ".tools/maven-settings.xml").is_file():
+            maven += ["-s", "../.tools/maven-settings.xml"]
+        with (self.work / "package.log").open("a") as log_file:
+            self.resources.command(maven + [*args, "package", "-DskipTests"], cwd=ROOT / module,
+                env=dict(os.environ, JAVA_HOME=str(self.java.parent.parent)), stdout=log_file, stderr=subprocess.STDOUT)
+
+    def start(self, role, database, port, scheduler=False):
+        self.resources.verify()
+        self.resources.verify_source(self.work / f"{role}-data")
+        safe(database in self.databases and role not in self.processes and port != 8080)
+        tag = "pnas-" + secrets.token_hex(16)
         # 仅加载 jar 自带配置并剥离外部运行时覆盖，数据和 HTTP 都限定在演练环境。
         env = {key: value for key, value in os.environ.items()
             if not key.startswith(("PNAS_", "SPRING_", "SERVER_", "MANAGEMENT_"))
@@ -318,17 +317,23 @@ class Drill:
             PNAS_BOOTSTRAP_ADMIN_PASSWORD=self.admin_password if role == "src" else "")
         pg_dump = ["docker", "exec", self.container, "pg_dump", "-h", "127.0.0.1", "-p", "5432"]
         env.update({f"PNAS_BACKUP_PGDUMPCOMMAND_{i}": arg for i, arg in enumerate(pg_dump)})
-        with register_resource(), (self.work / f"{role}.log").open("w") as log_file:
-            process = subprocess.Popen([str(self.java), "-jar", str(self.jar),
+        with (self.work / f"{role}.log").open("a") as log_file:
+            process = self.resources.spawn([str(self.java), "-jar", str(self.jar),
+                f"--server.server-header={tag}",
                 "--spring.config.location=classpath:/application.yml", "--server.address=127.0.0.1",
                 f"--server.tomcat.basedir={self.work / f'tomcat-{role}'}",
-                f"--server.port={port}", "--pnas.jobs.scheduler-enabled=true", "--pnas.jobs.interval-ms=1000"],
-                env=env, cwd=self.work, stdout=log_file, stderr=subprocess.STDOUT, start_new_session=True)
+                f"--server.port={port}", f"--pnas.jobs.scheduler-enabled={str(scheduler).lower()}", "--pnas.jobs.interval-ms=500"],
+                env=env, cwd=self.work, stdout=log_file, stderr=subprocess.STDOUT)
             self.processes[role] = process
-        api = Api(port)
+        api = Api(port, process, tag)
 
         def healthy():
             require(process.poll() is None, f"{role} 实例提前退出，退出码 {process.returncode}")
+            # 在首个请求之前核对本轮子进程的实际监听地址，不能只看健康页。
+            listener = subprocess.run(["lsof", "-nP", "-a", "-p", str(process.pid),
+                "-iTCP", "-sTCP:LISTEN", "-Fn"], capture_output=True, text=True)
+            if f"n127.0.0.1:{port}" not in listener.stdout.splitlines():
+                return False
             try:
                 if api.request("GET", "/actuator/health")[0] != 200:
                     return False
@@ -343,21 +348,34 @@ class Drill:
         process = self.processes.get(role)
         if process is None:
             return
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+        self.resources.stop(process)
         self.processes.pop(role)
+
+    def bind(self, role, database):
+        safe(not self.processes and self.sql(database, "SELECT count(*) FROM pg_stat_activity "
+            "WHERE datname=current_database() AND pid<>pg_backend_pid()") == "0")
+        safe(self.sql(database, "SELECT version FROM flyway_schema_history WHERE success "
+            "ORDER BY installed_rank DESC LIMIT 1") == "15")
+        safe(self.sql(database, "SELECT count(*) FROM gc_source") == "0")
+        safe(self.sql(database, "SELECT count(*) FROM app_settings WHERE key='storage.policy' AND "
+            "(value->>'trashEnabled'='true' OR value->>'gcEnabled'='true')") == "0")
+        uid = self.sql(database, self.resources.binding(self.work / f"{role}-data"))
+        safe(uid and self.sql(database, "SELECT source_id FROM gc_source") == uid)
+
+    def source(self):
+        self.create_database(self.src_db)
+        self.resources.new_source(self.work / "src-data")
+        self.start("src", self.src_db, self.src_port)  # 仅空库迁移、引导，无调度
+        self.stop("src")
+        self.bind("src", self.src_db)
+        return self.start("src", self.src_db, self.src_port, scheduler=True)
 
     def seed(self, admin):
         admin.login("admin", self.admin_password)
         member_data = admin.json("POST", "/users", {"username": "drill-member",
             "displayName": "Restore drill member", "password": self.member_password})
         require(member_data["role"] == "MEMBER", "演练账号必须是普通成员")
-        member = Api(self.src_port)
+        member = Api(self.src_port, admin.process, admin.tag)
         member.login("drill-member", self.member_password)
         admin_dir = admin.json("POST", "/nodes", {"name": "drill-private"})["id"]
         member_dir = member.json("POST", "/nodes", {"name": "drill-member-files"})["id"]
@@ -415,21 +433,45 @@ class Gen {
         with subprocess.Popen(["gzip", "-dc", str(dump)], stdout=subprocess.PIPE) as gzip:
             try:
                 subprocess.run(self.psql(self.dst_db, "--single-transaction", "-f", "-"),
-                    stdin=gzip.stdout, stdout=sys.stderr, env=self.db_env, check=True)
+                    stdin=gzip.stdout, capture_output=True, env=self.db_env, check=True)
             finally:
                 gzip.stdout.close()
             require(gzip.wait() == 0, "数据库压缩包解压失败")
         self.passed("空库整库导入成功（ON_ERROR_STOP）")
+        self.check(self.sql(self.dst_db, "SELECT count(*) FROM gc_source") == "0",
+            "出站快照不携带源卷授权")
+        # 只在本轮离线还原库模拟外部备份带回的危险状态，绝不允许这批夹具被领取。
+        self.sql(self.dst_db, """BEGIN;
+            INSERT INTO gc_source VALUES(true,gen_random_uuid(),1,2,3,4,5,6);
+            INSERT INTO gc_candidates SELECT 'BLOB',repeat('a',64),'',now()-interval '2 days',
+                repeat('b',64),1,epoch,gen_random_uuid(),gen_random_uuid() FROM gc_epoch;
+            INSERT INTO app_settings(key,value) VALUES('storage.policy',
+                '{"retentionDays":30,"trashEnabled":true,"gcEnabled":true}');
+            INSERT INTO jobs(type,state,payload) SELECT t,s,'{"dryRun":false}'::jsonb
+                FROM unnest(ARRAY['trash.expire','storage.gc']) t,
+                     unnest(ARRAY['QUEUED','RUNNING','FAILED']) s;
+            COMMIT;""")
 
     def quarantine(self):
+        safe(not self.processes and self.sql(self.dst_db, "SELECT count(*) FROM pg_stat_activity "
+            "WHERE datname=current_database() AND pid<>pg_backend_pid()") == "0")
         self.sql(self.dst_db, """BEGIN;
             UPDATE outbound_backup_targets SET enabled = false WHERE enabled;
+            UPDATE app_settings SET value=value || '{"gcEnabled":false,"trashEnabled":false}'::jsonb,
+                updated_at=now() WHERE key='storage.policy';
             UPDATE jobs SET state = 'DEAD', finished_at = now(), error = '历史任务已在恢复演练中终止'
                 WHERE state IN ('QUEUED', 'RUNNING', 'FAILED');
+            DELETE FROM gc_candidates;
+            DELETE FROM gc_source;
             COMMIT;""")
         self.check(self.sql(self.dst_db, "SELECT count(*) FROM outbound_backup_targets WHERE enabled") == "0"
             and self.sql(self.dst_db, "SELECT count(*) FROM jobs WHERE state IN ('QUEUED','RUNNING','FAILED')") == "0",
             "启动前已停用原出站目标并终止待执行的历史任务")
+        self.check(self.sql(self.dst_db, """SELECT (SELECT count(*) FROM gc_source)=0
+            AND (SELECT count(*) FROM gc_candidates)=0 AND (SELECT count(*) FROM jobs
+                WHERE type IN ('trash.expire','storage.gc') AND state='DEAD' AND payload->>'dryRun'='false')=6
+            AND (SELECT value @> '{"trashEnabled":false,"gcEnabled":false}' FROM app_settings
+                WHERE key='storage.policy')""") == "t", "启动前关闭两开关、清空候选与旧绑定、终结六项遗留维护")
         self.check(int(self.sql(self.dst_db, "SELECT count(*) FROM audit_events WHERE action = 'USER_CREATE'")) >= 1,
             "还原库保留源审计事件")
         audit = subprocess.run(self.psql(self.dst_db, "-c",
@@ -438,8 +480,31 @@ class Gen {
         self.check(audit.returncode != 0 and "audit_events is append-only" in audit.stderr,
             "恢复后审计不可变触发器仍拒绝删除")
 
+    def preview(self):
+        self.bind("dst", self.dst_db)
+        admin = self.start("dst", self.dst_db, self.dst_port)
+        admin.login("admin", self.admin_password)
+        policy = admin.json("GET", "/admin/storage/policy")
+        self.check(not policy["trashEnabled"] and not policy["gcEnabled"], "停调度首启复核实删开关")
+        ids = [admin.json("POST", "/admin/storage/maintenance", {"type": kind})["jobId"]
+               for kind in ("TRASH", "GC")]
+        self.stop("dst")
+        self.check(self.sql(self.dst_db, """SELECT count(*) FROM jobs WHERE state='QUEUED' AND
+            type IN ('trash.expire','storage.gc') AND payload->>'dryRun'='true' AND attempt=0""") == "2",
+            "恢复后仅排队两项新预览，尚无执行者")
+        admin = self.start("dst", self.dst_db, self.dst_port, scheduler=True)
+        admin.login("admin", self.admin_password)
+        for kind, job in zip(("TRASH", "GC"), ids):
+            result = admin.wait_job(job)
+            self.check(result["dryRun"] and not result["failed"] and not result["deleted"]
+                and not result["skipReasons"].get("BUSY") and (kind != "GC" or result["scanned"] >= 5)
+                and self.sql(self.dst_db, f"SELECT count(*) FROM audit_events WHERE resource_id='{uuid.UUID(job)}' "
+                    "AND action IN ('TRASH_EXPIRE','STORAGE_GC') AND detail->>'dryRun'='true'") == "1",
+                f"恢复后 {kind} 新预览成功且有审计、未实删")
+        return admin
+
     def accept(self, admin, blob_count):
-        member = Api(self.dst_port)
+        member = Api(self.dst_port, admin.process, admin.tag)
         admin.login("admin", self.admin_password)
         self.passed("恢复后原管理员登录")
         member.login("drill-member", self.member_password)
@@ -502,8 +567,7 @@ class Gen {
     def run(self):
         with self.phase("1. 打包与启动源实例"):
             self.prepare()
-            self.create_database(self.src_db)
-            admin = self.start("src", self.src_db, self.src_port)
+            admin = self.source()
         with self.phase("2. 上传样本、出站备份、停止源实例"):
             self.seed(admin)
             self.backup(admin)
@@ -516,120 +580,63 @@ class Gen {
                 blobsVerified=len(blobs), blobBytes=sum(blob["sizeBytes"] for blob in manifest["blobs"]))
             self.check(len(blobs) >= 5, "校验数据库压缩包与全部样本块")
         with self.phase("3b. 恢复文件块", "copyBlobs"):
+            self.resources.new_source(self.work / "dst-data")
             copy_blobs(blobs, self.work / "dst-data")
             self.passed("复制全部文件块到空数据目录")
         with self.phase("3c. 导入数据库", "importDatabase"):
             self.restore_db(dump)
         with self.phase("4. 安全隔离、启动与验收", "startAndValidate"):
             self.quarantine()
-            self.accept(self.start("dst", self.dst_db, self.dst_port), len(blobs))
+            self.accept(self.preview(), len(blobs))
         elapsed = time.monotonic() - rto_start
         self.report.update(rtoSeconds=round(elapsed, 3), rtoWithin12h=elapsed <= RTO_LIMIT)
         self.check(self.report["rtoWithin12h"], "RTO ≤ 12 小时")
 
-    def cleanup(self):
-        errors = []
-        for side in list(self.processes):
-            try:
-                self.stop(side)
-            except Exception as error:
-                errors.append(str(error))
-        if self.keep and self.work:
-            log(f"保留现场 {self.work}，临时库 {', '.join(self.databases)}")
-            self.report["retainedDirectory"] = str(self.work)
-            return errors
-        for database in reversed(self.databases):
-            try:
-                self.sql("postgres", f'DROP DATABASE "{database}" WITH (FORCE)')
-            except Exception as error:
-                errors.append(f"未能清理 {database}: {error}")
-        if self.work:
-            try:
-                shutil.rmtree(self.work)
-            except OSError as error:
-                errors.append(str(error))
-        return errors
-
     def finish(self):
-        global critical
         status = 0
         try:
             self.run()
         except Exception as error:
             status = 1
-            self.report.update(failedStage=self.stage, error=str(error))
+            self.report.update(failedStage=self.stage, error=type(error).__name__)
             if not self.report["assertions"] or self.report["assertions"][-1]["status"] != "FAIL":
                 self.report["assertions"].append({"name": self.stage, "status": "FAIL"})
-            log(f"FAIL {self.stage} — {error}")
-            if self.work is not None:
-                for filename in ("package.log", "src.log", "dst.log"):
-                    path = self.work / filename
-                    if path.is_file():
-                        log(f"--- {filename} ---")
-                        log("\n".join(path.read_text(errors="replace").splitlines()[-18:]))
         finally:
-            critical = True
-            errors = self.cleanup()
-        if interrupted and status == 0:
-            status = 1
-            self.report["assertions"].append({"name": "演练收到停止信号", "status": "FAIL"})
-        if errors:
-            status = 1
-            self.report["cleanupErrors"] = errors
-            self.report["assertions"].append({"name": "清理演练资源", "status": "FAIL"})
-            log("\n".join(errors))
-        report_path = os.environ.get("PNAS_DRILL_REPORT_PATH")
+            for side in list(self.processes):
+                self.stop(side)
         self.report["finishedAt"] = utc_now()
-        if report_path:
-            try:
-                Path(report_path).write_text(self.format_report(status), encoding="utf-8")
-            except OSError as error:
-                status = 1
-                self.report["reportWriteError"] = str(error)
-                self.report["assertions"].append({"name": "写入演练报告", "status": "FAIL"})
-                log(str(error))
-        print(self.format_report(status), end="")
-        return status
-
-    def format_report(self, status):
         self.report["status"] = "PASS" if status == 0 else "FAIL"
         self.report["summary"] = {label: sum(item["status"] == label for item in self.report["assertions"])
             for label in ("PASS", "FAIL")}
-        return json.dumps(self.report, ensure_ascii=False, indent=2) + "\n"
+        return status
 
 
-critical = False
-interrupted = False
+def isolated(args):
+    safe(args in ([], ["--m6a"], ["--m6a", "--regression"]))
+    clean_environment()
+    signal.signal(signal.SIGINT, interrupt)
+    signal.signal(signal.SIGTERM, interrupt)
+    with Run() as run:
+        run.postgres()
 
+        def new_drill():
+            os.environ.update(PNAS_DRILL_DB_CONTAINER=run.cid, PNAS_DRILL_SRC_PORT=str(port()),
+                              PNAS_DRILL_DST_PORT=str(port()))
+            return Drill(run)
 
-@contextlib.contextmanager
-def register_resource():
-    global critical
-    critical = True
-    try:
-        yield
-    finally:
-        critical = False
-    if interrupted:
-        raise InterruptedError("演练收到停止信号")
-
-
-def interrupt(_signum, _frame):
-    global interrupted
-    if not interrupted:
-        interrupted = True
-        if not critical:
-            raise InterruptedError("演练收到停止信号")
+        if args:
+            from m6a_acceptance import acceptance
+            return acceptance(new_drill, len(args) == 2)
+        drill = new_drill()
+        status = drill.finish()
+    print(json.dumps(drill.report, ensure_ascii=False, indent=2))
+    return status
 
 
 if __name__ == "__main__":
     if sys.version_info < (3, 11):
         sys.exit("需要 Python 3.11+")
     args = sys.argv[2:]
-    if not args:
-        signal.signal(signal.SIGINT, interrupt)
-        signal.signal(signal.SIGTERM, interrupt)
-        sys.exit(Drill().finish())
     if len(args) == 4 and args[0] == "--restore-blobs":
         target, snapshot_id, destination = Path(args[1]), args[2], Path(args[3])
         try:
@@ -641,11 +648,12 @@ if __name__ == "__main__":
             log(str(error))
             sys.exit(1)
     else:
-        log("用法：restore-drill.sh [--restore-blobs <出站目标> <快照 ID> <空数据目录>]")
-        sys.exit(2)
+        try:
+            sys.exit(isolated(args))
+        except Unsafe:
+            log("拒绝非隔离输入或无法证明资源身份")
+            sys.exit(2)
+        except Exception as error:
+            log(f"FAIL 隔离环境或用例异常：{type(error).__name__}")
+            sys.exit(1)
 PY
-child=$!
-status=0
-wait "$child" || status=$?
-child=
-exit "$status"
