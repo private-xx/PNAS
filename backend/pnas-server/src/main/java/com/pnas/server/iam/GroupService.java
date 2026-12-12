@@ -1,6 +1,7 @@
 package com.pnas.server.iam;
 
 import com.pnas.common.error.ErrorCode;
+import com.pnas.server.common.MutationLock;
 import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.iam.domain.AclEntry;
 import com.pnas.server.iam.domain.Group;
@@ -10,6 +11,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 /** 组管理(FR-AUTH-05):组是 ACL 的授权主体之一。 */
@@ -22,11 +24,16 @@ public class GroupService {
     private final GroupRepository groups;
     private final UserRepository users;
     private final AclRepository acls;
+    private final MutationLock lock;
+    private final LegacyAccessGuard guard;
 
-    public GroupService(GroupRepository groups, UserRepository users, AclRepository acls) {
+    public GroupService(GroupRepository groups, UserRepository users, AclRepository acls,
+                        MutationLock lock, LegacyAccessGuard guard) {
         this.groups = groups;
         this.users = users;
         this.acls = acls;
+        this.lock = lock;
+        this.guard = guard;
     }
 
     @Transactional(readOnly = true)
@@ -47,18 +54,22 @@ public class GroupService {
     }
 
     @Transactional
-    public GroupDto addMember(UUID groupId, UUID userId) {        Group g = requireGroup(groupId);
+    public GroupDto addMember(UUID groupId, UUID userId) {
+        lock.acquire();
+        Group g = requireGroup(groupId);
         User u = users.findById(userId).orElseThrow(() -> new BusinessException(
             ErrorCode.NOT_FOUND, HttpStatus.NOT_FOUND, "用户不存在: " + userId));
-        g.getUsers().add(u);
-        return toDto(groups.save(g));
+        guard.check(acls.findGroupNodeIds(groupId), Set.of(userId), () -> g.getUsers().add(u));
+        return toDto(g);
     }
 
     @Transactional
     public GroupDto removeMember(UUID groupId, UUID userId) {
+        lock.acquire();
         Group g = requireGroup(groupId);
-        g.getUsers().removeIf(u -> u.getId().equals(userId));
-        return toDto(groups.save(g));
+        guard.check(acls.findGroupNodeIds(groupId), Set.of(userId),
+            () -> g.getUsers().removeIf(u -> u.getId().equals(userId)));
+        return toDto(g);
     }
 
     /** 重命名组。 */
@@ -82,9 +93,12 @@ public class GroupService {
     /** 删除组,同时清理以该组为主体的 ACL 条目,避免悬挂授权。 */
     @Transactional
     public void delete(UUID groupId) {
+        lock.acquire();
         Group g = requireGroup(groupId);
-        acls.deleteByPrincipalTypeAndPrincipalId(AclEntry.PrincipalType.GROUP, g.getId());
-        groups.delete(g);
+        guard.check(acls.findGroupNodeIds(groupId), groups.findMemberIds(Set.of(groupId)), () -> {
+            acls.deleteByPrincipalTypeAndPrincipalId(AclEntry.PrincipalType.GROUP, groupId);
+            groups.delete(g);
+        });
     }
 
     private Group requireGroup(UUID groupId) {

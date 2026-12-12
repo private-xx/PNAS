@@ -10,6 +10,7 @@ import org.springframework.data.repository.query.Param;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 public interface NodeRepository extends JpaRepository<Node, UUID> {
@@ -54,6 +55,44 @@ public interface NodeRepository extends JpaRepository<Node, UUID> {
         select id from chain order by depth asc
         """, nativeQuery = true)
     List<UUID> findAncestorChainIds(@Param("nodeId") UUID nodeId);
+
+    /** 先向上判断起点是否已在异属主边界内，再向下传播保护标记。回收节点同样参与。 */
+    @Query(value = """
+        with recursive roots as (
+            select id, parent_id, owner_id from nodes where id in (:starts)
+        ), ancestors(start_id, id, parent_id, owner_id, visited) as (
+            select id, id, parent_id, owner_id, array[id] from roots
+            union all
+            select a.start_id, p.id, p.parent_id, p.owner_id, a.visited || p.id
+            from ancestors a join nodes p on p.id = a.parent_id
+            where not (p.id = any(a.visited))
+        ), tree(id, owner_id, protected, visited) as (
+            select n.id, n.owner_id, exists (
+                select 1 from ancestors a where a.start_id = n.id and a.owner_id <> n.owner_id
+            ), array[n.id]
+            from roots n
+            union all
+            select c.id, c.owner_id, t.protected or c.owner_id <> t.owner_id, t.visited || c.id
+            from tree t join nodes c on c.parent_id = t.id
+            -- 重叠起点已单独入队，不重复展开它的子树
+            where not (c.id = any(t.visited)) and c.id not in (select id from roots)
+        )
+        select id from tree where protected
+        """, nativeQuery = true)
+    List<UUID> findProtectedNodeIds(@Param("starts") Set<UUID> starts);
+
+    /** 仅判定根本身或其后代是不是边界，不把根之上的边界计入。 */
+    @Query(value = """
+        with recursive tree(id, parent_id, owner_id, visited) as (
+            select id, parent_id, owner_id, array[id] from nodes where id = :rootId
+            union all
+            select c.id, c.parent_id, c.owner_id, t.visited || c.id
+            from tree t join nodes c on c.parent_id = t.id
+            where not (c.id = any(t.visited))
+        )
+        select exists (select 1 from tree t join nodes p on p.id = t.parent_id where p.owner_id <> t.owner_id)
+        """, nativeQuery = true)
+    boolean containsBoundary(@Param("rootId") UUID rootId);
 
     /** 回收站列表(本人被删除的节点,最近删除在前)。 */
     List<Node> findByOwnerIdAndTrashedAtIsNotNullOrderByTrashedAtDesc(UUID ownerId);

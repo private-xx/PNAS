@@ -3,6 +3,7 @@ package com.pnas.server.iam;
 import com.pnas.common.error.ErrorCode;
 import com.pnas.server.audit.AuditService;
 import com.pnas.server.auth.SessionPrincipal;
+import com.pnas.server.common.MutationLock;
 import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.files.NodeRepository;
 import com.pnas.server.files.domain.Node;
@@ -17,18 +18,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
-/**
- * ACL 判定引擎(架构 v0.3 §6.2 / 需求 FR-AUTH-06)。
- *
- * 规则:
- * 1. ADMIN 短路放行;节点 owner 对其自身节点全权;
- * 2. 全链有效条目中,对当前主体的**显式拒绝(perms 含 `-`)优先**;
- * 3. 否则从目标节点沿父链向上,取**最近的、对当前主体有命中的那一级**条目集;
- * 4. 全链无命中 → 拒绝(默认拒绝);
- * 5. `perms` 中 `r`/`w`/`d` = 读/写/删除,`a` = 管理权限(仅 owner/ADMIN)。
- */
+/** 节点 ACL 管理；权限判定与历史授权差异检查共用 AclEvaluator。 */
 @Service
 public class AclService {
 
@@ -42,67 +34,26 @@ public class AclService {
     private final GroupRepository groups;
     private final UserRepository users;
     private final AuditService audit;
+    private final AclEvaluator evaluator;
+    private final MutationLock lock;
+    private final LegacyAccessGuard guard;
 
     public AclService(AclRepository acls, NodeRepository nodes,
-                      GroupRepository groups, UserRepository users, AuditService audit) {
+                      GroupRepository groups, UserRepository users, AuditService audit,
+                      AclEvaluator evaluator, MutationLock lock, LegacyAccessGuard guard) {
         this.acls = acls;
         this.nodes = nodes;
         this.groups = groups;
         this.users = users;
         this.audit = audit;
+        this.evaluator = evaluator;
+        this.lock = lock;
+        this.guard = guard;
     }
 
     @Transactional(readOnly = true)
     public boolean hasPermission(SessionPrincipal me, UUID nodeId, char perm) {
-        if (me.isAdmin()) {
-            return true;
-        }
-        Node node = nodes.findById(nodeId).orElse(null);
-        if (node == null) {
-            return false;
-        }
-        if (node.getOwner().getId().equals(me.userId())) {
-            return true; // owner 全权
-        }
-        if (perm == 'a') {
-            return false; // 管理权限仅 owner/ADMIN
-        }
-        List<UUID> groupIds = groups.findGroupIdsByUserId(me.userId());
-        UUID target = node.getId();
-
-        List<UUID> chain = nodes.findAncestorChainIds(target);
-        Map<UUID, List<AclEntry>> entriesByNode = acls.findByNodeIdIn(chain).stream()
-            .collect(Collectors.groupingBy(e -> e.getNode().getId()));
-
-        // 规则 1:全链**显式拒绝优先**——祖先 DENY 不会被更近层级的 GRANT 覆盖
-        for (UUID id : chain) {
-            boolean denied = entriesByNode.getOrDefault(id, List.of()).stream()
-                .filter(e -> matches(e, me.userId(), groupIds))
-                .filter(e -> applies(e, id, target))
-                .anyMatch(e -> e.getPerms().contains("-"));
-            if (denied) {
-                return false;
-            }
-        }
-        // 规则 2:最近的"有命中"层级决定授权
-        for (UUID id : chain) {
-            List<AclEntry> relevant = entriesByNode.getOrDefault(id, List.of()).stream()
-                .filter(e -> matches(e, me.userId(), groupIds))
-                .filter(e -> applies(e, id, target))
-                .toList();
-            if (!relevant.isEmpty()) {
-                return relevant.stream().anyMatch(e -> e.getPerms().indexOf(perm) >= 0);
-            }
-        }
-        return false; // 默认拒绝
-    }
-
-    /**
-     * 条目是否作用于目标节点:目标节点自身的条目总是生效;
-     * 祖先条目仅当 {@code inherited=true} 时才向下继承(P1 评审 Critical#1:此前该字段被忽略,导致 inherit=false 仍越权授权)。
-     */
-    private boolean applies(AclEntry e, UUID entryNodeId, UUID targetNodeId) {
-        return entryNodeId.equals(targetNodeId) || e.isInherited();
+        return evaluator.hasPermission(me, nodeId, perm);
     }
 
     @Transactional(readOnly = true)
@@ -127,13 +78,13 @@ public class AclService {
     /** 整表替换某节点的 ACL(不做递归继承展开,继承由判定时沿父链实现)。 */
     @Transactional
     public List<EntryDto> setAcl(SessionPrincipal me, UUID nodeId, List<EntryDto> entries) {
+        lock.acquire();
         requireManage(me, nodeId);
         if (entries == null) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "entries 不能为空");
         }
         Node node = nodes.findById(nodeId).orElseThrow(() -> new BusinessException(
             ErrorCode.NOT_FOUND, HttpStatus.NOT_FOUND, "节点不存在: " + nodeId));
-        acls.deleteByNodeId(nodeId);
         List<AclEntry> toSave = new ArrayList<>();
         Set<String> seen = new HashSet<>();
         for (EntryDto dto : entries) {
@@ -146,7 +97,18 @@ public class AclService {
             toSave.add(AclEntry.of(node, parseType(dto.principalType()), dto.principalId(),
                 dto.perms(), dto.inherit() == null || dto.inherit()));
         }
-        acls.saveAll(toSave);
+        Set<UUID> userIds = new HashSet<>();
+        Set<UUID> groupIds = new HashSet<>();
+        Stream.concat(acls.findByNodeId(nodeId).stream(), toSave.stream()).forEach(entry -> {
+            var ids = entry.getPrincipalType() == AclEntry.PrincipalType.USER ? userIds : groupIds;
+            ids.add(entry.getPrincipalId());
+        });
+        if (!groupIds.isEmpty()) userIds.addAll(groups.findMemberIds(groupIds));
+        guard.check(Set.of(nodeId), userIds, () -> {
+            acls.deleteByNodeId(nodeId);
+            acls.flush(); // 同一主体可再次出现，先释放 ux_acl 唯一键
+            acls.saveAll(toSave);
+        });
         audit.record(me.userId(), "ACL_UPDATE", "NODE", nodeId.toString(), Map.of("entryCount", toSave.size()));
         return listAcl(me, nodeId);
     }
@@ -184,11 +146,5 @@ public class AclService {
         if (!canManage(me, nodeId)) {
             throw new BusinessException(ErrorCode.FORBIDDEN, HttpStatus.FORBIDDEN, "无权管理该节点的权限");
         }
-    }
-
-    private boolean matches(AclEntry e, UUID userId, List<UUID> groupIds) {
-        return e.getPrincipalType() == AclEntry.PrincipalType.USER
-            ? e.getPrincipalId().equals(userId)
-            : groupIds.contains(e.getPrincipalId());
     }
 }
