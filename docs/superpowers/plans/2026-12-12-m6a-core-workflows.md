@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - 沿用 `/api/v1`、现有错误体、Cookie 写入的 CSRF 校验。成员管理、共享设置、永久删除和管理员维护必须用交互式会话；保留 Agent 上传、清单、恢复能力。
-- 参数错误 `400`、无权 `403`、不存在 `404`、冲突 `409`、ACL 前置条件失败 `412`；媒体拒绝用 `404`。错误、审计、任务结果不得泄露私人路径、凭证或内容。
+- 参数错误 `400`、无权 `403`、不存在 `404`、冲突 `409`、ACL 或存储策略前置条件失败 `412`；媒体拒绝用 `404`。错误、审计、任务结果不得泄露私人路径、凭证或内容。
 - 不重写旧 `owner_id`，不创建共享副本表，不修改 V1–V10；不做外链、配额、双向同步、历史轮换、账号物理删除或备份保留调整。
 - 新增节点归目标目录所有者；`created_by` 和审计记录实际操作者。成员/组、ACL、移动复制、回滚、恢复、清除、策略及维护均审计。每项操作独立提交，媒体任务只在提交后入队；失败走重建索引，不撤销已提交操作。
 - 保留期默认 30 天、范围 1–3650 天，按 UTC 整天计算；OPEN 连续空闲 30 天才可取消；GC 首次无引用至少 24 小时后另轮复检。两个实删开关独立、默认关闭，维护请求默认预览。
@@ -215,11 +215,11 @@ Create=($D/V13__m6a_trash_expiry.sql $J/common/TimeConfig.java $J/files/{TrashPu
 Modify=($J/files/{NodesController,NodeRepository,UploadSessionRepository}.java $J/job/JobController.java)
 Test=($K/files/{TrashPurgeIntegrationTest,StoragePolicyIntegrationTest}.java $K/SchemaMigrationTest.java)
 ```
-**Interfaces:** `TrashPurgeService.purge(UUID id, Instant trashedAt, UUID actorId, boolean expiredOnly): void`，手动由控制器传当前会话人，定时为系统身份。`StoragePolicyService.get(): Policy`、`put(SessionPrincipal me, Policy policy): Policy`，`Policy(int retentionDays, boolean trashEnabled, boolean gcEnabled)`，对应 `GET/PUT /admin/storage/policy`。`POST /admin/storage/maintenance` 接收 `{type:'TRASH'|'GC', dryRun?:boolean, retentionDays?:number}`，仅 TRASH 预览可试算天数；返回 `{jobId:UUID}`。沿用 `JobService.enqueue(String,Map<String,Object>): UUID` 与 `JobHandler.run(Job): Map<String,Object>`。
+**Interfaces:** `TrashPurgeService.purge(UUID id, Instant trashedAt, UUID actorId): void` 供手动调用；过期任务用 `expire` 传当前任务并逐树复核执行资格。`StoragePolicyService.get(): Policy`、`snapshot(): Snapshot`、`put(SessionPrincipal me, Policy policy, String ifMatch): Snapshot`，`Policy(int retentionDays, boolean trashEnabled, boolean gcEnabled)`，对应 `GET/PUT /admin/storage/policy`。`POST /admin/storage/maintenance` 接收 `{type:'TRASH'|'GC', dryRun?:boolean, retentionDays?:number}`，仅 TRASH 预览可试算天数；返回 `{jobId:UUID}`。沿用 `JobService.enqueue(String,Map<String,Object>): UUID` 与 `JobHandler.run(Job): Map<String,Object>`。
 
 - [x] 写 `staleTrashBatchIsRejected`：往返微秒级原值，恢复再回收后旧批次 `409`，成功 `204`。`expiryRechecksEachTree` 用注入 `Clock` 验证 `30d−1µs` 不删、`30d` 到期、策略临时延长、独立子项未到期、恢复竞争、OPEN、终态外键、混合属主、绑定媒体库根和备份保护。`assertThat(orphanRoots).isEmpty()`，实删后物理块仍在。`policyIsPreviewFirst` 断言 0/3651 拒绝、1/3650 接受、缺省预览、关闭开关阻止已入队实删。
 - [x] 跑 `be TrashPurgeIntegrationTest,StoragePolicyIntegrationTest`，确认尚无清除和试算接口。
-- [x] V13 增加回收时间及上传目标状态索引。`DELETE /nodes/{id}/permanent?trashedAt=…` 只接受已回收的对应批次，检查交互式 owner/ADMIN；锁内重读整树和占用，冲突时手动 `409`、后台跳过并计原因。每树独立事务，先清理指向树内目录的终态会话，再按叶到根删除并让外键级联，保留审计；不得调用物理删除。
+- [x] V13 增加回收时间及上传目标状态索引。`DELETE /nodes/{id}/permanent?trashedAt=…` 只接受已回收的对应批次，检查交互式 owner/ADMIN；锁内重读整树和占用，冲突时手动 `409`、后台跳过并计原因。每树独立事务，先处理指向树内目录的终态会话：已移出且原节点与原版本仍在的完成回执重绑到现父目录，其余清除。再按叶到根删除并让外键级联，保留审计；不得调用物理删除。
 - [x] `TimeConfig` 提供可替换的 `Clock.systemUTC()`。`app_settings` 的 `storage.policy` 默认 `(30,false,false)`；校验 `1..3650`。管理员缩短前可预览新到期数。每天 UTC 调度 `trash.expire`，遵守 `pnas.jobs.scheduler-enabled`，去重排队；`dryRun` 缺省 true，实删必须显式启用对应开关，执行及重试每树复核当时策略和批次。仅管理员交互会话可操作维护任务，记录策略和汇总（计数字段见 T7.2）；T7.2 注册前不接受 GC 实删或投递未注册任务。
 - [x] 跑 `be TrashPurgeIntegrationTest,StoragePolicyIntegrationTest,SchemaMigrationTest,NodesApiIntegrationTest,JobQueueTest`，检查升级无自动实删、预览零删除、重试不重复计数。
 - [x] `save 'feat(storage): 按删除批次清除并预览回收站保留策略'`
@@ -273,7 +273,7 @@ Test=($W/files-location.test.mjs $W/sharing.test.mjs)
 
 - [x] 仿 `auth-session.test.mjs` 经 Vite `ssrLoadModule` 加载实际模块，写 `emptyHomeAndLateNavigation`：`assert.equal(task.parentId, home.id)`，换目录后目标不变；迟到响应不覆盖新页，失权清空，虚拟根不能写。`aclConflictNeedsReload` 断言 `If-Match` 原样发送、`412` 不自动覆盖、非预设权限原样往返。
 - [x] 跑 `(cd frontend && node --test test/files-location.test.mjs test/sharing.test.mjs)`，确认新导航和条件保存缺失。
-- [x] `useFileLocation.ts` 保存私人真实根、共享根和当前路径，以请求序号丢弃迟到响应。`FilesView` 提供「我的文件 / 共享给我 / 回收站」，共享根返回虚拟入口，展示来源、写入归属和服务端能力；`ChunkUploader` 保留入队时固定 `parentId` 的行为，仅在虚拟入口或真实 ID 尚未就绪时阻止入队，权限失效不悄悄改投本人空间。
+- [x] `useFileLocation.ts` 保存私人真实根、共享根和当前路径，以请求序号丢弃迟到响应。`FilesView` 提供「我的文件 / 共享给我 / 回收站」，共享根返回虚拟入口，展示来源、写入归属和服务端能力；`ChunkUploader` 保留入队时固定 `parentId` 的行为，仅在虚拟入口或真实 ID 尚未就绪时阻止入队，权限失效不悄悄改投本人空间。按用户、目标目录、文件元信息和逐块清单摘要匹配续传记录。同一上传器内，任务重叠时相同指纹只提交一次，完成后允许主动再上传。
 - [x] `ShareDialog` 仅查节点的 `share-targets`，提供 `r/rw/rwd/-`、默认继承和撤销；重载冲突时保留本地修改供比对，区分授权移除与历史所有权仍在。普通成员不请求全量管理列表。
 - [x] 跑 `fe`，确认 Node 测试、类型检查和构建通过。
 - [x] `save 'feat(web): 支持共享导航和条件授权并固定上传目标'`
@@ -302,7 +302,7 @@ Create=($F/api/storage.ts $F/components/{GroupAdminPanel,StorageAdminPanel}.vue)
 Modify=($F/components/SecurityAdminPanel.vue $F/api/security.ts $F/views/JobsView.vue)
 Test=($W/admin-workflows.test.mjs)
 ```
-**Interfaces:** `updateUser(id:string,patch:Partial<Pick<UserAdminDto,'displayName'|'role'>>): Promise<UserAdminDto>`；`GroupDto={id:string,name:string,members:{id:string,username:string}[]}`，`listGroups(): Promise<GroupDto[]>`、`saveGroup(name:string,id?:string): Promise<GroupDto>`、`setMembership(id:string,userId:string,add:boolean): Promise<GroupDto>`、`deleteGroup(id:string): Promise<void>`。`getPolicy(): Promise<Policy>`、`putPolicy(policy:Policy): Promise<Policy>`、`maintain(type:'TRASH'|'GC',dryRun?:boolean,retentionDays?:number): Promise<{jobId:string}>`，`Policy={retentionDays:number,trashEnabled:boolean,gcEnabled:boolean}`，结果读现有 `JobDto.result`。
+**Interfaces:** `updateUser(id:string,patch:Partial<Pick<UserAdminDto,'displayName'|'role'>>): Promise<UserAdminDto>`；`GroupDto={id:string,name:string,members:{id:string,username:string}[]}`，`listGroups(): Promise<GroupDto[]>`、`saveGroup(name:string,id?:string): Promise<GroupDto>`、`setMembership(id:string,userId:string,add:boolean): Promise<GroupDto>`、`deleteGroup(id:string): Promise<void>`。`getPolicy()` 和 `putPolicy(policy:Policy, etag:string)` 返回 `Promise<{policy:Policy,etag:string}>`，保存时使用强 ETag 条件写入。`maintain(type:'TRASH'|'GC',dryRun?:boolean,retentionDays?:number): Promise<{jobId:string}>`，`Policy={retentionDays:number,trashEnabled:boolean,gcEnabled:boolean}`，结果读现有 `JobDto.result`。
 
 - [x] 写 `adminOnlyAndPreviewFirst`：普通成员 `assert.equal(adminRequests.length,0)`，仅改名不提交角色；`assert.equal(body.dryRun,true)`，缩短前先显示试算数，两个开关不互相启用。覆盖删组影响、间接扩权 `409`、异步任务失败展示。
 - [x] 跑 `(cd frontend && node --test test/admin-workflows.test.mjs)`，确认缺少对应管理请求和预览流程。

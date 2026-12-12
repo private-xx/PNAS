@@ -108,7 +108,7 @@ GC 只处理本实例源数据目录。先预览候选数量和预计字节，�
 | `POST /nodes/{id}/move`、`POST /nodes/{id}/copy` | `destParentId`、可选 `name`，返回目标节点；移动保留 ID、复制生成新 ID。 |
 | `GET /nodes/{id}/versions/{no}/content`、`POST /nodes/{id}/versions/{no}/rollback` | 单段 Range 下载；回滚传 `expectedCurrentVersionNo`，返回新版本号及元数据。 |
 | `DELETE /nodes/{id}/permanent?trashedAt=…` | 原样回传服务端返回的删除时间，不在浏览器截断精度；不匹配返回 `409`，成功 `204`。不提供绕过回收站的直接删除。 |
-| `GET/PUT /admin/storage/policy`、`POST /admin/storage/maintenance` | 设置保留期及两个独立启用开关；指定 `TRASH` 或 `GC` 和 `dryRun`，缺省只预览，返回任务 ID；在任务中心查看结果。 |
+| `GET/PUT /admin/storage/policy`、`POST /admin/storage/maintenance` | 设置保留期及两个独立启用开关。策略 GET/PUT 返回强 `ETag`，PUT 必须携带原 `If-Match`，缺失或过期时返回 `412`，重载后重新核对。维护请求指定 `TRASH` 或 `GC` 和 `dryRun`，缺省只预览，返回任务 ID；在任务中心查看结果。 |
 
 在 [V10](../../../backend/pnas-server/src/main/resources/db/migration/V10__m5b_security_and_settings.sql) 之后增量迁移，不修改旧迁移，不创建共享副本表：
 

@@ -189,7 +189,7 @@ PNAS_BOOTSTRAP_ADMIN_PASSWORD= PNAS_REQUIRE_TLS=false \
 
 需要 JDK 21、Maven 离线依赖、本地 Docker Unix 套接字和已缓存的 `postgres:16-alpine`、Python 3.11+、`lsof`、`gzip`。从仓库根在干净环境执行 `bash scripts/restore-drill.sh`。演练自建带标记的容器、源库、目标库、回环端口、源目录和独立出站目标。脚本内部指定 `PNAS_DRILL_DB_CONTAINER`、`PNAS_DRILL_SRC_PORT`、`PNAS_DRILL_DST_PORT`，不再接受外部容器、端口、保留现场或报告路径覆盖。stdout 输出 JSON，需留档时自行写入**全新**报告，勿覆盖既有报告。`--restore-blobs` 是 §3.2 单独的人工还原模式，隔离验收入口不能透传此参数。
 
-2026-12-12 独立演练 **28/28**，5 块，RTO **25.284 秒**。还原后在未启动的临时库模拟开启两开关、旧候选、旧绑定和六个在途维护任务，核验处置后才停调度首启、排队预览。完整回归另见 [M6a 交付记录](m6a-delivery.md)。下表为 M4b **历史结果**，不是当前运行参数。
+2026-12-13 完整回归中的独立恢复演练 **33/33**，5 块全检，RTO **25.035 秒**，仅代表小样本。另验证未发布独有块不在快照内、旧 OPEN 首启前已失效且不能再提交，原 COMPLETE 回执仍可重放。还原后在未启动的临时库模拟开启两开关、旧候选、旧绑定和六个在途维护任务，核验处置后才停调度首启、排队预览。完整回归另见 [M6a 交付记录](m6a-delivery.md)。下表为 M4b **历史结果**，不是当前运行参数。
 
 ### 本机实测报告
 
