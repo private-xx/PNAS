@@ -16,7 +16,7 @@
 | M4b | NAS 出站备份、完整性巡检、站内告警与整机恢复 | ✅ 已交付，恢复演练通过，见 [恢复手册](docs/recovery-playbook.md) |
 | M5a | 影音媒体库、刮削、直放与 HLS、视频封面与扩展图片缩略图 | ✅ `m5a-streaming` 已交付。[设计](docs/superpowers/specs/2026-12-07-m5a-streaming-design.md) · [验收脚本](scripts/acceptance-m5a.sh) |
 | M5b | 安全加固与外网访问 | ✅ 已合并至 `main`（`a803a73`）。[网络与安全](docs/network-and-security.md) · [验收脚本](scripts/acceptance-m5b.sh) |
-| M6a | 目录共享、文件操作与安全回收 | T9 隔离验收已执行，待评审。[交付与复验](docs/m6a-delivery.md) · [进度](docs/progress.md) |
+| M6a | 目录共享、文件操作与安全回收 | 16 项任务已通过独立评审，尚未合并。[交付与复验](docs/m6a-delivery.md) · [进度](docs/progress.md) |
 | M6 整体验收 | 两周试运行与文档 | 尚未开始，按[需求分析 §1.3](docs/requirements-analysis.md) 的 SC-1 至 SC-6 验收。 |
 
 **已实现能力**包括服务端会话 + CSRF、RBAC(仅管理员建用户)与目录级 ACL(默认拒绝/显式 DENY 全链优先)、4 MiB 分块断点续传与 sha256 内容寻址去重、版本化写入(绝不静默覆盖)、回收站恢复、EXIF/MP4 元数据入库、异步缩略图(256/512)、时间线(本地日期分组 + 月桶)、日期相册、图片查看器、直放视频(Range)、任务中心(重试/取消/重建媒体索引)、只追加审计日志与管理员审计页 `/admin/audit`(支持按动作筛选和翻页)。

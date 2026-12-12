@@ -1,6 +1,6 @@
 # M6a 设计：目录共享、文件操作与安全回收
 
-> 2026-12-12 · 基线 `main@a803a73` · **设计已确认，按计划分阶段实施** · [实施计划](../plans/2026-12-12-m6a-core-workflows.md)
+> 2026-12-12 · 基线 `main@a803a73` · **已在功能分支实施，尚未合并** · [实施计划](../plans/2026-12-12-m6a-core-workflows.md)
 >
 > [需求与成功标准](../../requirements-analysis.md) · [架构设计 §5–6](../../architecture-design.md) · [M4b 备份](2026-12-04-m4b-outbound-backup-design.md) · [M5b 权限基线](2026-12-07-m5b-security-hardening-design.md)
 

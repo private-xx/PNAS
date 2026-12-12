@@ -314,23 +314,22 @@ Test=($W/admin-workflows.test.mjs)
 
 **Files:**
 ```bash
-Create=(scripts/acceptance-m6a.sh docs/m6a-delivery.md)
+Create=(scripts/{acceptance-m6a.sh,m6a_acceptance.py,m6a_isolation.py} docs/m6a-delivery.md)
 Modify=(scripts/restore-drill.sh README.md docs/{network-and-security,recovery-playbook,progress}.md)
 Test=(scripts/test-m6a-isolation.sh)
 ```
 **Interfaces:** `bash scripts/acceptance-m6a.sh` 自建临时环境，成功退出 `0`，用例失败 `1`，非隔离输入 `2`。不接受外部 BASE、库或数据目录。`--regression` 在脚本内部运行旧阶段及独立恢复演练；只输出脱敏计数、环境和断言结果。
 
-- [ ] 先写 `rejectExternalTargets`、`abortCleansOnlyOwnResources`：传外部地址、库配置、目录或缺失本轮标记时 `test "$rc" -eq 2`，无网络或删除动作；中断后 `test -f "$sentinel"` 且本轮临时进程已退出。跑 `bash scripts/test-m6a-isolation.sh`，确认尚无隔离入口。
-- [ ] 脚本参考 `restore-drill.sh`，新建 PostgreSQL 16 一次性容器、随机库、回环端口和 `mktemp` 数据/备份目录；净化继承配置，记录本轮资源 ID，清理前重验标记，禁止外部目标。仅在回环地址启动本轮构建的服务，验证实例身份后才写入。时钟边界只用测试时钟或本轮库内指定夹具，不修改系统时间、不增加生产快进接口。
-- [ ] 两名普通成员和一组走通授权、退出、上传、移动复制、历史下载与回滚、恢复、过期预览、显式实删、GC 复检。实际核对哈希、保留块、审计、巡检和人工海报；旧阶段 `scripts/acceptance-{m2,m3,m4,m5a}.sh` 逐个传本轮 BASE，`acceptance-m5b.sh` 用 `BASE_URL`。恢复演练给 `PNAS_DRILL_DB_CONTAINER` 指定本轮容器；目标库启动前停破坏性调度，关闭两开关并清理旧候选、遗留维护任务，确认恢复后先预览。
-- [ ] 从根执行以下命令，要求各套件零失败，ArchUnit、Agent 增量/校验/恢复、前端测试/类型/构建及隔离脚本全部成功。与基线后端 305、Agent 60、前端 1 项对照，记录真实增减和跳过原因，不把旧计数当本轮结果。
+- [x] 先写 `rejectExternalTargets`、`abortCleansOnlyOwnResources`：传外部地址、库配置、目录或缺失本轮标记时 `test "$rc" -eq 2`，无网络或删除动作；中断后 `test -f "$sentinel"` 且本轮临时进程已退出。跑 `bash scripts/test-m6a-isolation.sh`，确认尚无隔离入口。
+- [x] 脚本参考 `restore-drill.sh`，新建 PostgreSQL 16 一次性容器、随机库、回环端口和 `mktemp` 数据/备份目录；净化继承配置，记录本轮资源 ID，清理前重验标记，禁止外部目标。仅在回环地址启动本轮构建的服务，验证实例身份后才写入。时钟边界只用测试时钟或本轮库内指定夹具，不修改系统时间、不增加生产快进接口。
+- [x] 两名普通成员和一组走通授权、退出、上传、移动复制、历史下载与回滚、恢复、过期预览、显式实删、GC 复检。实际核对哈希、保留块、审计、巡检和人工海报；旧阶段 `scripts/acceptance-{m2,m3,m4,m5a}.sh` 逐个传本轮 BASE，`acceptance-m5b.sh` 用 `BASE_URL`。M4 仅使用本轮 Agent 包。恢复演练仅在同一进程内设置 `PNAS_DRILL_DB_CONTAINER` 为本轮容器 ID，拒绝外部传入；目标库启动前停破坏性调度，关闭两开关并清理旧候选、遗留维护任务，确认恢复后先预览。
+- [x] 从根执行以下命令。使用 `--package` 包装两套完整 Maven 构建，限制 Testcontainers 仅创建带本轮标记、绑定回环地址的临时数据库。要求各套件零失败，ArchUnit、Agent 增量/校验/恢复、前端测试/类型/构建及隔离脚本全部成功。与基线后端 305、Agent 60、前端 1 项对照，记录真实增减和跳过原因，不把旧计数当本轮结果。
 
 ```bash
 bash scripts/test-m6a-isolation.sh &&
-(cd backend && mvn -B -o -s ../.tools/maven-settings.xml -Dpnas.stream.ffmpeg-bin="$(command -v ffmpeg)" package) &&
-(cd agent && mvn -B -o -s ../.tools/maven-settings.xml package) &&
+bash scripts/test-m6a-isolation.sh --package &&
 fe && bash scripts/acceptance-m6a.sh --regression
 ```
 
-- [ ] 在交付文档按设计 §6 逐项记录提交、环境、命令、测试数、失败原因及复验结果，补桌面/手机结果；同步 README、权限和恢复手册、进度。发布前要求数据库与源数据快照；异常先停清理、保留候选和审计，已实删只能从独立备份恢复。未通过的项目不得标为完成。
-- [ ] `save 'test(m6a): 交付隔离验收、全量回归与恢复操作说明'`；核对分支差异，提交审阅，不自行合并或推送。
+- [x] 在交付文档按设计 §6 逐项记录提交、环境、命令、测试数、失败原因及复验结果，补桌面/手机结果；同步 README、权限和恢复手册、进度。发布前要求数据库与源数据快照；异常先停清理、保留候选和审计，已实删只能从独立备份恢复。未通过的项目不得标为完成。
+- [x] `save 'test(m6a): 交付隔离验收、全量回归与恢复操作说明'`；核对分支差异，提交审阅，不自行合并或推送。
