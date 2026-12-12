@@ -13,7 +13,7 @@ public record RangeSpec(long start, long length, boolean ranged) {
         }
         if (!header.startsWith("bytes=")) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST,
-                "仅支持 bytes 单位的 Range: " + header);
+                "仅支持 bytes 单位的 Range");
         }
         String spec = header.substring("bytes=".length()).trim();
         if (spec.contains(",")) {
@@ -55,7 +55,7 @@ public record RangeSpec(long start, long length, boolean ranged) {
             return new RangeSpec(start, end - start + 1, true);
         } catch (NumberFormatException e) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST,
-                "Range 数字不合法: " + header);
+                "Range 数字不合法");
         }
     }
 

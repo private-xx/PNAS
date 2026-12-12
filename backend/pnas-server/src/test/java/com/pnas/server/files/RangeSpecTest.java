@@ -9,6 +9,23 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class RangeSpecTest {
 
     @Test
+    void emptyFileOnlyAllowsFullDownload() {
+        assertThat(RangeSpec.parse(null, 0)).isEqualTo(new RangeSpec(0, 0, false));
+        for (String header : new String[]{"bytes=0-", "bytes=0-0", "bytes=-1"}) {
+            assertThatThrownBy(() -> RangeSpec.parse(header, 0))
+                .isInstanceOfSatisfying(BusinessException.class, e -> assertThat(e.status().value()).isEqualTo(416));
+        }
+    }
+
+    @Test
+    void invalidRangeDoesNotEchoRequestData() {
+        for (String header : new String[]{"private=0-1", "bytes=private"}) {
+            assertThatThrownBy(() -> RangeSpec.parse(header, 1))
+                .isInstanceOf(BusinessException.class).hasMessageNotContaining("private");
+        }
+    }
+
+    @Test
     void noHeaderMeansWholeFile() {
         var spec = RangeSpec.parse(null, 1000);
         assertThat(spec.ranged()).isFalse();

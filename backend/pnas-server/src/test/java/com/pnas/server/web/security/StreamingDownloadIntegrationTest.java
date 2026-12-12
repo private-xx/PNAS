@@ -1,13 +1,17 @@
 package com.pnas.server.web.security;
 
 import com.pnas.server.AbstractIntegrationTest;
+import com.pnas.server.auth.SessionPrincipal;
+import com.pnas.server.blobstore.BlobStore;
 import com.pnas.server.blobstore.Sha256;
 import com.pnas.server.files.FileVersionRepository;
 import com.pnas.server.files.FilesService;
+import com.pnas.server.files.NodesController;
 import com.pnas.server.files.UploadService;
 import com.pnas.server.iam.UserRepository;
 import com.pnas.server.iam.UserService;
 import com.pnas.server.media.MediaIngestService;
+import com.zaxxer.hikari.HikariDataSource;
 import jakarta.servlet.DispatcherType;
 import jakarta.servlet.Filter;
 import jakarta.servlet.ServletException;
@@ -15,13 +19,17 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.test.mock.mockito.SpyBean;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.core.Ordered;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -33,10 +41,14 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.*;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class StreamingDownloadIntegrationTest extends AbstractIntegrationTest {
@@ -45,9 +57,72 @@ class StreamingDownloadIntegrationTest extends AbstractIntegrationTest {
     @Autowired UserService userService;
     @Autowired FilesService files;
     @Autowired UploadService uploads;
-    @Autowired FileVersionRepository versions;
+    @SpyBean FileVersionRepository versions;
+    @SpyBean BlobStore blobs;
+    @Autowired NodesController controller;
+    @Autowired HikariDataSource dataSource;
     @Autowired MediaIngestService media;
     @Autowired AsyncDispatchProbe asyncProbe;
+
+    @Test
+    void slowDownloadPinsOneVersionAndReleasesConnectionBeforeWriting() throws Exception {
+        var owner = users.findByUsername("admin").orElseThrow();
+        var me = new SessionPrincipal(owner.getId(), owner.getUsername(), owner.getRole(), UUID.randomUUID());
+        UUID home = files.ensureUserHome(owner).getId();
+        String name = "slow-" + UUID.randomUUID();
+        byte[] data = {1, 2, 3, 4};
+        UUID first = uploads.start(owner, home, name, data.length);
+        uploads.acceptChunk(owner.getId(), first, 0, new ByteArrayInputStream(data), Sha256.hex(data));
+        UUID file = uploads.complete(owner.getId(), first).nodeId();
+        UUID pending = uploads.start(owner, home, name, 0);
+        var opening = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        // 选版已完成，但尚未读出任何字节；在此期间将当前版本替换成空文件。
+        doAnswer(invocation -> {
+            opening.countDown();
+            assertThat(resume.await(10, TimeUnit.SECONDS)).isTrue();
+            return invocation.callRealMethod();
+        }).when(blobs).open(Sha256.hex(data));
+        var output = new ByteArrayOutputStream();
+        clearInvocations(versions);
+        try (var pool = Executors.newSingleThreadExecutor()) {
+            var slow = pool.submit(() -> {
+                var response = controller.content(me, file, "bytes=1-");
+                response.getBody().writeTo(output);
+                return response.getHeaders();
+            });
+            try {
+                assertThat(opening.await(10, TimeUnit.SECONDS)).isTrue();
+                assertThat(dataSource.getHikariPoolMXBean().getActiveConnections()).isZero();
+                verify(versions, times(1)).findTopByNodeIdOrderByVersionNoDesc(file);
+                assertThat(uploads.complete(owner.getId(), pending).versionNo()).isEqualTo(2);
+            } finally {
+                resume.countDown();
+            }
+            var headers = slow.get(10, TimeUnit.SECONDS);
+            assertThat(headers.getFirst("Content-Range")).isEqualTo("bytes 1-3/4");
+            assertThat(headers.getContentLength()).isEqualTo(3);
+            assertThat(output.toByteArray()).containsExactly(2, 3, 4);
+        }
+    }
+
+    @Test
+    void cancelledDownloadOnlyOpensOnReadAndClosesOnWriteFailure() throws Exception {
+        var owner = users.findByUsername("admin").orElseThrow();
+        var me = new SessionPrincipal(owner.getId(), owner.getUsername(), owner.getRole(), UUID.randomUUID());
+        byte[] data = {8, 9};
+        UUID file = upload(".bin", data).nodeId();
+        String hash = Sha256.hex(data);
+        InputStream input = spy(new ByteArrayInputStream(data));
+        doReturn(input).when(blobs).open(hash);
+        var response = controller.content(me, file, null);
+        verify(blobs, never()).open(hash);
+        var disconnected = new OutputStream() {
+            @Override public void write(int b) throws IOException { throw new IOException("下载中断"); }
+        };
+        assertThatThrownBy(() -> response.getBody().writeTo(disconnected)).isInstanceOf(IOException.class);
+        verify(input).close();
+    }
 
     @Test
     void zeroByteFileFullDownloadIsEmptyButOk() throws Exception {
@@ -75,6 +150,7 @@ class StreamingDownloadIntegrationTest extends AbstractIntegrationTest {
         var version = versions.findByNodeIdAndVersionNo(uploadedVideo.nodeId(), uploadedVideo.versionNo()).orElseThrow();
         UUID assetId = media.ingest(uploadedVideo.nodeId(), version.getId()).orElseThrow().assetId();
         var downloads = List.of(new Download("/api/v1/nodes/" + fileId + "/content", file),
+            new Download("/api/v1/nodes/" + fileId + "/versions/1/content", file),
             new Download("/api/v1/media/assets/" + assetId + "/content", video));
 
         String member = "stream-" + UUID.randomUUID().toString().substring(0, 8);

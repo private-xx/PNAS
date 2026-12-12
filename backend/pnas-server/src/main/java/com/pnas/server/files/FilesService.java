@@ -20,7 +20,6 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.UncheckedIOException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -71,7 +70,12 @@ public class FilesService {
                           Set<String> capabilities) {}
 
     public record VersionDto(int versionNo, long sizeBytes, String mimeType,
-                             String manifestSha256, Instant createdAt) {}
+                             String manifestSha256, Instant createdAt) {
+        static VersionDto from(FileVersion version) {
+            return new VersionDto(version.getVersionNo(), version.getSizeBytes(), version.getMimeType(),
+                version.getManifestSha256(), version.getCreatedAt());
+        }
+    }
 
     public record ContentStream(InputStream stream, long totalSize, long start, long length) {}
 
@@ -117,12 +121,8 @@ public class FilesService {
 
     @Transactional(readOnly = true)
     public List<VersionDto> listVersions(SessionPrincipal me, UUID nodeId) {
-        Node node = requireFile(nodeId);
-        require(node, me, 'r');
-        return versions.findAllByNodeIdOrderByVersionNoDesc(nodeId).stream()
-            .map(v -> new VersionDto(v.getVersionNo(), v.getSizeBytes(), v.getMimeType(),
-                v.getManifestSha256(), v.getCreatedAt()))
-            .toList();
+        access.require(me, nodeId, "HISTORY");
+        return versions.findAllByNodeIdOrderByVersionNoDesc(nodeId).stream().map(VersionDto::from).toList();
     }
 
     // ---------------------------------------------------------------- 变更
@@ -197,61 +197,53 @@ public class FilesService {
      */
     @Transactional(readOnly = true)
     public ContentStream content(SessionPrincipal me, UUID nodeId, long start, long length) {
-        Node node = requireFile(nodeId);
-        require(node, me, 'r');
-        FileVersion version = versions.findTopByNodeIdOrderByVersionNoDesc(nodeId)
-            .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND,
-                HttpStatus.NOT_FOUND, "文件没有可用版本"));
+        FileVersion version = currentVersion(me, nodeId);
         long total = version.getSizeBytes();
         if (start < 0 || start > total) {
             throw new BusinessException(ErrorCode.BAD_REQUEST,
                 HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE, "Range 起点越界: " + start);
         }
         long len = Math.min(length, total - start);
-        List<VersionChunk> all = chunks.findAllByVersionIdOrderBySeqAsc(version.getId());
-        int chunkSize = all.isEmpty() ? 1 : (int) all.get(0).getSizeBytes();
-        int firstSeq = chunkSize <= 0 ? 0 : (int) (start / chunkSize);
-        long skipInFirst = chunkSize <= 0 ? 0 : start % chunkSize;
-        // 只打开区间覆盖到的分块(避免大文件 Range 请求打开全部块,读完放大与 FD 耗尽)
-        int lastSeq = firstSeq;
-        if (len > 0 && chunkSize > 0) {
-            lastSeq = (int) ((start + len - 1) / chunkSize);
-        }
-
-        List<InputStream> parts = new ArrayList<>();
-        for (int i = firstSeq; i <= lastSeq && i < all.size(); i++) {
-            VersionChunk c = all.get(i);
-            try {
-                parts.add(blobs.open(c.getBlobHash()));
-            } catch (IOException e) {
-                throw new UncheckedIOException("读取分块失败: " + c.getBlobHash(), e);
-            }
-        }
-        InputStream joined = Streams.concat(parts);
-        try {
-            long toSkip = skipInFirst;
-            while (toSkip > 0) {
-                long skipped = joined.skip(toSkip);
-                if (skipped <= 0) {
-                    break;
-                }
-                toSkip -= skipped;
-            }
-        } catch (IOException e) {
-            throw new UncheckedIOException("定位读取起点失败", e);
-        }
-        return new ContentStream(Streams.limit(joined, len), total, start, len);
+        return new ContentStream(openRange(version.getId(), start, len), total, start, len);
     }
 
     /** 媒体 job 等内部受信调用:按版本打开完整内容流(不校验 ACL,不暴露给 HTTP 层)。 */
     public InputStream openVersion(UUID versionId) {
-        // 惰性开流(R19):EXIF/mvhd 只读文件头,不应为 2GB 视频同时打开数百个分块 FD
+        return openParts(versionId, 0, Long.MAX_VALUE);
+    }
+
+    /** 调用方已完成授权并固定版本；这里只加载块清单，实际 I/O 留到响应写出时。 */
+    InputStream openRange(UUID versionId, long start, long length) {
+        if (length == 0) return InputStream.nullInputStream();
+        return Streams.limit(openParts(versionId, start, length), length);
+    }
+
+    private InputStream openParts(UUID versionId, long start, long length) {
         List<Streams.Opener> parts = new ArrayList<>();
         for (VersionChunk c : chunks.findAllByVersionIdOrderBySeqAsc(versionId)) {
-            String blobHash = c.getBlobHash();
-            parts.add(() -> blobs.open(blobHash));
+            if (start >= c.getSizeBytes()) {
+                start -= c.getSizeBytes();
+                continue;
+            }
+            String hash = c.getBlobHash();
+            long offset = start;
+            parts.add(() -> openPart(hash, offset));
+            length -= c.getSizeBytes() - start;
+            if (length <= 0) break;
+            start = 0;
         }
         return Streams.lazyConcat(parts);
+    }
+
+    private InputStream openPart(String hash, long offset) throws IOException {
+        InputStream part = blobs.open(hash);
+        try {
+            part.skipNBytes(offset);
+            return part;
+        } catch (IOException | RuntimeException e) {
+            part.close();
+            throw e;
+        }
     }
 
     // ---------------------------------------------------------------- 内部
@@ -259,10 +251,15 @@ public class FilesService {
     /** 当前版本大小(用于 Range 计算)。 */
     @Transactional(readOnly = true)
     public long sizeOf(SessionPrincipal me, UUID nodeId) {
-        Node node = requireFile(nodeId);
-        require(node, me, 'r');
+        return currentVersion(me, nodeId).getSizeBytes();
+    }
+
+    FileVersion currentVersion(SessionPrincipal me, UUID nodeId) {
+        Node node = access.require(me, nodeId, "READ");
+        if (node.getKind() != Node.Kind.FILE) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "目标不是文件");
+        }
         return versions.findTopByNodeIdOrderByVersionNoDesc(nodeId)
-            .map(FileVersion::getSizeBytes)
             .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND,
                 HttpStatus.NOT_FOUND, "文件没有可用版本"));
     }
@@ -286,20 +283,12 @@ public class FilesService {
         return nodes.findById(nodeId).orElseThrow(() -> nodeNotFound(nodeId));
     }
 
-    private Node requireNodeForUpdate(UUID nodeId) {
+    Node requireNodeForUpdate(UUID nodeId) {
         return nodes.findByIdForUpdate(nodeId).orElseThrow(() -> nodeNotFound(nodeId));
     }
 
     private BusinessException nodeNotFound(UUID nodeId) {
         return new BusinessException(ErrorCode.NOT_FOUND, HttpStatus.NOT_FOUND, "节点不存在: " + nodeId);
-    }
-
-    private Node requireFile(UUID nodeId) {
-        Node node = requireNode(nodeId);
-        if (node.getKind() != Node.Kind.FILE) {
-            throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "目标不是文件");
-        }
-        return node;
     }
 
     private void require(Node node, SessionPrincipal me, char perm) {

@@ -24,8 +24,10 @@ public class NodesController {
     private final FilesService files;
     private final ShareService shares;
     private final TreeTransferService transfers;
+    private final VersionService versions;
 
-    public NodesController(FilesService files, ShareService shares, TreeTransferService transfers) {
+    public NodesController(FilesService files, ShareService shares, TreeTransferService transfers, VersionService versions) {
+        this.versions = versions;
         this.transfers = transfers;
         this.shares = shares;
         this.files = files;
@@ -35,6 +37,7 @@ public class NodesController {
     public record Transfer(UUID destParentId, String name) {}
     public record Rename(String name) {}
     public record Home(UUID id) {}
+    public record Rollback(int expectedCurrentVersionNo) {}
 
     @GetMapping("/home")
     public Home home(@AuthenticationPrincipal SessionPrincipal me) {
@@ -105,26 +108,40 @@ public class NodesController {
         return files.listVersions(me, id);
     }
 
-    /** 下载(支持单段 Range:bytes=start-end / bytes=start-)。 */
+    @PostMapping("/{id}/versions/{no}/rollback")
+    public FilesService.VersionDto rollback(@AuthenticationPrincipal SessionPrincipal me,
+                                            @PathVariable UUID id, @PathVariable int no, @RequestBody Rollback req) {
+        return versions.rollback(me, id, no, req.expectedCurrentVersionNo());
+    }
+
+    @GetMapping("/{id}/versions/{no}/content")
+    public ResponseEntity<StreamingResponseBody> versionContent(
+            @AuthenticationPrincipal SessionPrincipal me, @PathVariable UUID id, @PathVariable int no,
+            @RequestHeader(value = HttpHeaders.RANGE, required = false) String range) {
+        return response(versions.download(me, id, no, range));
+    }
+
     @GetMapping("/{id}/content")
     public ResponseEntity<StreamingResponseBody> content(
             @AuthenticationPrincipal SessionPrincipal me,
             @PathVariable UUID id,
             @RequestHeader(value = HttpHeaders.RANGE, required = false) String range) {
 
-        long total = files.sizeOf(me, id);
-        RangeSpec spec = RangeSpec.parse(range, total);
-        var cs = files.content(me, id, spec.start(), spec.length());
+        return response(versions.download(me, id, null, range));
+    }
+
+    private ResponseEntity<StreamingResponseBody> response(VersionService.Download download) {
+        var spec = download.range();
         var builder = ResponseEntity.status(spec.ranged() ? HttpStatus.PARTIAL_CONTENT : HttpStatus.OK)
-            .header(HttpHeaders.CONTENT_LENGTH, String.valueOf(cs.length()))
+            .contentLength(spec.length())
             .header(HttpHeaders.ACCEPT_RANGES, "bytes")
             .contentType(MediaType.APPLICATION_OCTET_STREAM);
         if (spec.ranged()) {
             builder.header(HttpHeaders.CONTENT_RANGE,
-                "bytes " + spec.start() + "-" + (spec.start() + cs.length() - 1) + "/" + total);
+                "bytes " + spec.start() + "-" + (spec.start() + spec.length() - 1) + "/" + download.totalSize());
         }
         StreamingResponseBody body = out -> {
-            try (InputStream in = cs.stream()) {
+            try (InputStream in = download.stream()) {
                 in.transferTo(out);
             }
         };
