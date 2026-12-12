@@ -1,20 +1,23 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { errorMessage } from '@/api/http'
 import {
-  createUser, getWebhookSettings, listUsers, revokeUserSessions, testWebhookSettings, updateUserStatus,
+  createUser, getWebhookSettings, listUsers, revokeUserSessions, testWebhookSettings, updateUser, updateUserStatus,
   updateWebhookSettings, type UserAdminDto, type WebhookConfigDto, type WebhookLevel, type WebhookTestResultDto,
 } from '@/api/security'
 import { useSessionStore } from '@/stores/session'
+import { memberPatch } from './adminWorkflows'
 
+const GroupAdminPanel = defineAsyncComponent(() => import('./GroupAdminPanel.vue'))
+const StorageAdminPanel = defineAsyncComponent(() => import('./StorageAdminPanel.vue'))
 const session = useSessionStore()
 const router = useRouter()
 
 const users = ref<UserAdminDto[]>([])
 const usersLoading = ref(false)
-const userAction = ref<{ id: string; kind: 'status' | 'revoke' } | null>(null)
+const userAction = ref<{ id: string; kind: 'status' | 'revoke' | 'edit' } | null>(null)
 const memberDialogOpen = ref(false)
 const memberForm = ref({ username: '', displayName: '', password: '' })
 const creatingMember = ref(false)
@@ -92,6 +95,41 @@ async function confirmUserAction(message: string, title: string, buttonText: str
     }).then(canManage, () => false)
   } finally {
     confirming = false
+  }
+}
+
+const editing = ref<UserAdminDto>()
+const editName = ref('')
+const editRole = ref<UserAdminDto['role']>('MEMBER')
+const patch = computed(() => editing.value && memberPatch(editing.value, editName.value, editRole.value, session.username))
+
+function editUser(row: UserAdminDto) {
+  editing.value = row
+  editName.value = row.displayName
+  editRole.value = row.role
+}
+
+async function saveUser() {
+  const row = editing.value
+  const changes = patch.value
+  if (!row || !changes || usersBusy.value || !canManage()) return
+  userAction.value = { id: row.id, kind: 'edit' }
+  try {
+    if (changes.role && !await confirmUserAction(
+      `将「${row.username}」改为${changes.role === 'ADMIN' ? '管理员' : '普通成员'}，会吊销其会话、设备令牌和播放票据。该用户需重新登录并重新绑定设备。`,
+      '变更角色', '确认变更',
+    )) return
+    if (!canManage()) return
+    const updated = await updateUser(row.id, changes)
+    if (!canManage()) return
+    Object.assign(row, updated)
+    if (row.username === session.username) session.displayName = updated.displayName
+    editing.value = undefined
+    ElMessage.success('已更新账号')
+  } catch (e) {
+    if (canManage()) ElMessage.error(errorMessage(e, '更新账号失败'))
+  } finally {
+    userAction.value = null
   }
 }
 
@@ -232,7 +270,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="security-admin">
+  <div v-if="session.isAdmin" class="security-admin">
     <el-card shadow="never">
       <template #header>
         <div class="card-header">
@@ -246,42 +284,57 @@ onUnmounted(() => {
         </div>
       </template>
 
-      <el-table v-loading="usersLoading" :data="users" row-key="id" size="small" empty-text="暂无用户">
-        <el-table-column prop="username" label="用户名" min-width="125" show-overflow-tooltip />
-        <el-table-column prop="displayName" label="显示名" min-width="125" show-overflow-tooltip />
-        <el-table-column label="角色" width="90">
-          <template #default="{ row }">{{ row.role === 'ADMIN' ? '管理员' : '成员' }}</template>
-        </el-table-column>
-        <el-table-column label="状态" width="95">
-          <template #default="{ row }">
-            <el-tag v-if="row.status === 'ACTIVE'" type="success" size="small">启用</el-tag>
-            <el-tag v-else type="info" size="small">已禁用</el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column label="创建时间" width="165">
-          <template #default="{ row }">{{ new Date(row.createdAt).toLocaleString() }}</template>
-        </el-table-column>
-        <el-table-column prop="activeSessionCount" label="活跃会话数" width="100" align="right" />
-        <el-table-column label="操作" width="155">
-          <template #default="{ row }">
+      <div v-loading="usersLoading">
+        <p v-if="!users.length && !usersLoading">暂无用户</p>
+        <div v-for="row in users" :key="row.id" class="account">
+          <div>
+            <strong>{{ row.displayName }}</strong> · {{ row.username }}
+            <el-tag size="small" :type="row.status === 'ACTIVE' ? 'success' : 'info'">
+              {{ row.role === 'ADMIN' ? '管理员' : '成员' }} · {{ row.status === 'ACTIVE' ? '启用' : '已禁用' }}
+            </el-tag>
+            <div class="hint">活跃会话 {{ row.activeSessionCount }} · 创建于 {{ new Date(row.createdAt).toLocaleString() }}</div>
+          </div>
+          <div class="actions">
+            <el-button :disabled="usersBusy" @click="editUser(row)">编辑</el-button>
             <el-button
-              link
-              :type="row.status === 'ACTIVE' ? 'danger' : 'primary'"
+              plain :type="row.status === 'ACTIVE' ? 'danger' : 'primary'"
               :disabled="usersBusy || (row.status === 'ACTIVE' && row.username === session.username)"
               :loading="userAction?.id === row.id && userAction?.kind === 'status'"
               @click="toggleStatus(row)"
             >{{ row.status === 'ACTIVE' ? '禁用' : '启用' }}</el-button>
             <el-button
-              link
-              type="danger"
-              :disabled="usersBusy"
+              plain type="danger" :disabled="usersBusy"
               :loading="userAction?.id === row.id && userAction?.kind === 'revoke'"
               @click="forceSignOut(row)"
             >强制下线</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
+          </div>
+        </div>
+      </div>
     </el-card>
+
+    <el-dialog
+      :model-value="!!editing" title="编辑账号" width="min(460px, 94vw)"
+      :close-on-click-modal="false" :close-on-press-escape="!usersBusy" :show-close="!usersBusy"
+      @close="editing = undefined"
+    >
+      <el-form v-if="editing" label-position="top" :disabled="usersBusy" @submit.prevent="saveUser">
+        <p>登录名：{{ editing.username }}</p>
+        <el-form-item label="显示名" required><el-input v-model="editName" /></el-form-item>
+        <el-form-item label="角色">
+          <el-radio-group v-model="editRole" :disabled="editing.username === session.username">
+            <el-radio value="MEMBER">普通成员</el-radio>
+            <el-radio value="ADMIN">管理员</el-radio>
+          </el-radio-group>
+        </el-form-item>
+        <div class="actions">
+          <el-button @click="editing = undefined">取消</el-button>
+          <el-button type="primary" native-type="submit" :disabled="!patch" :loading="usersBusy">保存账号</el-button>
+        </div>
+      </el-form>
+    </el-dialog>
+
+    <GroupAdminPanel :users="users" :can-manage="canManage" :confirm="confirmUserAction" />
+    <StorageAdminPanel :can-manage="canManage" :confirm="confirmUserAction" />
 
     <el-card v-loading="webhookLoading" shadow="never">
       <template #header><strong>外部通知 Webhook</strong></template>
@@ -385,11 +438,19 @@ onUnmounted(() => {
 <style scoped>
 .security-admin {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1rem;
 }
 .security-admin > .el-card {
   min-width: 0;
 }
+.account {
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+  padding: 0.75rem 0;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+.account,
 .card-header,
 .actions {
   display: flex;

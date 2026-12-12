@@ -95,3 +95,35 @@ export async function updateWebhookSettings(input: UpdateWebhookInput): Promise<
 export async function testWebhookSettings(): Promise<WebhookTestResultDto> {
   return (await http.post<WebhookTestResultDto>('/admin/settings/webhook/test')).data
 }
+
+export type UserPatch = Partial<Pick<UserAdminDto, 'displayName' | 'role'>>
+
+export async function updateUser(id: string, patch: UserPatch): Promise<UserAdminDto> {
+  return (await http.patch<UserAdminDto>(`/users/${id}`, patch)).data
+}
+
+export interface GroupDto {
+  id: string
+  name: string
+  members: { id: string; username: string }[]
+}
+
+export async function listGroups(): Promise<GroupDto[]> {
+  return (await http.get<GroupDto[]>('/groups')).data
+}
+
+export async function saveGroup(name: string, id?: string): Promise<GroupDto> {
+  return id
+    ? (await http.patch<GroupDto>(`/groups/${id}`, { name })).data
+    : (await http.post<GroupDto>('/groups', { name })).data
+}
+
+export async function setMembership(id: string, userId: string, add: boolean): Promise<GroupDto> {
+  return add
+    ? (await http.post<GroupDto>(`/groups/${id}/members`, { userId })).data
+    : (await http.delete<GroupDto>(`/groups/${id}/members/${userId}`)).data
+}
+
+export async function deleteGroup(id: string): Promise<void> {
+  await http.delete(`/groups/${id}`)
+}
