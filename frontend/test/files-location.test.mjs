@@ -229,18 +229,21 @@ test('刷新重新取得共享根的写入能力，失败时不沿用旧授权',
 
 test('并发创建会话不得覆盖其他任务的续传记录，刷新后探测仍绑定原会话', async () => {
   const first = new File([], '一'), second = new File([], '二')
-  const starts = []
+  const starts = [], probes = []
   http.defaults.adapter = async ({ url, data }) => {
     if (url === '/uploads') {
       const { filename } = JSON.parse(data)
       starts.push(filename)
       return { data: { uploadId: filename } }
     }
+    probes.push(url)
     throw failure(409, 'conflict')
   }
   await useUploader(() => 'album', () => {}).enqueue([first, second])
   await useUploader(() => 'album', () => {}).enqueue([first, second])
-  assert.deepEqual(starts, ['一', '二'])
+  // 两个清单摘要可按任意次序算完，但不能重建会话或漏探测其中一个结果。
+  assert.deepEqual(starts.sort(), ['一', '二'])
+  assert.deepEqual(probes.sort(), ['/uploads/一/complete', '/uploads/一/complete', '/uploads/二/complete', '/uploads/二/complete'])
 })
 
 for (const phase of ['开始', '分块']) {
