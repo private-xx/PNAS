@@ -2,6 +2,7 @@ import { ref, watch, type Ref, type WatchSource } from 'vue'
 import * as uploadsApi from '@/api/uploads'
 import { errorMessage } from '@/api/http'
 import { uuid } from '@/api/sha256'
+import { useSessionStore } from '@/stores/session'
 
 export type UploadStatus = 'pending' | 'uploading' | 'done' | 'error' | 'cancelled'
 
@@ -14,8 +15,9 @@ export interface UploadTask {
   parentId: string
   /** 入队时的视图代次，仅用于隔离页面回调，不参与续传或重试寻址。 */
   viewGeneration: number
-  /** 目标目录 + 文件元信息:续传记录键与并发去重键 */
-  fingerprint: string
+  username: string
+  /** 仅在逐块计算清单后才可用于续传。 */
+  fingerprint?: string
   uploadId?: string
   message?: string
 }
@@ -26,16 +28,30 @@ const CHUNK_RETRIES = 3
 
 interface ResumeEntry {
   uploadId: string
-  sent: number[]
+  next: number
 }
 
-function fingerprint(file: File, parentId: string): string {
-  return `${parentId}:${file.name}:${file.size}:${file.lastModified}`
+function chunk(file: File, seq: number): Blob {
+  const start = seq * uploadsApi.CHUNK_SIZE
+  return file.slice(start, start + uploadsApi.CHUNK_SIZE)
+}
+
+// 先逐块计算清单，避免同名任务在确认内容相同前共享会话（包括提交回执丢失的情况）。
+async function fingerprint(task: UploadTask, total: number): Promise<string> {
+  const hashes: string[] = []
+  for (let seq = 0; seq < total; seq++) {
+    if (isCancelled(task)) return ''
+    hashes.push(await uploadsApi.sha256Hex(chunk(task.file, seq)))
+  }
+  const manifest = await uploadsApi.sha256Hex(new Blob(hashes))
+  const { name, size, lastModified } = task.file
+  return JSON.stringify(['v2', task.username, task.parentId, name, size, lastModified, uploadsApi.CHUNK_SIZE, manifest])
 }
 
 function loadResume(): Record<string, ResumeEntry> {
   try {
-    return JSON.parse(localStorage.getItem(RESUME_KEY) ?? '{}') as Record<string, ResumeEntry>
+    const map = JSON.parse(localStorage.getItem(RESUME_KEY) ?? '{}')
+    return map && typeof map === 'object' && !Array.isArray(map) ? map : {}
   } catch {
     return {}
   }
@@ -45,9 +61,10 @@ function saveResume(map: Record<string, ResumeEntry>): void {
   localStorage.setItem(RESUME_KEY, JSON.stringify(map))
 }
 
-function dropResume(fp: string): void {
+function dropResume(task: UploadTask): void {
   const map = loadResume()
-  delete map[fp]
+  const fp = task.fingerprint
+  if (fp && map[fp]?.uploadId === task.uploadId) delete map[fp]
   saveResume(map)
 }
 
@@ -62,6 +79,10 @@ function invalidSession(error: unknown): boolean {
   return response?.status === 400 && response.data?.code === 'upload_session_invalid'
 }
 
+function requireUser(task: UploadTask) {
+  if (useSessionStore().username !== task.username) throw new Error('登录用户已变化，请重新选择文件')
+}
+
 async function cancelSession(uploadId: string) {
   try {
     await uploadsApi.cancelUpload(uploadId)
@@ -74,6 +95,7 @@ async function putChunkWithRetry(task: UploadTask, uploadId: string, seq: number
   let lastError: unknown
   for (let attempt = 1; attempt <= CHUNK_RETRIES; attempt++) {
     if (isCancelled(task)) return
+    requireUser(task)
     try {
       await uploadsApi.putChunk(uploadId, seq, blob)
       return
@@ -92,7 +114,7 @@ async function putChunkWithRetry(task: UploadTask, uploadId: string, seq: number
 }
 
 /**
- * 分块上传器:并发 3、逐块 SHA-256、失败重试;以"目标目录 + 文件指纹"持久化进度,**刷新/中断后可续**;
+ * 分块上传器:并发 3、逐块 SHA-256、失败重试;按用户、目标目录和清单摘要持久化进度,**刷新/中断后可续**;
  * 取消会在下一个分块边界停止且**不会被任何恢复路径复活**。
  */
 export function useUploader(
@@ -101,12 +123,13 @@ export function useUploader(
   onFailed?: (parentId: string, error: unknown) => void,
   view?: WatchSource,
 ) {
+  const session = useSessionStore()
   const tasks: Ref<UploadTask[]> = ref([])
   let viewGeneration = 0
   if (view) watch(view, () => { viewGeneration++ }, { flush: 'sync' })
 
   function finishTask(task: UploadTask): void {
-    dropResume(task.fingerprint)
+    dropResume(task)
     task.progress = 100
     task.status = 'done'
   }
@@ -121,33 +144,41 @@ export function useUploader(
     }
     task.status = 'uploading'
 
-    const fp = task.fingerprint
-    const resume = loadResume()
-    let uploadId = task.uploadId ?? resume[fp]?.uploadId
-    let sent = new Set<number>(resume[fp]?.sent ?? [])
+    requireUser(task)
+    const total = Math.ceil(task.file.size / uploadsApi.CHUNK_SIZE)
+    const fp = task.fingerprint ?? await fingerprint(task, total)
+    if (isCancelled(task)) return
+    requireUser(task)
+    if (tasks.value.some(t => t.id !== task.id && t.fingerprint === fp &&
+      (t.status === 'uploading' || t.status === 'pending' || t.status === 'error'))) {
+      tasks.value = tasks.value.filter(t => t.id !== task.id)
+      return
+    }
+    task.fingerprint = fp
+    const record = loadResume()[fp]
+    const resume = typeof record?.uploadId === 'string' && record.uploadId &&
+      Number.isInteger(record.next) && record.next >= 0 && record.next <= total ? record : undefined
+    let uploadId = task.uploadId ?? resume?.uploadId
     if (!uploadId) {
       uploadId = await uploadsApi.startUpload(parentId, task.file)
-      if (isCancelled(task)) return cancelSession(uploadId)
-      sent = new Set<number>()
-      // 开始请求期间其他任务也可能推进或清理进度，不能写回旧快照。
-      saveResume({ ...loadResume(), [fp]: { uploadId, sent: [] } })
+      if (isCancelled(task)) {
+        if (session.username === task.username) await cancelSession(uploadId)
+        return
+      }
+      requireUser(task)
+      saveResume({ ...loadResume(), [fp]: { uploadId, next: 0 } })
     }
     task.uploadId = uploadId
-
-    const total = Math.ceil(task.file.size / uploadsApi.CHUNK_SIZE)
+    const next = resume?.uploadId === uploadId ? resume.next : 0
     try {
-      for (let seq = 0; seq < total; seq++) {
-        if (isCancelled(task)) {
-          return
-        }
-        if (!sent.has(seq)) {
-          const start = seq * uploadsApi.CHUNK_SIZE
-          const blob = task.file.slice(start, Math.min(task.file.size, start + uploadsApi.CHUNK_SIZE))
-          await putChunkWithRetry(task, uploadId, seq, blob)
-          if (isCancelled(task)) return
-          sent.add(seq)
-          const current = loadResume()
-          current[fp] = { uploadId, sent: Array.from(sent) }
+      for (let seq = next; seq < total; seq++) {
+        if (isCancelled(task)) return
+        await putChunkWithRetry(task, uploadId, seq, chunk(task.file, seq))
+        if (isCancelled(task)) return
+        requireUser(task)
+        const current = loadResume()
+        if (current[fp]?.uploadId === uploadId) {
+          current[fp].next = seq + 1
           saveResume(current)
         }
         task.progress = Math.round(((seq + 1) / total) * 100)
@@ -155,6 +186,7 @@ export function useUploader(
       if (isCancelled(task)) {
         return
       }
+      requireUser(task)
       await uploadsApi.completeUpload(uploadId)
     } catch (error) {
       if (isCancelled(task)) {
@@ -163,11 +195,12 @@ export function useUploader(
       if (!allowSessionReset || !invalidSession(error)) throw error
       try {
         // 分块可能碰到已完成会话，先向原会话查询提交结果。
+        requireUser(task)
         await uploadsApi.completeUpload(uploadId)
       } catch (probeError) {
         if (isCancelled(task)) return
         if (!invalidSession(probeError)) throw probeError
-        dropResume(fp)
+        dropResume(task)
         task.uploadId = undefined
         return uploadOne(task, false)
       }
@@ -176,6 +209,7 @@ export function useUploader(
     if (isCancelled(task)) {
       return // 完成请求期间被取消:不标记完成、不触发刷新
     }
+    requireUser(task)
     finishTask(task)
     if (task.viewGeneration === viewGeneration) onCompleted(parentId)
   }
@@ -193,7 +227,9 @@ export function useUploader(
         if (!isCancelled(next)) {
           next.status = 'error'
           next.message = errorMessage(error, '上传失败')
-          if (next.viewGeneration === viewGeneration) onFailed?.(next.parentId, error)
+          if (session.username === next.username && next.viewGeneration === viewGeneration) {
+            onFailed?.(next.parentId, error)
+          }
         }
       }
       next = pending()
@@ -212,14 +248,14 @@ export function useUploader(
 
   async function enqueue(files: FileList | File[]): Promise<void> {
     const parentId = destParentId()
-    if (!parentId) {
+    const username = session.username
+    if (!parentId || !username) {
       return
     }
     for (const file of Array.from(files)) {
-      const fp = fingerprint(file, parentId)
       const active = tasks.value.some(
         (t) =>
-          t.fingerprint === fp &&
+          t.file === file && t.parentId === parentId && t.username === username &&
           (t.status === 'pending' || t.status === 'uploading' || t.status === 'error'),
       )
       if (active) {
@@ -232,7 +268,7 @@ export function useUploader(
         status: 'pending',
         parentId,
         viewGeneration,
-        fingerprint: fp,
+        username,
       })
     }
     await drain()
@@ -241,7 +277,7 @@ export function useUploader(
   /** 重试失败的任务(复用已记录的 uploadId 与分块进度)。 */
   async function retryTask(id: string): Promise<void> {
     const task = tasks.value.find((t) => t.id === id)
-    if (!task || task.status !== 'error') {
+    if (!task || task.username !== session.username || task.status !== 'error') {
       return
     }
     task.status = 'pending'
@@ -252,12 +288,12 @@ export function useUploader(
   /** 取消上传:先置取消态(在飞上传会在下一分块边界停止且不被复活),再作废服务端会话。 */
   async function cancelTask(id: string): Promise<void> {
     const task = tasks.value.find((t) => t.id === id)
-    if (!task || task.status === 'done') {
+    if (!task || task.username !== session.username || task.status === 'done') {
       return
     }
     task.status = 'cancelled'
     task.message = '已取消'
-    dropResume(task.fingerprint)
+    dropResume(task)
     if (task.uploadId) await cancelSession(task.uploadId)
   }
 

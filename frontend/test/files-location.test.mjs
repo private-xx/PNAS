@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { createPinia, setActivePinia } from 'pinia'
 import { createServer } from 'vite'
 
-let vite, http, useUploader
+let vite, http, useUploader, session
 before(async () => {
   vite = await createServer({
     root: fileURLToPath(new URL('..', import.meta.url)),
@@ -14,9 +14,11 @@ before(async () => {
   ;({ useUploader } = await vite.ssrLoadModule('/src/components/ChunkUploader.ts'))
   setActivePinia(createPinia())
   const { useSessionStore } = await vite.ssrLoadModule('/src/stores/session.ts')
-  useSessionStore().csrf = 'csrf'
+  session = useSessionStore()
+  session.csrf = 'csrf'
 })
 beforeEach(() => {
+  session.username = 'alice'
   const storage = new Map()
   globalThis.localStorage = { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v) }
 })
@@ -378,4 +380,54 @@ test('同视图并发完成均可刷新，先发的刷新晚到不覆盖末次�
   await effects[0]
   assert.equal(location.nodes.value[0].id, '列表3')
   assert.deepEqual(upload.tasks.value.map(task => task.status), ['done', 'done'])
+})
+
+
+for (const change of ['用户', '内容']) {
+  test(`刷新后同名同大小同 mtime 文件换${change}不拼接，原会话仍能续传`, async () => {
+    const requests = []
+    let starts = 0, interrupted = true
+    const file = value => new File([new Uint8Array(4 * 1024 * 1024).fill(value), 'z'], '相同', { lastModified: 10 })
+    http.defaults.adapter = async ({ url }) => {
+      requests.push(url)
+      if (url === '/uploads') return { data: { uploadId: `id${++starts}` } }
+      if (url.endsWith('/chunks/1') && interrupted) throw failure(403)
+      return { data: {} }
+    }
+    const upload = bytes => useUploader(() => 'dir', () => {}).enqueue([file(bytes)])
+    await upload(1)
+    interrupted = false
+    if (change === '用户') session.username = 'bob'
+    await upload(change === '内容' ? 2 : 1)
+    session.username = 'alice'
+    await upload(1)
+    assert.deepEqual(requests, [
+      '/uploads', '/uploads/id1/chunks/0', '/uploads/id1/chunks/1',
+      '/uploads', '/uploads/id2/chunks/0', '/uploads/id2/chunks/1', '/uploads/id2/complete',
+      '/uploads/id1/chunks/1', '/uploads/id1/complete',
+    ])
+  })
+}
+
+test('不信任只有序号的旧进度；同名但内容不同的两个任务互不删除进度', async () => {
+  localStorage.setItem('pnas-upload-resume', JSON.stringify({ 'dir:同名:1:10': { uploadId: 'old', sent: [0] } }))
+  const commits = []
+  let starts = 0
+  http.defaults.adapter = async ({ url }) => {
+    if (url === '/uploads') return { data: { uploadId: `new${++starts}` } }
+    if (url.endsWith('/complete')) {
+      commits.push(url)
+      if (commits.length <= 2) throw failure(409)
+    }
+    return { data: {} }
+  }
+  const file = v => new File([v], '同名', { lastModified: 10 })
+  const first = useUploader(() => 'dir', () => {})
+  await first.enqueue([file('a'), file('b')])
+  assert.equal(starts, 2)
+  assert.equal(first.tasks.value.length, 2)
+  await first.cancelTask(first.tasks.value[0].id)
+  await useUploader(() => 'dir', () => {}).enqueue([file('b')])
+  assert.equal(starts, 2)
+  assert.equal(commits.at(-1), `/uploads/${first.tasks.value[1].uploadId}/complete`)
 })
