@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createPinia, setActivePinia } from 'pinia'
-import { effectScope } from 'vue'
+import { createSSRApp, effectScope } from 'vue'
+import { renderToString } from 'vue/server-renderer'
 import { createServer } from 'vite'
 
 let vite, http, nodes
@@ -136,6 +137,38 @@ test('关闭后忽略历史、回滚的迟到成功、失权和冲突，不再�
 })
 
 const files = ['a', 'b', 'c'].map(id => ({ id, name: `${id}.txt`, capabilities: ['COPY'] }))
+
+test('批量操作执行中不能直接关闭，取消余项仍刷新已成功项并展示结果', async () => {
+  const { default: Dialog } = await vite.ssrLoadModule('/src/components/TransferDialog.vue')
+  const started = Promise.withResolvers(), pending = Promise.withResolvers(), changed = Promise.withResolvers()
+  let calls = 0, closed = 0, footer, requestClose
+  http.defaults.adapter = async () => { calls++; started.resolve(); return pending.promise }
+  const app = createSSRApp(Dialog, {
+    rows: files, op: 'trash', sourceArea: 'home', sourcePath: [],
+    onClose: () => closed++, onChanged: changed.resolve,
+  })
+  // 仅替换控件，实际调用弹窗绑定的确认、关闭和取消回调。
+  for (const name of ['el-tag', 'el-input', 'el-button', 'el-button-group', 'el-alert']) app.component(name, () => null)
+  app.component('el-dialog', {
+    props: ['beforeClose'],
+    setup(props, { slots }) {
+      requestClose = props.beforeClose
+      footer = () => slots.footer().flatMap(v => Array.isArray(v.children) ? v.children : v)
+      return () => null
+    },
+  })
+  await renderToString(app)
+  footer().find(v => v.props.type === 'danger').props.onClick()
+  await started.promise
+  requestClose()
+  assert.equal(closed, 0)
+  footer()[0].props.onClick()
+  pending.resolve({ data: {} })
+  await changed.promise
+  assert.equal(calls, 1)
+  requestClose()
+  assert.equal(closed, 1)
+})
 
 test('同名冲突必须显式改名，只重试冲突项并固定目标', async () => {
   const { useFileBatch } = await actions()

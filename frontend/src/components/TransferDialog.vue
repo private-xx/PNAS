@@ -14,6 +14,10 @@ const names = ref<Record<string, string>>({})
 const { sources, area, crumbs, current, directories, destination, loading, error, browse } =
   useTransferTarget(props, () => emit('sourceLost'))
 
+function close() {
+  if (!busy.value) emit('close')
+}
+
 function confirm() {
   if ((choosing && !destination.value) || busy.value) return
   if (permanent && !confirmed.value) {
@@ -30,7 +34,7 @@ onMounted(() => {
 
 <template>
   <el-dialog :model-value="true" :title="`${labels[op]} · ${rows.length} 项`" top="6vh" width="min(560px, 94vw)"
-    :before-close="() => emit('close')" :close-on-click-modal="false" :close-on-press-escape="!busy">
+    :show-close="!busy" :before-close="close" :close-on-click-modal="false" :close-on-press-escape="!busy">
     <div v-if="results.length" class="body">
       <div v-for="result in results" :key="result.id" class="result">
         <el-tag :type="result.status === 'failed' ? 'danger' : result.status === 'success' ? 'success' : 'info'">
@@ -49,7 +53,8 @@ onMounted(() => {
       </div>
     </div>
     <div v-else-if="busy" class="body">
-      正在{{ labels[op] }}第 {{ progress }} / {{ rows.length }} 项。取消或关闭只会跳过未开始的项。
+      正在{{ labels[op] }}第 {{ progress }} / {{ rows.length }} 项。
+      <span v-if="rows.length > 1">取消只会跳过未开始的项。</span>
     </div>
     <div v-else class="body">
       <div class="sources">
@@ -94,9 +99,9 @@ onMounted(() => {
         {{ cancelled ? '等待当前项完成' : '取消未开始项' }}
       </el-button>
       <el-button v-else-if="busy" loading>处理中</el-button>
-      <el-button v-else-if="results.length" @click="emit('close')">完成</el-button>
+      <el-button v-else-if="results.length" @click="close">完成</el-button>
       <template v-else>
-        <el-button @click="emit('close')">取消</el-button>
+        <el-button @click="close">取消</el-button>
         <el-button :type="permanent || op === 'trash' ? 'danger' : 'primary'" :disabled="choosing && !destination" @click="confirm">
           {{ permanent && !confirmed ? '继续永久删除' : `确认${labels[op]}` }}
         </el-button>
