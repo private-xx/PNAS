@@ -101,12 +101,12 @@ Test=($K/files/SharedRootsIntegrationTest.java $K/iam/ShareAclIntegrationTest.ja
 ```
 **Interfaces:** 消费 T2.2 锁和差异检查。新增 `NodeAccess.activeChain(UUID id): List<Node>`（自身到真实根）、`ShareService.roots(SessionPrincipal me): List<NodeDto>`、`FilesService.list(SessionPrincipal me, UUID parentId, UUID shareRootId): List<NodeDto>`（保留二参重载）。`GET /nodes/home` 返回 `{id}`，`GET /nodes/shared-with-me` 返回入口数组；`NodeDto` 增加 `ownerDisplayName:String`、`capabilities:Set<String>`。`ShareService.targets(SessionPrincipal me, UUID id, String q): List<Target>`，`Target(String principalType, UUID principalId, String displayName)`；`AclService.setAcl(SessionPrincipal me, UUID id, List<EntryDto> entries, String ifMatch): List<EntryDto>` 保留旧重载。
 
-- [ ] 写 `privateAncestorsStayPrivate`：`assertThat(root.parentId()).isNull()`、`assertThat(json).doesNotContain(privateId, siblingName, hiddenChild)`。覆盖个人与组去重、嵌套直接入口、自有节点及纯管理员排除、假根、环、断链、祖先回收、非继承、全链拒绝与撤销。`staleAclDoesNotOverwrite` 断言 `412` 和首个保存结果不变；检查旧无条件 PUT、候选字段、停用账号、设备和非管理者。
-- [ ] 跑 `be SharedRootsIntegrationTest,ShareAclIntegrationTest`，确认缺入口和条件更新。
-- [ ] V11 仅加主体→节点索引。`NodeAccess` 对断链、环、任一级回收关闭访问，先查活动性再判 owner/ADMIN；私人导航逐级 r。`ShareService` 从本人/组直接含 r 的目录取候选，复核整链 ACL；有 `shareRootId` 时验证入口、包含关系和根到目标逐级 r。只返回根以下路径，根 `parentId=null`；子项先过滤再计数或分页，保留旧数组响应。
-- [ ] 用 `READ/CREATE/UPLOAD/RENAME/MOVE/COPY/TRASH/RESTORE/PERMANENT/HISTORY/ROLLBACK/SHARE` 表达可用动作；共享接收者不能重命名、移走、删除或转授入口。`GET /nodes/{id}/share-targets?q=…` 和目录 ACL 设置要求交互式目录管理者，按展示名匹配、稳定排序限 20，禁新增停用用户，允许移除旧项。GET/PUT 对排序后的四字段数组生成带引号的强 ETag，锁内比较 `If-Match`，失配不写。保留 `inherit=false`、非预设组合和原文件 ACL 兼容性。
-- [ ] 跑 `be SharedRootsIntegrationTest,ShareAclIntegrationTest,SchemaMigrationTest,NodesApiIntegrationTest,AclDecisionTest,LegacyAccessIntegrationTest`，确认未带共享参数的老客户端行为保留。
-- [ ] `save 'feat(sharing): 增加受限共享入口和带 ETag 的授权管理'`
+- [x] 写 `privateAncestorsStayPrivate`：`assertThat(root.parentId()).isNull()`、`assertThat(json).doesNotContain(privateId, siblingName, hiddenChild)`。覆盖个人与组去重、嵌套直接入口、自有节点及纯管理员排除、假根、环、断链、祖先回收、非继承、全链拒绝与撤销。`staleAclDoesNotOverwrite` 断言 `412` 和首个保存结果不变；检查旧无条件 PUT、候选字段、停用账号、设备和非管理者。
+- [x] 跑 `be SharedRootsIntegrationTest,ShareAclIntegrationTest`，确认缺入口和条件更新。
+- [x] V11 仅加主体→节点索引。`NodeAccess` 对断链、环、任一级回收关闭访问，先查活动性再判 owner/ADMIN；私人导航逐级 r。`ShareService` 从本人/组直接含 r 的目录取候选，复核整链 ACL；有 `shareRootId` 时验证入口、包含关系和根到目标逐级 r。只返回根以下路径，根 `parentId=null`；子项先过滤再计数或分页，保留旧数组响应。
+- [x] 用 `READ/CREATE/UPLOAD/RENAME/MOVE/COPY/TRASH/RESTORE/PERMANENT/HISTORY/ROLLBACK/SHARE` 表达可用动作；共享接收者不能重命名、移走、删除或转授入口。`GET /nodes/{id}/share-targets?q=…` 和目录 ACL 设置要求交互式目录管理者，按展示名匹配、稳定排序限 20，禁新增停用用户，允许移除旧项。GET/PUT 对排序后的四字段数组生成带引号的强 ETag，锁内比较 `If-Match`，失配不写。保留 `inherit=false`、非预设组合和原文件 ACL 兼容性。
+- [x] 跑 `be SharedRootsIntegrationTest,ShareAclIntegrationTest,SchemaMigrationTest,NodesApiIntegrationTest,AclDecisionTest,LegacyAccessIntegrationTest`，确认未带共享参数的老客户端行为保留。
+- [x] `save 'feat(sharing): 增加受限共享入口和带 ETag 的授权管理'`
 
 ### T3.2 写入归属、名称与设备保护区
 
@@ -118,12 +118,12 @@ Test=($K/files/SharedWriteIntegrationTest.java $K/backup/ManifestApiIntegrationT
 ```
 **Interfaces:** 基于 T3.1 `activeChain`。新增 `NodeAccess.require(SessionPrincipal me, UUID id, String action): Node` 与能力输出共用判定；`NodeNames.validate(String name): String`；`BackupPathPolicy.classify(UUID id): Zone`，`Zone=ORDINARY/BACKUP_ROOT/DEVICE_ROOT/DESCENDANT`。
 
-- [ ] 写 `sharedWritesBelongToDestination`：`assertThat(node.getOwner().getId()).isEqualTo(aliceId)`、`assertThat(version.getCreatedBy().getId()).isEqualTo(bobId)`；撤销后续块、提交、旧下载拒绝。`backupAclCannotChangeManifest` 比较操作前后 `assertThat(after.items()).isEqualTo(before.items())`，覆盖个人、组、上级继承及普通同名目录。
-- [ ] 跑 `be SharedWriteIntegrationTest,ManifestApiIntegrationTest`，确认新节点仍归上传者或旧授权能改清单。
-- [ ] 在 `NodeAccess` 及新建、重命名、上传开始/收块/提交入口按 T2.2 锁后重读（分块先查权限，接收后再在短事务内复核登记）；目录可写，覆盖还需文件 w，改名需节点与父 w。禁改私人根、接收者的共享根；名称拒绝空白、`.`、`..`、正反斜杠与控制字符。同名目录禁止覆盖；新目录和文件取父 owner，覆盖保留 owner。审计用操作者。历史 `ownershipAppliesToOwnMediaEvenUnderAnotherUsersDeniedFolder` 改用显式旧属主夹具，保留原断言。
-- [ ] `BackupPathPolicy` 按真实 home、直接子目录「自动备份」、属于该用户的设备 ID 和祖先链识别；根禁止改名、移走或清除。禁止向保护区新增 w/d 共享，旧授权和继承在操作时封顶只读，保留下载与复制出、本人及其 Agent 正常备份。后续 T4–T6 共用，不靠目录名全局匹配。
-- [ ] 跑 `be SharedWriteIntegrationTest,ManifestApiIntegrationTest,UploadApiIntegrationTest,MediaTimelineServiceTest,NodesApiIntegrationTest`，确认旧属主可读、新上传者退组不可读。
-- [ ] `save 'feat(files): 统一共享写入归属并保护设备备份目录'`
+- [x] 写 `sharedWritesBelongToDestination`：`assertThat(node.getOwner().getId()).isEqualTo(aliceId)`、`assertThat(version.getCreatedBy().getId()).isEqualTo(bobId)`；撤销后续块、提交、旧下载拒绝。`backupAclCannotChangeManifest` 比较操作前后 `assertThat(after.items()).isEqualTo(before.items())`，覆盖个人、组、上级继承及普通同名目录。
+- [x] 跑 `be SharedWriteIntegrationTest,ManifestApiIntegrationTest`，确认新节点仍归上传者或旧授权能改清单。
+- [x] 在 `NodeAccess` 及新建、重命名、上传开始/收块/提交入口按 T2.2 锁后重读（分块先查权限，接收后再在短事务内复核登记）；目录可写，覆盖还需文件 w，改名需节点与父 w。禁改私人根、接收者的共享根；名称拒绝空白、`.`、`..`、正反斜杠与控制字符。同名目录禁止覆盖；新目录和文件取父 owner，覆盖保留 owner。审计用操作者。历史 `ownershipAppliesToOwnMediaEvenUnderAnotherUsersDeniedFolder` 改用显式旧属主夹具，保留原断言。
+- [x] `BackupPathPolicy` 按真实 home、直接子目录「自动备份」、属于该用户的设备 ID 和祖先链识别；根禁止改名、移走或清除。禁止向保护区新增 w/d 共享，旧授权和继承在操作时封顶只读，保留下载与复制出、本人及其 Agent 正常备份。后续 T4–T6 共用，不靠目录名全局匹配。
+- [x] 跑 `be SharedWriteIntegrationTest,ManifestApiIntegrationTest,UploadApiIntegrationTest,MediaTimelineServiceTest,NodesApiIntegrationTest`，确认旧属主可读、新上传者退组不可读。
+- [x] `save 'feat(files): 统一共享写入归属并保护设备备份目录'`
 
 ### T3.3 上传完成、版本追加与活动时间
 
@@ -135,12 +135,12 @@ Test=($K/files/{UploadApiIntegrationTest,UploadServiceTest}.java $K/SchemaMigrat
 ```
 **Interfaces:** 保留 `UploadService.complete(UUID actorId, UUID uploadId): Completed`。新增 `VersionWriter.append(Node file, User actor, Data data): FileVersion`、`VersionWriter.from(FileVersion version): Data`，`Data(long sizeBytes, String mimeType, String manifestSha256, Instant sourceMtime, List<Part> parts)`，`Part(int seq,String blobHash,long sizeBytes)`。`FileEvents.afterCommit(Set<UUID> versionIds, Set<UUID> libraryIds): void`。
 
-- [ ] 写 `retryDoesNotFollowReusedName`：提交后追加、改名、旧名重建，重试 `assertThat(retry.nodeId()).isEqualTo(originalId)` 且 `assertThat(retry.versionNo()).isEqualTo(1)`。原结果回收、撤权或老 COMPLETE 缺标识时拒绝；两会话并发同名得到 `[1,2]`，同会话只追加一次。迁移夹具含老 OPEN 和 COMPLETE。
-- [ ] 跑 `be UploadApiIntegrationTest,UploadServiceTest,SchemaMigrationTest`，确认重试返回了最新或同名错误版本。
-- [ ] V12 新增可空 `completed_node_id/completed_version_id/completed_dedup` 和非空 `last_activity_at`，老 OPEN 从迁移时刻起算。结果标识不阻塞节点级联删除；成功收块（含去重）更新活动时间。统一先取 T2.2 锁，再按 UUID 排序锁节点、最后锁会话，锁后重查授权、冲突及状态；网络读块不占用树锁。
-- [ ] `VersionWriter` 从有序分块写版本、块引用和节点大小，沿用原清单算法、去重与源时间；同事务保存结果 ID 和首次去重值。重试按双 ID 校验版本所属节点与当前权限，返回原 `Completed`，缺失不猜测、不重建。`FileEvents` 提交后按版本触发 `media.scan`，按库触发 `library.scan`，入队异常只报告。
-- [ ] 跑 `be UploadApiIntegrationTest,UploadServiceTest,SourceMtimeUploadTest,SchemaMigrationTest,MediaJobsTest`，确认重试不新增版本和扫描任务。
-- [ ] `save 'fix(upload): 持久化原提交结果并统一版本追加'`
+- [x] 写 `retryDoesNotFollowReusedName`：提交后追加、改名、旧名重建，重试 `assertThat(retry.nodeId()).isEqualTo(originalId)` 且 `assertThat(retry.versionNo()).isEqualTo(1)`。原结果回收、撤权或老 COMPLETE 缺标识时拒绝；两会话并发同名得到 `[1,2]`，同会话只追加一次。迁移夹具含老 OPEN 和 COMPLETE。
+- [x] 跑 `be UploadApiIntegrationTest,UploadServiceTest,SchemaMigrationTest`，确认重试返回了最新或同名错误版本。
+- [x] V12 新增可空 `completed_node_id/completed_version_id/completed_dedup` 和非空 `last_activity_at`，老 OPEN 从迁移时刻起算。结果标识不阻塞节点级联删除；成功收块（含去重）更新活动时间。统一先取 T2.2 锁，再按 UUID 排序锁节点、最后锁会话，锁后重查授权、冲突及状态；网络读块不占用树锁。
+- [x] `VersionWriter` 从有序分块写版本、块引用和节点大小，沿用原清单算法、去重与源时间；同事务保存结果 ID 和首次去重值。重试按双 ID 校验版本所属节点与当前权限，返回原 `Completed`，缺失不猜测、不重建。`FileEvents` 提交后按版本触发 `media.scan`，按库触发 `library.scan`，入队异常只报告。
+- [x] 跑 `be UploadApiIntegrationTest,UploadServiceTest,SourceMtimeUploadTest,SchemaMigrationTest,MediaJobsTest`，确认重试不新增版本和扫描任务。
+- [x] `save 'fix(upload): 持久化原提交结果并统一版本追加'`
 
 ### T4 单项原子移动与复制
 
