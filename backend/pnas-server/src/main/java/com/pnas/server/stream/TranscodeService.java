@@ -2,12 +2,12 @@ package com.pnas.server.stream;
 
 import com.pnas.server.audit.AuditService;
 import com.pnas.server.blobstore.DerivedStore;
+import com.pnas.server.blobstore.MaintenanceLock;
 import com.pnas.server.common.PnasProperties;
 import com.pnas.server.files.FileVersionRepository;
 import com.pnas.server.files.FilesService;
 import com.pnas.server.stream.domain.TranscodeAsset;
 import com.pnas.server.stream.domain.TranscodeStatus;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -24,8 +24,6 @@ import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.TimeUnit;
-import java.util.regex.Pattern;
 
 import static com.pnas.server.stream.domain.TranscodeStatus.*;
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
@@ -33,8 +31,7 @@ import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 @Service
 public class TranscodeService {
 
-    private static final Pattern HASH = Pattern.compile("[0-9a-f]{64}");
-
+    private final MaintenanceLock maintenance;
     private final TranscodeEngine engine;
     private final TranscodeAssetRepository assets;
     private final FileVersionRepository versions;
@@ -48,7 +45,9 @@ public class TranscodeService {
 
     TranscodeService(TranscodeEngine engine, TranscodeAssetRepository assets, FileVersionRepository versions,
                      FilesService files, DerivedStore derived, AuditService audit, DataSource dataSource,
-                     PlatformTransactionManager transactionManager, PnasProperties properties) {
+                     PlatformTransactionManager transactionManager, PnasProperties properties,
+                     MaintenanceLock maintenance) {
+        this.maintenance = maintenance;
         this.engine = engine;
         this.assets = assets;
         this.versions = versions;
@@ -63,6 +62,12 @@ public class TranscodeService {
     }
 
     Map<String, Object> run(UUID jobId, UUID nodeId, UUID versionId, boolean force) throws IOException {
+        try (var lease = maintenance.shared()) {
+            return runLocked(jobId, nodeId, versionId, force);
+        }
+    }
+
+    private Map<String, Object> runLocked(UUID jobId, UUID nodeId, UUID versionId, boolean force) throws IOException {
         String key = "stream.transcode:" + versionId;
         // 独立事务持有执行锁，RUNNING 和终态分别提交。等待时归还连接。
         for (;;) {
@@ -89,40 +94,6 @@ public class TranscodeService {
                 Thread.currentThread().interrupt();
                 throw new IOException("等待版本转码锁时被中断");
             }
-        }
-    }
-
-    @Scheduled(initialDelay = 1, fixedDelay = 1, timeUnit = TimeUnit.HOURS)
-    void collectUnreferenced() throws IOException {
-        Path root = derived.transcodeRoot();
-        if (!Files.isDirectory(root, NOFOLLOW_LINKS)) return;
-        try (var shards = Files.list(root)) {
-            for (Path shard : shards.filter(path -> Files.isDirectory(path, NOFOLLOW_LINKS)).toList()) {
-                try (var bundles = Files.list(shard)) {
-                    for (Path bundle : bundles.filter(path -> Files.isDirectory(path, NOFOLLOW_LINKS)).toList()) {
-                        String sha = bundle.getFileName().toString();
-                        if (!HASH.matcher(sha).matches() || !bundle.equals(derived.transcodeDir(sha))) continue;
-                        collectBundle(bundle, sha);
-                    }
-                }
-            }
-        }
-    }
-
-    private void collectBundle(Path bundle, String sha) throws IOException {
-        try {
-            stateTransaction.executeWithoutResult(tx -> {
-                assets.lock(publicationLock(sha));
-                if (!versions.existsByManifestSha256(sha)) {
-                    try {
-                        FileSystemUtils.deleteRecursively(bundle);
-                    } catch (IOException e) {
-                        throw new UncheckedIOException(e);
-                    }
-                }
-            });
-        } catch (UncheckedIOException e) {
-            throw e.getCause();
         }
     }
 
@@ -238,7 +209,7 @@ public class TranscodeService {
         }
     }
 
-    private static String publicationLock(String sha) {
+    public static String publicationLock(String sha) {
         return "stream.transcode.publish:" + sha;
     }
 

@@ -4,9 +4,11 @@ import com.pnas.common.error.ErrorCode;
 import com.pnas.server.audit.AuditService;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.blobstore.DerivedStore;
+import com.pnas.server.blobstore.MaintenanceLock;
 import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.files.FileVersionRepository;
 import com.pnas.server.files.FilesService;
+import com.pnas.server.files.Streams;
 import com.pnas.server.files.VersionService;
 import com.pnas.server.files.domain.FileVersion;
 import com.pnas.server.job.JobService;
@@ -51,6 +53,7 @@ public class StreamService {
 
     record Segment(InputStream stream, long length) {}
 
+    private final MaintenanceLock maintenance;
     private final StreamTicketService tickets;
     private final StreamNodeAccess access;
     private final FileVersionRepository versions;
@@ -63,7 +66,8 @@ public class StreamService {
 
     StreamService(StreamTicketService tickets, StreamNodeAccess access, FileVersionRepository versions,
                   TranscodeAssetRepository assets, TranscodeService transcode, VersionService downloads,
-                  DerivedStore derived, JobService jobs, AuditService audit) {
+                  DerivedStore derived, JobService jobs, AuditService audit, MaintenanceLock maintenance) {
+        this.maintenance = maintenance;
         this.tickets = tickets;
         this.access = access;
         this.versions = versions;
@@ -77,6 +81,7 @@ public class StreamService {
 
     @Transactional
     public TicketView issueTicket(SessionPrincipal me, UUID nodeId, boolean forceTranscode) {
+        maintenance.sharedUntilCompletion();
         var issued = tickets.issueForSession(me, nodeId);
         var version = latestVersion(nodeId);
         assets.lock(TranscodeService.enqueueLock(version.getId()));
@@ -104,6 +109,7 @@ public class StreamService {
 
     @Transactional
     public UUID triggerTranscode(SessionPrincipal me, UUID nodeId) {
+        maintenance.sharedUntilCompletion();
         access.requireReadableFile(me, nodeId, null);
         var version = latestVersion(nodeId);
         assets.lock(TranscodeService.enqueueLock(version.getId()));
@@ -137,25 +143,29 @@ public class StreamService {
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public String master(String ticket, UUID nodeId) throws IOException {
+        maintenance.sharedUntilCompletion();
         tickets.verifyTicket(ticket, nodeId);
         return rewrite(readyDirectory(nodeId).resolve(HlsFiles.MASTER), HlsFiles.VARIANT_URI, ticket);
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public String variant(String ticket, UUID nodeId, String profile) throws IOException {
+        maintenance.sharedUntilCompletion();
         tickets.verifyTicket(ticket, nodeId);
         return rewrite(variantDirectory(nodeId, profile).resolve(HlsFiles.INDEX), HlsFiles.SEGMENT, ticket);
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public Segment segment(String ticket, UUID nodeId, String profile, String segment) throws IOException {
+        maintenance.sharedUntilCompletion();
         tickets.verifyTicket(ticket, nodeId);
         if (!HlsFiles.SEGMENT.matcher(segment).matches()) throw notFound();
         Path file = variantDirectory(nodeId, profile).resolve(segment);
         if (!HlsFiles.nonEmpty(file)) throw notFound();
         try {
             long length = Files.size(file);
-            return new Segment(Files.newInputStream(file, NOFOLLOW_LINKS), length);
+            var input = Streams.lazyConcat(List.of(() -> Files.newInputStream(file, NOFOLLOW_LINKS)));
+            return new Segment(maintenance.protect(input), length);
         } catch (NoSuchFileException e) {
             throw notFound();
         }

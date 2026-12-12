@@ -3,6 +3,7 @@ package com.pnas.server.files;
 import com.pnas.common.error.ErrorCode;
 import com.pnas.server.audit.AuditService;
 import com.pnas.server.auth.SessionPrincipal;
+import com.pnas.server.blobstore.MaintenanceLock;
 import com.pnas.server.common.MutationLock;
 import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.files.FilesService.NodeDto;
@@ -22,9 +23,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
-/** 每个选中项一个事务。先取得树锁，再按固定顺序锁行并复核两端活动路径与权限。 */
+/** 每个选中项一个事务。复制先取维护锁；移动、复制均在树锁下按固定顺序锁行并复核两端活动路径与权限。 */
 @Service
 public class TreeTransferService {
+    private final MaintenanceLock maintenance;
     private final MutationLock lock;
     private final NodeRepository nodes;
     private final NodeAccess access;
@@ -39,7 +41,9 @@ public class TreeTransferService {
 
     public TreeTransferService(MutationLock lock, NodeRepository nodes, NodeAccess access, LegacyAccessGuard legacy,
                                ShareService shares, UserRepository users, FileVersionRepository versions,
-                               VersionWriter writer, LibraryRepository libraries, FileEvents events, AuditService audit) {
+                               VersionWriter writer, LibraryRepository libraries, FileEvents events, AuditService audit,
+                               MaintenanceLock maintenance) {
+        this.maintenance = maintenance;
         this.lock = lock;
         this.nodes = nodes;
         this.access = access;
@@ -109,6 +113,7 @@ public class TreeTransferService {
 
     @Transactional
     public NodeDto copy(SessionPrincipal me, UUID id, UUID destParentId, String name) {
+        maintenance.sharedUntilCompletion();
         var selection = prepare(me, id, destParentId, name, "COPY");
         var tree = selection.tree();
         for (Node child : tree.subList(1, tree.size())) {

@@ -4,6 +4,7 @@ import com.pnas.common.error.ErrorCode;
 import com.pnas.server.audit.AuditService;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.blobstore.DerivedStore;
+import com.pnas.server.blobstore.MaintenanceLock;
 import com.pnas.server.blobstore.Sha256;
 import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.job.JobService;
@@ -61,6 +62,7 @@ public class LibraryService {
 
     public record Poster(byte[] bytes, String sha256) {}
 
+    private final MaintenanceLock maintenance;
     private final LibraryRepository libraries;
     private final LibraryItemRepository items;
     private final PlaybackProgressRepository progress;
@@ -73,7 +75,8 @@ public class LibraryService {
 
     LibraryService(LibraryRepository libraries, LibraryItemRepository items, PlaybackProgressRepository progress,
                    StreamNodeAccess access, MetadataScraper scraper, ObjectProvider<JobService> jobs, AuditService audit,
-                   DerivedStore derived, ThumbnailService thumbnails) {
+                   DerivedStore derived, ThumbnailService thumbnails, MaintenanceLock maintenance) {
+        this.maintenance = maintenance;
         this.libraries = libraries;
         this.items = items;
         this.progress = progress;
@@ -220,6 +223,7 @@ public class LibraryService {
 
     @Transactional
     public ItemView uploadPoster(SessionPrincipal me, UUID libraryId, UUID itemId, byte[] imageBytes) throws IOException {
+        maintenance.sharedUntilCompletion();
         requireAdmin(me);
         LibraryItem item = requireReadableItem(me, lockLibrary(libraryId), itemId);
         if (imageBytes.length == 0 || imageBytes.length > MAX_POSTER_BYTES) {
@@ -243,6 +247,7 @@ public class LibraryService {
 
     @Transactional(readOnly = true)
     public Poster readPoster(SessionPrincipal me, UUID libraryId, UUID itemId) throws IOException {
+        maintenance.sharedUntilCompletion();
         LibraryItem item = requireReadableItem(me, requireReadableLibrary(me, libraryId), itemId);
         String sha = item.getPosterSha();
         if (sha == null) {

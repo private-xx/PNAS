@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.pnas.server.AbstractIntegrationTest;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.blobstore.DerivedStore;
+import com.pnas.server.blobstore.MaintenanceLock;
 import com.pnas.server.blobstore.Sha256;
 import com.pnas.server.common.PnasProperties;
 import com.pnas.server.common.error.BusinessException;
@@ -25,6 +26,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.mock.mockito.SpyBean;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -36,6 +38,8 @@ import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilde
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -54,6 +58,9 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
@@ -73,7 +80,10 @@ class StreamApiIntegrationTest extends AbstractIntegrationTest {
     @Autowired FilesService files;
     @Autowired UploadService uploads;
     @Autowired JobService jobs;
-    @Autowired TranscodeService transcode;
+    @Autowired MaintenanceLock maintenance;
+    @Autowired StreamController controller;
+    @SpyBean TranscodeEngine engine;
+    @Autowired TranscodeAssetRepository assets;
     @Autowired FileVersionRepository versions;
     @Autowired DerivedStore derived;
     @Autowired PnasProperties properties;
@@ -83,6 +93,15 @@ class StreamApiIntegrationTest extends AbstractIntegrationTest {
     @Autowired StreamService stream;
     @Autowired StreamTicketService tickets;
     @Autowired TransactionTemplate tx;
+
+    private void assertProtected() {
+        var exclusive = maintenance.tryExclusive();
+        try {
+            assertThat(exclusive).isEmpty();
+        } finally {
+            exclusive.ifPresent(MaintenanceLock.Lease::close);
+        }
+    }
 
     @Test
     void playsDirectMp4WithRangeAndCanForceHls() throws Exception {
@@ -125,10 +144,29 @@ class StreamApiIntegrationTest extends AbstractIntegrationTest {
     void publishesAndServesCompleteTicketedHlsWithUntouchedDiskPlaylists() throws Exception {
         Auth admin = login("admin", "admin-secret");
         UUID node = mkv(admin, 720);
+        String sha = versions.findTopByNodeIdOrderByVersionNoDesc(node).orElseThrow().getManifestSha256();
+        String publication = "stream.transcode.publish:" + sha;
+        doAnswer(call -> {
+            assertProtected();
+            return call.callRealMethod();
+        }).when(engine).transcodeHls(any(), any(), any(), anyInt());
         var initial = ticket(admin, node);
         assertThat(initial.get("transcodeStatus").asText()).isEqualTo("PENDING");
         assertThat(initial.get("hlsUrl").isNull()).isTrue();
-        drainDueJobs(jobs);
+        // 另一个事务占住发布锁；确认转码确实等在这里，源端仍然不能回收。
+        var worker = tx.execute(status -> {
+            assets.lock(publication);
+            var running = CompletableFuture.supplyAsync(() -> drainDueJobs(jobs));
+            await().pollInSameThread().atMost(Duration.ofSeconds(15)).until(() -> jdbc.queryForObject("""
+                select exists(select 1 from pg_locks where locktype='advisory' and not granted
+                    and pg_backend_pid() = any(pg_blocking_pids(pid)))
+                """, Boolean.class));
+            assertProtected();
+            return running;
+        });
+        worker.get(15, TimeUnit.SECONDS);
+        verify(engine).transcodeHls(any(), any(), any(), anyInt());
+        maintenance.tryExclusive().orElseThrow().close();
 
         auth(admin, get(path(node, "/status"))).andExpect(status().isOk())
             .andExpect(jsonPath("$.transcodeStatus").value("READY"))
@@ -141,6 +179,15 @@ class StreamApiIntegrationTest extends AbstractIntegrationTest {
 
         String variant = playlist(path(node, "/" + uriLine(master)), token);
         assertThat(variant).contains("seg_00000.ts?ticket=" + token, "#EXT-X-ENDLIST");
+        var response = controller.segment(node, "720p", "seg_00000.ts", token);
+        maintenance.tryExclusive().orElseThrow().close(); // 尚未执行回调，不应打开文件或持锁。
+        assertThatThrownBy(() -> response.getBody().writeTo(new OutputStream() {
+            @Override public void write(int b) throws IOException {
+                assertProtected();
+                throw new IOException("播放中断");
+            }
+        })).isInstanceOf(IOException.class).hasMessage("播放中断");
+        maintenance.tryExclusive().orElseThrow().close();
         var segment = download(path(node, "/720p/" + uriLine(variant)), null);
         assertThat(segment.statusCode()).isEqualTo(200);
         assertThat(segment.headers().firstValue(HttpHeaders.CONTENT_TYPE)).contains("video/mp2t");
@@ -314,7 +361,7 @@ class StreamApiIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
-    void collectsOutputOnlyAfterTheLastVersionReferenceIsRemoved() throws Exception {
+    void noIndependentCollectorBypassesTheGracePeriod() throws Exception {
         Auth admin = login("admin", "admin-secret");
         UUID node = mkv(admin, 360);
         ticket(admin, node);
@@ -322,11 +369,10 @@ class StreamApiIntegrationTest extends AbstractIntegrationTest {
         var version = versions.findTopByNodeIdOrderByVersionNoDesc(node).orElseThrow();
         Path bundle = derived.transcodeDir(version.getManifestSha256());
         assertThat(bundle.resolve("master.m3u8")).exists();
-        transcode.collectUnreferenced();
-        assertThat(bundle).exists();
         versions.deleteById(version.getId());
-        transcode.collectUnreferenced();
-        assertThat(bundle).doesNotExist();
+        assertThat(TranscodeService.class.getDeclaredMethods())
+            .noneMatch(method -> method.isAnnotationPresent(org.springframework.scheduling.annotation.Scheduled.class));
+        assertThat(bundle.resolve("master.m3u8")).exists();
     }
 
     @Test

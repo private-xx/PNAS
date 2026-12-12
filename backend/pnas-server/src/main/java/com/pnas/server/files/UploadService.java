@@ -4,6 +4,7 @@ import com.pnas.common.error.ErrorCode;
 import com.pnas.server.audit.AuditService;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.blobstore.BlobStore;
+import com.pnas.server.blobstore.MaintenanceLock;
 import com.pnas.server.blobstore.Sha256;
 import com.pnas.server.common.MutationLock;
 import com.pnas.server.common.PnasProperties;
@@ -37,6 +38,7 @@ import java.util.UUID;
 @Service
 public class UploadService {
 
+    private final MaintenanceLock maintenance;
     private final UploadSessionRepository sessions;
     private final NodeRepository nodes;
     private final FileVersionRepository versions;
@@ -53,7 +55,9 @@ public class UploadService {
     public UploadService(UploadSessionRepository sessions, NodeRepository nodes,
                          FileVersionRepository versions, VersionWriter writer, FileEvents events,
                          BlobStore blobs, NodeAccess access, MutationLock lock, UserRepository users,
-                         AuditService audit, PlatformTransactionManager txManager, PnasProperties props) {
+                         AuditService audit, PlatformTransactionManager txManager, PnasProperties props,
+                         MaintenanceLock maintenance) {
+        this.maintenance = maintenance;
         this.sessions = sessions;
         this.nodes = nodes;
         this.versions = versions;
@@ -112,33 +116,36 @@ public class UploadService {
     /** 预检和登记使用独立快照；网络接收、哈希校验及去重期间不占事务或树锁。 */
     @Transactional(propagation = Propagation.NEVER)
     public void acceptChunk(UUID actorId, UUID uploadId, int seq, InputStream body, String sha256) {
-        long expected = shortTx.execute(status -> {
-            UploadSession s = lockOwned(uploadId, actorId);
-            requireOpen(s);
-            requireWriteOnDest(s);
-            if (chunkCount(s) == 0) {
-                throw new BusinessException(ErrorCode.CHUNK_INVALID, HttpStatus.BAD_REQUEST, "空文件无需上传分块");
+        try (var lease = maintenance.shared()) {
+            long expected = shortTx.execute(status -> {
+                UploadSession s = lockOwned(uploadId, actorId);
+                requireOpen(s);
+                requireWriteOnDest(s);
+                if (chunkCount(s) == 0) {
+                    throw new BusinessException(ErrorCode.CHUNK_INVALID, HttpStatus.BAD_REQUEST, "空文件无需上传分块");
+                }
+                return expectedChunkSize(s, seq);
+            });
+            try {
+                blobs.store(body, expected, sha256);
+            } catch (IOException e) {
+                throw new BusinessException(ErrorCode.CHUNK_INVALID, HttpStatus.BAD_REQUEST, "分块校验失败");
             }
-            return expectedChunkSize(s, seq);
-        });
-        try {
-            blobs.store(body, expected, sha256);
-        } catch (IOException e) {
-            throw new BusinessException(ErrorCode.CHUNK_INVALID, HttpStatus.BAD_REQUEST, "分块校验失败");
+            shortTx.executeWithoutResult(status -> {
+                UploadSession s = lockOwned(uploadId, actorId);
+                requireOpen(s);
+                requireWriteOnDest(s);
+                if (!s.getReceivedChunks().contains(seq)) s.getReceivedChunks().add(seq);
+                s.getChunkHashes().put(seq, sha256);
+                s.getChunkSizes().put(seq, expected);
+                s.setLastActivityAt(Instant.now());
+            });
         }
-        shortTx.executeWithoutResult(status -> {
-            UploadSession s = lockOwned(uploadId, actorId);
-            requireOpen(s);
-            requireWriteOnDest(s);
-            if (!s.getReceivedChunks().contains(seq)) s.getReceivedChunks().add(seq);
-            s.getChunkHashes().put(seq, sha256);
-            s.getChunkSizes().put(seq, expected);
-            s.setLastActivityAt(Instant.now());
-        });
     }
 
     @Transactional
     public Completed complete(UUID actorId, UUID uploadId) {
+        maintenance.sharedUntilCompletion();
         UploadSession s = lockOwned(uploadId, actorId);
         if ("COMPLETE".equals(s.getState())) return completedResult(s);
         requireOpen(s);

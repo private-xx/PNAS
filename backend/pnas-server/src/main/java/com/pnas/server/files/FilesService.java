@@ -4,6 +4,7 @@ import com.pnas.common.error.ErrorCode;
 import com.pnas.server.audit.AuditService;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.blobstore.BlobStore;
+import com.pnas.server.blobstore.MaintenanceLock;
 import com.pnas.server.common.MutationLock;
 import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.files.domain.FileVersion;
@@ -17,6 +18,7 @@ import com.pnas.server.stream.LibraryRepository;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -33,6 +35,7 @@ import java.util.UUID;
 @Service
 public class FilesService {
 
+    private final MaintenanceLock maintenance;
     private final NodeRepository nodes;
     private final FileVersionRepository versions;
     private final VersionChunkRepository chunks;
@@ -50,7 +53,8 @@ public class FilesService {
                         VersionChunkRepository chunks, BlobStore blobs,
                         AclService acl, UserRepository users, AuditService audit,
                         NodeAccess access, ShareService shares, MutationLock lock,
-                        LibraryRepository libraries, FileEvents events) {
+                        LibraryRepository libraries, FileEvents events, MaintenanceLock maintenance) {
+        this.maintenance = maintenance;
         this.libraries = libraries;
         this.events = events;
         this.nodes = nodes;
@@ -217,6 +221,8 @@ public class FilesService {
 
     /** 媒体 job 等内部受信调用:按版本打开完整内容流(不校验 ACL,不暴露给 HTTP 层)。 */
     public InputStream openVersion(UUID versionId) {
+        // 媒体入库在现有事务中读元数据并检查缩略图；转码和缩略图任务已有跨流租约。
+        if (TransactionSynchronizationManager.isActualTransactionActive()) maintenance.sharedUntilCompletion();
         return openParts(versionId, 0, Long.MAX_VALUE);
     }
 
@@ -240,7 +246,7 @@ public class FilesService {
             if (length <= 0) break;
             start = 0;
         }
-        return Streams.lazyConcat(parts);
+        return maintenance.protect(Streams.lazyConcat(parts));
     }
 
     private InputStream openPart(String hash, long offset) throws IOException {
@@ -248,9 +254,10 @@ public class FilesService {
         try {
             part.skipNBytes(offset);
             return part;
-        } catch (IOException | RuntimeException e) {
-            part.close();
-            throw e;
+        } catch (IOException | RuntimeException | Error e) {
+            try (part) {
+                throw e;
+            }
         }
     }
 

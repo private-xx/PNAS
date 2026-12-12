@@ -1,6 +1,7 @@
 package com.pnas.server.media.job;
 
 import com.pnas.server.blobstore.DerivedStore;
+import com.pnas.server.blobstore.MaintenanceLock;
 import com.pnas.server.common.PnasProperties;
 import com.pnas.server.files.FileVersionRepository;
 import com.pnas.server.files.FilesService;
@@ -38,6 +39,7 @@ public class MediaThumbHandler implements JobHandler {
     /** READY 要求两个尺寸都已有派生文件(scan 只入队这两个尺寸)。 */
     private static final int[] REQUIRED_SIZES = {256, 512};
 
+    private final MaintenanceLock maintenance;
     private final ThumbnailService thumbs;
     private final DerivedStore derived;
     private final FilesService files;
@@ -51,7 +53,8 @@ public class MediaThumbHandler implements JobHandler {
     public MediaThumbHandler(ThumbnailService thumbs, DerivedStore derived, FilesService files,
                              NodeRepository nodes, FileVersionRepository versions,
                              MediaAssetRepository assets, ExifReader exifReader,
-                             FfmpegThumbnailRenderer ffmpeg, PnasProperties properties) {
+                             FfmpegThumbnailRenderer ffmpeg, PnasProperties properties, MaintenanceLock maintenance) {
+        this.maintenance = maintenance;
         this.thumbs = thumbs;
         this.derived = derived;
         this.files = files;
@@ -70,6 +73,12 @@ public class MediaThumbHandler implements JobHandler {
 
     @Override
     public Map<String, Object> run(Job job) throws IOException {
+        try (var lease = maintenance.shared()) {
+            return generate(job);
+        }
+    }
+
+    private Map<String, Object> generate(Job job) throws IOException {
         UUID nodeId = UUID.fromString((String) job.getPayload().get("nodeId"));
         UUID versionId = UUID.fromString((String) job.getPayload().get("versionId"));
         int size = ((Number) job.getPayload().get("size")).intValue();

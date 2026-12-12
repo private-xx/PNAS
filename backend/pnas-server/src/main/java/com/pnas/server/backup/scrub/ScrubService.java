@@ -4,6 +4,7 @@ import com.pnas.common.error.ErrorCode;
 import com.pnas.server.audit.AuditService;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.blobstore.BlobStore;
+import com.pnas.server.blobstore.MaintenanceLock;
 import com.pnas.server.blobstore.Sha256;
 import com.pnas.server.common.PnasProperties;
 import com.pnas.server.common.error.BusinessException;
@@ -47,6 +48,7 @@ public class ScrubService {
     private static final String BLOCKS = "select distinct blob_hash, size_bytes from version_chunks";
     private static final String ORDER_AND_LIMIT = " order by blob_hash, size_bytes limit ?";
 
+    private final MaintenanceLock maintenance;
     private final ScrubRunRepository runs;
     private final BlobStore blobs;
     private final ObjectProvider<JobService> jobs;
@@ -59,7 +61,8 @@ public class ScrubService {
 
     ScrubService(ScrubRunRepository runs, BlobStore blobs, ObjectProvider<JobService> jobs, AuditService audit,
                  NotificationService notifications, JdbcTemplate jdbc, PnasProperties properties,
-                 PlatformTransactionManager transactionManager) {
+                 PlatformTransactionManager transactionManager, MaintenanceLock maintenance) {
+        this.maintenance = maintenance;
         this.runs = runs;
         this.blobs = blobs;
         this.jobs = jobs;
@@ -101,6 +104,7 @@ public class ScrubService {
 
     public ScrubRun execute() {
         return scanTransaction.execute(scan -> {
+            maintenance.sharedUntilCompletion();
             // 重试或强制执行也须竞争同一把锁。未获锁的任务交由队列退避。
             if (!runs.tryLockExecution()) throw new IllegalStateException("已有完整性巡检正在执行");
 

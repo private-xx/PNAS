@@ -2,6 +2,8 @@ package com.pnas.server.backup.outbound;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.pnas.server.blobstore.BlobStore;
+import com.pnas.server.blobstore.MaintenanceLock;
 import com.pnas.server.blobstore.Sha256;
 import com.pnas.server.common.PnasProperties;
 import com.pnas.server.job.JobService;
@@ -12,6 +14,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.mock.mockito.SpyBean;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.annotation.DirtiesContext;
@@ -37,6 +40,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.zip.GZIPInputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.doAnswer;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -71,6 +75,9 @@ class OutboundBackupIntegrationTest {
     @Autowired JobService jobs;
     @Autowired OutboundBackupService backup;
     @Autowired PnasProperties properties;
+    @Autowired OutboundSnapshotStore snapshots;
+    @Autowired MaintenanceLock lock;
+    @SpyBean BlobStore source;
     @TempDir Path temp;
 
     private Auth admin;
@@ -81,6 +88,15 @@ class OutboundBackupIntegrationTest {
         jdbc.update("delete from outbound_backup_targets");
         jdbc.update("delete from notifications where category = 'OUTBOUND_BACKUP_FAILED'");
         admin = login("admin", "admin-secret");
+    }
+
+    private void assertProtected() {
+        var exclusive = lock.tryExclusive();
+        try {
+            assertThat(exclusive).isEmpty();
+        } finally {
+            exclusive.ifPresent(MaintenanceLock.Lease::close);
+        }
     }
 
     @Test
@@ -226,6 +242,37 @@ class OutboundBackupIntegrationTest {
     }
 
     @Test
+    void snapshotHoldsLeaseThroughLastCopy() throws Exception {
+        var hashes = List.of(upload("快照甲"), upload("快照乙")).stream().sorted().toList();
+        var copying = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var run = new OutboundBackupRun(UUID.randomUUID(), OutboundTriggerMode.MANUAL);
+        doAnswer(call -> {
+            copying.countDown();
+            assertThat(resume.await(15, TimeUnit.SECONDS)).isTrue();
+            return call.callRealMethod();
+        }).when(source).open(hashes.getLast());
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            var result = worker.submit(() -> {
+                snapshots.publish(temp, 1, run);
+                return run.getBlobsCopied();
+            });
+            try {
+                assertThat(copying.await(15, TimeUnit.SECONDS)).isTrue();
+                assertThat(run.getDbBytes()).isPositive();
+                assertThat(run.getBlobsCopied()).isEqualTo(run.getBlobsTotal() - 1);
+                assertProtected();
+            } finally {
+                resume.countDown();
+            }
+            assertThat(result.get(15, TimeUnit.SECONDS)).isEqualTo(2);
+            lock.tryExclusive().orElseThrow().close();
+        } finally {
+            unreference(hashes.getFirst(), hashes.getLast());
+        }
+    }
+
+    @Test
     void backsUpRealSqlReusesVerifiedBlobsAndRepairsCorruption() throws Exception {
         String hash = upload("first");
         Path root = canonical(temp.resolve("target"));
@@ -341,6 +388,7 @@ class OutboundBackupIntegrationTest {
                 """, Integer.class, id)).isEqualTo(2);
         } finally {
             unreference(hash);
+            lock.tryExclusive().orElseThrow().close();
         }
     }
 

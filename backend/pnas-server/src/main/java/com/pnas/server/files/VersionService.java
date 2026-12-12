@@ -3,6 +3,7 @@ package com.pnas.server.files;
 import com.pnas.common.error.ErrorCode;
 import com.pnas.server.audit.AuditService;
 import com.pnas.server.auth.SessionPrincipal;
+import com.pnas.server.blobstore.MaintenanceLock;
 import com.pnas.server.common.MutationLock;
 import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.files.FilesService.VersionDto;
@@ -21,6 +22,7 @@ import java.util.UUID;
 
 @Service
 public class VersionService {
+    private final MaintenanceLock maintenance;
     private final FilesService files;
     private final NodeAccess access;
     private final FileVersionRepository versions;
@@ -31,7 +33,9 @@ public class VersionService {
     private final EntityManager em;
 
     public VersionService(FilesService files, NodeAccess access, FileVersionRepository versions, MutationLock lock,
-                          VersionWriter writer, FileEvents events, AuditService audit, EntityManager em) {
+                          VersionWriter writer, FileEvents events, AuditService audit, EntityManager em,
+                          MaintenanceLock maintenance) {
+        this.maintenance = maintenance;
         this.files = files;
         this.access = access;
         this.versions = versions;
@@ -82,6 +86,7 @@ public class VersionService {
 
     @Transactional
     public VersionDto rollback(SessionPrincipal me, UUID id, int no, int expectedCurrentVersionNo) {
+        maintenance.sharedUntilCompletion();
         requirePositive(expectedCurrentVersionNo);
         lock.acquire();
         var file = files.requireNodeForUpdate(id);

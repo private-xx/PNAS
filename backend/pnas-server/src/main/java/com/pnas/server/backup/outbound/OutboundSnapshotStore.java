@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.pnas.server.blobstore.BlobStore;
+import com.pnas.server.blobstore.MaintenanceLock;
 import com.pnas.server.blobstore.Sha256;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -50,13 +51,16 @@ class OutboundSnapshotStore {
     private static final DateTimeFormatter SNAPSHOT_TIME =
         DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH-mm-ss.SSS'Z'").withZone(ZoneOffset.UTC);
 
+    private final MaintenanceLock maintenance;
     private final DataSource dataSource;
     private final DatabaseDumper dumper;
     private final BlobStore source;
     private final ObjectMapper json;
     private final ObjectReader manifestReader;
 
-    OutboundSnapshotStore(DataSource dataSource, DatabaseDumper dumper, BlobStore source, ObjectMapper json) {
+    OutboundSnapshotStore(DataSource dataSource, DatabaseDumper dumper, BlobStore source, ObjectMapper json,
+                          MaintenanceLock maintenance) {
+        this.maintenance = maintenance;
         this.dataSource = dataSource;
         this.dumper = dumper;
         this.source = source;
@@ -88,10 +92,14 @@ class OutboundSnapshotStore {
         String id = nextSnapshotId(snapshots, createdAt);
         Path staging = Files.createDirectory(tmp.resolve("snap-" + id));
         try {
-            DatabaseSnapshot db = exportDatabase(staging.resolve(DB_FILE));
-            run.recordDatabase(db.dump().bytes(), db.blobs().size());
-            for (Blob blob : db.blobs()) {
-                syncBlob(pool, tmp, blob, run);
+            DatabaseSnapshot db;
+            // 导出事务提交后仍要读取源块；目标端发布、轮转不占用源端保护。
+            try (var lease = maintenance.shared()) {
+                db = exportDatabase(staging.resolve(DB_FILE));
+                run.recordDatabase(db.dump().bytes(), db.blobs().size());
+                for (Blob blob : db.blobs()) {
+                    syncBlob(pool, tmp, blob, run);
+                }
             }
             json.writeValue(staging.resolve(MANIFEST_FILE).toFile(), new Manifest(1, id, createdAt.toString(), DB_FILE,
                 db.dump().bytes(), db.dump().sha256(), db.blobs().size(), db.blobs()));

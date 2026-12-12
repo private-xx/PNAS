@@ -2,6 +2,7 @@ package com.pnas.server.media;
 
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.blobstore.DerivedStore;
+import com.pnas.server.blobstore.MaintenanceLock;
 import com.pnas.server.common.error.BusinessException;
 import com.pnas.common.error.ErrorCode;
 import com.pnas.server.files.VersionService;
@@ -31,12 +32,15 @@ import java.util.UUID;
 @RequestMapping("/api/v1/media")
 public class MediaController {
 
+    private final MaintenanceLock maintenance;
     private final MediaTimelineService timeline;
     private final DerivedStore derived;
     private final VersionService versions;
     private final JobService jobs;
 
-    public MediaController(MediaTimelineService timeline, DerivedStore derived, VersionService versions, JobService jobs) {
+    public MediaController(MediaTimelineService timeline, DerivedStore derived, VersionService versions, JobService jobs,
+                           MaintenanceLock maintenance) {
+        this.maintenance = maintenance;
         this.timeline = timeline;
         this.versions = versions;
         this.derived = derived;
@@ -99,7 +103,7 @@ public class MediaController {
         if (etag.equals(ifNoneMatch)) {
             return ResponseEntity.status(HttpStatus.NOT_MODIFIED).eTag(etag).build();
         }
-        try (InputStream in = derived.open(sha, size)) {
+        try (var lease = maintenance.shared(); InputStream in = derived.open(sha, size)) {
             return ResponseEntity.ok()
                 .eTag(etag)
                 .header(HttpHeaders.CACHE_CONTROL, "private, max-age=604800")
