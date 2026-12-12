@@ -39,11 +39,8 @@ public class StorageAdminController {
         boolean preview = !body.has("dryRun") || flag(body, "dryRun");
         Integer trial = body.has("retentionDays") ? days(body) : null;
         if (trial != null && (!preview || !"TRASH".equals(type))) throw invalid();
-        if ("GC".equals(type)) {
-            throw new BusinessException(ErrorCode.CONFLICT, HttpStatus.CONFLICT, "物理回收尚未启用");
-        }
-        if (!"TRASH".equals(type)) throw invalid();
-        return Map.of("jobId", scheduler.request(me, preview, trial));
+        if (!"GC".equals(type) && !"TRASH".equals(type)) throw invalid();
+        return Map.of("jobId", scheduler.request(me, type, preview, trial));
     }
 
     // 不允许 JSON 的 0、空字符串等被自动转换为 false，意外触发实删。

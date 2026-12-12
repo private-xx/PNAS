@@ -17,6 +17,26 @@ class SchemaMigrationTest extends AbstractIntegrationTest {
     @Autowired JdbcTemplate jdbc;
 
     @Test
+    void gcUpgradesV13WithoutInheritingEvidence() {
+        var flyway = Flyway.configure().dataSource(jdbc.getDataSource()).schemas("gc_upgrade");
+        flyway.target("13").load().migrate();
+        flyway.target("14").load().migrate();
+        assertThat(columnsOf("gc_candidates")).contains("kind", "sha", "variant", "first_seen", "identity", "bytes",
+            "first_scan", "last_scan", "epoch");
+        for (String schema : List.of("public", "gc_upgrade")) {
+            var indexes = jdbc.queryForList("select indexdef from pg_indexes where schemaname=?", String.class, schema);
+            assertThat(indexes).anyMatch(i -> i.contains("gc_candidates USING btree (kind, sha, variant)"));
+            assertThat(indexes).anyMatch(i -> i.contains("upload_sessions USING gin") && i.contains("chunk_hashes"));
+            assertThat(indexes).anyMatch(i -> i.contains("upload_sessions USING btree (last_activity_at"));
+        }
+        assertThat(jdbc.queryForList("select * from gc_upgrade.gc_candidates")).isEmpty();
+        assertThatThrownBy(() -> jdbc.update("""
+            insert into gc_upgrade.gc_candidates(kind,sha,variant,first_seen,identity,bytes,first_scan,last_scan,epoch)
+            values ('THUMB',repeat('a',64),'128',now(),repeat('b',64),1,gen_random_uuid(),gen_random_uuid(),gen_random_uuid())
+            """)).isInstanceOf(DataAccessException.class);
+    }
+
+    @Test
     void expiryUpgradeIndexesOldTrashWithoutEnablingDeletion() {
         var flyway = Flyway.configure().dataSource(jdbc.getDataSource()).schemas("expiry_upgrade");
         flyway.target("12").load().migrate();

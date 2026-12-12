@@ -38,6 +38,10 @@ public class MaintenanceLock {
 
     public interface Lease extends AutoCloseable {
         @Override void close();
+
+        default void verifyExclusive() {
+            throw new IllegalStateException("未持有源数据排他保护");
+        }
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
@@ -59,7 +63,7 @@ public class MaintenanceLock {
         leases++;
         try {
             if (leases == 1) readers = acquire(true).orElseThrow();
-            else verifySharedSession();
+            else verifySession(readers, "ShareLock");
         } catch (RuntimeException | Error e) {
             leases--;
             throw e;
@@ -68,20 +72,20 @@ public class MaintenanceLock {
     }
 
     /** 不重新申请锁：排他等待者可能正排在旧租约后面。只在原会话上验证持锁事实。 */
-    private void verifySharedSession() {
-        try (var statement = readers.createStatement()) {
+    private static void verifySession(Connection session, String mode) {
+        try (var statement = session.createStatement()) {
             statement.setQueryTimeout(3);
             try (var rows = statement.executeQuery("""
                 select exists(select 1 from pg_locks where pid=pg_backend_pid() and locktype='advisory'
-                    and granted and mode='ShareLock' and objsubid=1
+                    and granted and mode='%s' and objsubid=1
                     and (classid::bigint << 32 | objid::bigint) = %s)
-                """.formatted(KEY))) {
+                """.formatted(mode, KEY))) {
                 if (!rows.next() || !rows.getBoolean(1)) {
-                    throw new DataAccessResourceFailureException("源数据共享维护锁已丢失");
+                    throw new DataAccessResourceFailureException("源数据维护锁已丢失");
                 }
             }
         } catch (SQLException e) {
-            throw new DataAccessResourceFailureException("无法验证源数据共享维护锁", e);
+            throw new DataAccessResourceFailureException("无法验证源数据维护锁", e);
         }
     }
 
@@ -133,7 +137,11 @@ public class MaintenanceLock {
                 release(connection, false);
                 return Optional.empty();
             }
-            return Optional.of(once(() -> release(connection, false)));
+            return Optional.of(new Lease() {
+                private final Lease releaseOnce = once(() -> release(connection, false));
+                @Override public void verifyExclusive() { verifySession(connection, "ExclusiveLock"); }
+                @Override public void close() { releaseOnce.close(); }
+            });
         });
     }
 

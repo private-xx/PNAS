@@ -9,6 +9,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 public interface JobRepository extends JpaRepository<Job, UUID> {
@@ -23,6 +24,35 @@ public interface JobRepository extends JpaRepository<Job, UUID> {
         where j.id = :id and j.attempt = :previousAttempt and j.nextRunAt <= :at and j.state in ('QUEUED', 'FAILED')
         """)
     int claimDue(UUID id, int previousAttempt, Instant at);
+
+    /** 仅探测维护任务。与领取时的会话锁互斥，不凭 started_at 猜测执行者是否存活。 */
+    @Modifying
+    @Transactional
+    @Query(value = """
+        update jobs set state='FAILED', error='维护任务执行中断', next_run_at=now()
+        where type in ('trash.expire','storage.gc') and state='RUNNING'
+            and pg_try_advisory_xact_lock(hashtextextended('pnas:maintenance-job:' || id, 0))
+        """, nativeQuery = true)
+    int recoverInterruptedMaintenance();
+
+    @Query(value = """
+        select exists(select 1 from jobs j join pg_locks l on
+            (l.classid::bigint << 32 | l.objid::bigint)=hashtextextended('pnas:maintenance-job:' || j.id, 0)
+            where j.id=:id and j.state='RUNNING' and j.attempt=:attempt and l.locktype='advisory'
+              and l.database=(select oid from pg_database where datname=current_database())
+              and l.granted and l.objsubid=1 and l.mode='ExclusiveLock')
+        """, nativeQuery = true)
+    boolean holdsMaintenanceJob(UUID id, int attempt);
+
+    @Modifying
+    @Transactional
+    @Query("""
+        update Job j set j.state = :state, j.error = :error, j.finishedAt = :finishedAt,
+            j.nextRunAt = :nextRunAt, j.result = :result
+        where j.id = :id and j.state = 'RUNNING' and j.attempt = :attempt
+        """)
+    int finishMaintenance(UUID id, int attempt, String state, String error, Instant finishedAt, Instant nextRunAt,
+                          Map<String, Object> result);
 
     @Query(value = """
         select exists (select 1 from jobs where type = :type and state in ('QUEUED', 'RUNNING')

@@ -7,10 +7,14 @@ import jakarta.persistence.EntityManager;
 import jakarta.persistence.LockModeType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.autoconfigure.jdbc.DataSourceProperties;
 import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import javax.sql.DataSource;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -31,10 +35,14 @@ public class JobService {
     private static final Logger log = LoggerFactory.getLogger(JobService.class);
 
     private final JobRepository jobs;
+    private final DataSource sessions;
     private final EntityManager entityManager;
     private final Map<String, JobHandler> handlers = new LinkedHashMap<>();
 
-    public JobService(JobRepository jobs, List<JobHandler> handlerList, EntityManager entityManager) {
+    public JobService(JobRepository jobs, List<JobHandler> handlerList, EntityManager entityManager,
+                      DataSourceProperties properties) {
+        this.sessions = new DriverManagerDataSource(properties.determineUrl(), properties.determineUsername(),
+            properties.determinePassword());
         this.entityManager = entityManager;
         this.jobs = jobs;
         for (JobHandler h : handlerList) {
@@ -64,18 +72,45 @@ public class JobService {
 
     /** 执行一批到期任务(QUEUED 首发 + FAILED 重试);由调度器或测试钩子调用。 */
     public int runDue() {
+        jobs.recoverInterruptedMaintenance();
         List<Job> due = jobs.findTop20ByStateInAndNextRunAtLessThanEqualOrderByPriorityDescNextRunAtAsc(
             List.of(Job.QUEUED, Job.FAILED), Instant.now());
         int executed = 0;
         for (Job job : due) {
-            Instant now = Instant.now();
-            if (jobs.claimDue(job.getId(), job.getAttempt(), now) == 1) {
-                job.markRunning(now);
-                execute(job);
-                executed++;
-            }
+            if (run(job, false)) executed++;
         }
         return executed;
+    }
+
+    private boolean run(Job job, boolean force) {
+        if (!isMaintenance(job)) return claimAndExecute(job, force);
+        // 先锁再提交 RUNNING，终态提交后才物理关闭。长任务不占用业务池，也不把会话锁还给池。
+        try (var session = sessions.getConnection(); var lock = session.prepareStatement(
+                "select pg_try_advisory_lock(hashtextextended('pnas:maintenance-job:' || ?::text, 0))")) {
+            // 预览和实删共用候选集，不能交错覆盖 last_scan。竞争者仍保持排队，不消耗尝试次数。
+            if ("storage.gc".equals(job.getType())) {
+                try (var scan = session.createStatement(); var rows = scan.executeQuery(
+                        "select pg_try_advisory_lock(hashtextextended('pnas:gc-scan', 0))")) {
+                    if (!rows.next() || !rows.getBoolean(1)) return false;
+                }
+            }
+            lock.setObject(1, job.getId());
+            try (var result = lock.executeQuery()) {
+                if (!result.next() || !result.getBoolean(1)) return false;
+            }
+            return claimAndExecute(job, force);
+        } catch (SQLException e) {
+            throw new IllegalStateException("维护任务会话锁不可用", e);
+        }
+    }
+
+    private boolean claimAndExecute(Job job, boolean force) {
+        Instant now = Instant.now();
+        if (force && job.getNextRunAt().isAfter(now)) now = job.getNextRunAt();
+        if (jobs.claimDue(job.getId(), job.getAttempt(), now) != 1) return false;
+        job.markRunning(now);
+        execute(job);
+        return true;
     }
 
     /** 测试钩子:同步跑一批到期任务(等价于调度器一轮)。 */
@@ -84,9 +119,13 @@ public class JobService {
     }
 
     /** 测试钩子:忽略退避时间,立即执行指定任务一次。 */
-    @Transactional
     public void forceRun(UUID id) {
         Job job = require(id);
+        if (isMaintenance(job)) {
+            run(job, true);
+            return;
+        }
+        // 普通任务的测试钩子也允许完成已经单独领取的任务。
         job.setNextRunAt(Instant.now());
         job.markRunning(Instant.now());
         jobs.save(job);
@@ -167,12 +206,22 @@ public class JobService {
             job.markSuccess(result, Instant.now());
         } catch (Exception e) {
             String message = e.getClass().getSimpleName() + ": " + e.getMessage();
-            log.warn("任务失败 id={} type={} attempt={}/{}: {}", job.getId(), job.getType(),
-                job.getAttempt(), job.getMaxAttempts(), message, e);
+            if (isMaintenance(job)) {
+                message = "维护任务执行失败";
+                log.warn("维护任务失败 id={} type={} attempt={}", job.getId(), job.getType(), job.getAttempt());
+            } else {
+                log.warn("任务失败 id={} type={} attempt={}/{}: {}", job.getId(), job.getType(),
+                    job.getAttempt(), job.getMaxAttempts(), message, e);
+            }
             job.markFailed(message, Instant.now(),
                 Instant.now().plusSeconds((long) BACKOFF_SECONDS * Math.max(1, job.getAttempt())));
         }
-        jobs.save(job);
+        if (isMaintenance(job)) {
+            jobs.finishMaintenance(job.getId(), job.getAttempt(), job.getState(), job.getError(), job.getFinishedAt(),
+                job.getNextRunAt(), job.getResult());
+        } else {
+            jobs.save(job);
+        }
     }
 
     private Job require(UUID id) {

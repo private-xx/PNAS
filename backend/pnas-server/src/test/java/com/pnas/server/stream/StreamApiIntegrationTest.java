@@ -2,7 +2,7 @@ package com.pnas.server.stream;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.pnas.server.AbstractIntegrationTest;
+import com.pnas.server.GcTestSupport;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.blobstore.DerivedStore;
 import com.pnas.server.blobstore.MaintenanceLock;
@@ -70,8 +70,10 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @AutoConfigureMockMvc
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
-class StreamApiIntegrationTest extends AbstractIntegrationTest {
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+    properties = {"spring.flyway.default-schema=gc_stream", "spring.datasource.hikari.schema=gc_stream"})
+class StreamApiIntegrationTest extends GcTestSupport {
+    @Override protected String schema() { return "gc_stream"; }
 
     private static final String STREAM = "/api/v1/stream";
     private static final String PLAYLIST_TYPE = "application/vnd.apple.mpegurl";
@@ -442,10 +444,19 @@ class StreamApiIntegrationTest extends AbstractIntegrationTest {
         var version = versions.findTopByNodeIdOrderByVersionNoDesc(node).orElseThrow();
         Path bundle = derived.transcodeDir(version.getManifestSha256());
         assertThat(bundle.resolve("master.m3u8")).exists();
+        enableGc();
+        gc(true);
+        org.mockito.Mockito.when(clock.instant()).thenReturn(START.plusSeconds(86400));
+        gc(false);
+        assertThat(bundle.resolve("master.m3u8")).exists();
         versions.deleteById(version.getId());
+        gc(false);
         assertThat(TranscodeService.class.getDeclaredMethods())
             .noneMatch(method -> method.isAnnotationPresent(org.springframework.scheduling.annotation.Scheduled.class));
         assertThat(bundle.resolve("master.m3u8")).exists();
+        org.mockito.Mockito.when(clock.instant()).thenReturn(START.plusSeconds(172800));
+        gc(false);
+        assertThat(bundle).doesNotExist();
     }
 
     @Test

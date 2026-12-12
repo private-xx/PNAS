@@ -164,11 +164,16 @@ class StoragePolicyIntegrationTest extends TrashTestBase {
         }
         assertThat(nodes.existsById(old)).isTrue();
         assertThat(body(as(admin, get(POLICY))).get("retentionDays").intValue()).isEqualTo(30);
+        String realGc = "{\"type\":\"GC\",\"dryRun\":false}";
+        as(admin, post(MAINTAIN).content(realGc)).andExpect(status().isConflict());
+        UUID preview = enqueue("{\"type\":\"GC\"}");
+        assertThat(jobs.get(preview).orElseThrow().getPayload()).containsEntry("dryRun", true);
         policy(3650, false, true).andExpect(status().isOk());
-        for (String gc : List.of("{\"type\":\"GC\"}", "{\"type\":\"GC\",\"dryRun\":false}")) {
-            as(admin, post(MAINTAIN).content(gc)).andExpect(status().isConflict());
-        }
-        assertThat(jdbc.queryForObject("select count(*) from jobs where type='storage.gc'", Integer.class)).isZero();
+        UUID real = enqueue(realGc);
+        assertThat(real).isNotEqualTo(preview).isEqualTo(enqueue(realGc));
+        as(admin, post("/api/v1/jobs/{id}/cancel", real)).andExpect(status().isOk());
+        policy(3650, false, false).andExpect(status().isOk());
+        as(admin, post("/api/v1/jobs/{id}/retry", real)).andExpect(status().isConflict());
         policy(1, true, false).andExpect(status().isOk());
         assertThat(run(enqueue("{\"type\":\"TRASH\"}")).get("deleted").intValue()).isZero();
         UUID pending = enqueue(DELETE);
@@ -198,7 +203,7 @@ class StoragePolicyIntegrationTest extends TrashTestBase {
                     .andExpect(status().isForbidden());
             }
             if (type.equals("storage.gc")) {
-                as(admin, post("/api/v1/jobs/{id}/retry", id)).andExpect(status().isConflict());
+                as(admin, post("/api/v1/jobs/{id}/retry", id)).andExpect(status().isOk());
             }
         }
     }
@@ -209,6 +214,8 @@ class StoragePolicyIntegrationTest extends TrashTestBase {
         UUID due = trash(dir(home), DUE);
         scheduler.daily();
         scheduler.daily();
+        assertThat(jdbc.queryForList("select id from jobs where type='storage.gc' and payload->>'dryRun'='true'"))
+            .hasSize(1);
         var queued = jdbc.queryForList("select id from jobs where type='trash.expire'", UUID.class);
         assertThat(queued).hasSize(1);
         assertThat(run(queued.getFirst()).get("dryRun").booleanValue()).isTrue();

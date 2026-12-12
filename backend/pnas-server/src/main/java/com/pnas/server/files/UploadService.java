@@ -24,6 +24,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -51,12 +52,14 @@ public class UploadService {
     private final AuditService audit;
     private final TransactionTemplate shortTx;
     private final int chunkSize;
+    private final Clock clock;
 
     public UploadService(UploadSessionRepository sessions, NodeRepository nodes,
                          FileVersionRepository versions, VersionWriter writer, FileEvents events,
                          BlobStore blobs, NodeAccess access, MutationLock lock, UserRepository users,
                          AuditService audit, PlatformTransactionManager txManager, PnasProperties props,
-                         MaintenanceLock maintenance) {
+                         MaintenanceLock maintenance, Clock clock) {
+        this.clock = clock;
         this.maintenance = maintenance;
         this.sessions = sessions;
         this.nodes = nodes;
@@ -107,6 +110,7 @@ public class UploadService {
         s.setSourceMtime(sourceMtime);
         s.setChunkSize(chunkSize);
         s.setState("OPEN");
+        s.setLastActivityAt(clock.instant());
         s.setReceivedChunks(new ArrayList<>());
         s.setChunkHashes(new HashMap<>());
         s.setChunkSizes(new HashMap<>());
@@ -138,7 +142,7 @@ public class UploadService {
                 if (!s.getReceivedChunks().contains(seq)) s.getReceivedChunks().add(seq);
                 s.getChunkHashes().put(seq, sha256);
                 s.getChunkSizes().put(seq, expected);
-                s.setLastActivityAt(Instant.now());
+                s.setLastActivityAt(clock.instant());
             });
         }
     }

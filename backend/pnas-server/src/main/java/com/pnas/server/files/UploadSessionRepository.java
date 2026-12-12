@@ -8,11 +8,27 @@ import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
 public interface UploadSessionRepository extends JpaRepository<UploadSession, UUID> {
+
+    @Query(value = """
+        select id from (select id from upload_sessions where state='OPEN' and last_activity_at<=:cutoff
+            order by last_activity_at,id limit :limit) idle order by id
+        """, nativeQuery = true)
+    List<UUID> idle(Instant cutoff, int limit);
+
+    /** 与上传完成同序：树锁之后先按 UUID 锁整批目标节点，再按 UUID 锁会话。 */
+    @Query(value = """
+        select n.id from nodes n where exists (
+            select 1 from upload_sessions s where s.id in (:ids) and s.state='OPEN'
+                and (n.id=s.dest_parent_id or (n.parent_id=s.dest_parent_id and n.name=s.filename and n.trashed_at is null))
+        ) order by n.id for update of n
+        """, nativeQuery = true)
+    List<UUID> lockIdleDestinations(List<UUID> ids);
 
     /** 只投影确定锁范围所需的字段，避免锁会话前把未加锁的实体放进一级缓存。 */
     interface LockHint {

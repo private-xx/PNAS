@@ -2,7 +2,7 @@ package com.pnas.server.stream;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.pnas.server.AbstractIntegrationTest;
+import com.pnas.server.GcTestSupport;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.blobstore.Sha256;
 import com.pnas.server.files.FilesService;
@@ -18,6 +18,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mock.web.MockHttpServletResponse;
@@ -42,7 +43,9 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @AutoConfigureMockMvc
-class LibraryApiIntegrationTest extends AbstractIntegrationTest {
+@SpringBootTest(properties = {"spring.flyway.default-schema=gc_library", "spring.datasource.hikari.schema=gc_library"})
+class LibraryApiIntegrationTest extends GcTestSupport {
+    @Override protected String schema() { return "gc_library"; }
 
     private static final String LIBRARIES = "/api/v1/libraries";
     private static final String PROGRESS = "/api/v1/stream/progress/";
@@ -132,7 +135,7 @@ class LibraryApiIntegrationTest extends AbstractIntegrationTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"文件", "父目录", "库根", "库上级"})
-    void manualItemSurvivesParentTrash(String level) throws Exception {
+    void manualPosterSurvivesGcAndRestore(String level) throws Exception {
         Auth admin = admin();
         UUID ancestor = dir(admin, null);
         UUID root = dir(admin, ancestor);
@@ -167,6 +170,11 @@ class LibraryApiIntegrationTest extends AbstractIntegrationTest {
             list.andExpect(jsonPath(selector + ".itemCount").value(org.hamcrest.Matchers.contains(0)));
         }
 
+        enableGc();
+        gc(true);
+        org.mockito.Mockito.when(clock.instant()).thenReturn(START.plusSeconds(86400));
+        gc(false);
+        assertThat(jdbc.queryForList("select sha from gc_candidates where kind='POSTER' and sha=?", sha)).isEmpty();
         files.restore(admin.principal(), selected);
         runQueuedScan(library);
         var restored = body(request(admin, get(library + "/items"), null).andExpect(status().isOk())
@@ -178,6 +186,27 @@ class LibraryApiIntegrationTest extends AbstractIntegrationTest {
         assertThat(restored.get("posterSha").asText()).isEqualTo(sha);
         assertThat(Sha256.hex(request(admin, get(poster), null).andExpect(status().isOk())
             .andReturn().getResponse().getContentAsByteArray())).isEqualTo(sha);
+    }
+
+    @Test
+    void publishingExistingPosterImmediatelyInvalidatesCandidate() throws Exception {
+        Auth admin = admin();
+        UUID root = dir(admin, null);
+        upload(admin, root, "电影.mp4", new byte[]{1});
+        String library = create(admin, root, "MOVIE");
+        scan(admin, library);
+        String item = item(admin, library, "电影");
+        String poster = item + "/poster";
+        byte[] jpeg = TestImages.plainJpeg(53, 21);
+        poster(admin, poster, jpeg).andExpect(status().isOk());
+        String sha = Sha256.hex(request(admin, get(poster), null).andExpect(status().isOk())
+            .andReturn().getResponse().getContentAsByteArray());
+        jdbc.update("update library_items set poster_sha=null where id=?",
+            UUID.fromString(item.substring(item.lastIndexOf('/') + 1)));
+        gc(true);
+        assertThat(jdbc.queryForList("select sha from gc_candidates where kind='POSTER' and sha=?", sha)).hasSize(1);
+        poster(admin, poster, jpeg).andExpect(status().isOk());
+        assertThat(jdbc.queryForList("select sha from gc_candidates where kind='POSTER' and sha=?", sha)).isEmpty();
     }
 
     @Test
