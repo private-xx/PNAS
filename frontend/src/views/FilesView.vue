@@ -5,6 +5,9 @@ import * as nodesApi from '@/api/nodes'
 import { errorMessage } from '@/api/http'
 import { sizeText } from '@/utils/format'
 import { useUploader } from '@/components/ChunkUploader'
+import TransferDialog from '@/components/TransferDialog.vue'
+import VersionDialog from '@/components/VersionDialog.vue'
+import { labels, statuses, type BatchAction, type BatchResult } from '@/components/fileBatch'
 import ShareDialog from '@/components/ShareDialog.vue'
 import { isAccessLost, useFileLocation, type FileArea } from '@/components/useFileLocation'
 
@@ -18,9 +21,32 @@ const sharing = ref<nodesApi.NodeDto | null>(null)
 const newDirName = ref('')
 const fileInput = ref<HTMLInputElement | null>(null)
 const dragActive = ref(false)
-const versions = ref<nodesApi.VersionDto[]>([])
-const versionsVisible = ref(false)
-const versionsTitle = ref('')
+const historyNode = ref<nodesApi.NodeDto | null>(null)
+const selected = ref<nodesApi.NodeDto[]>([])
+const batch = ref<{ op: BatchAction; rows: nodesApi.NodeDto[] } | null>(null)
+const lostResults = ref('')
+const actions = computed<BatchAction[]>(() => area.value === 'trash'
+  ? ['restore', 'permanent'] : atSharedEntry.value ? ['copy'] : ['move', 'copy', 'trash'])
+const commonActions = computed(() => actions.value.filter(op => selected.value.every(row => allows(row, op))))
+
+function allows(row: nodesApi.NodeDto, op: BatchAction) {
+  return row.capabilities.includes(op.toUpperCase()) && (op !== 'permanent' || !!row.trashedAt)
+}
+
+function selectable(row: nodesApi.NodeDto) {
+  return actions.value.some(op => allows(row, op))
+}
+
+function begin(op: BatchAction, rows: nodesApi.NodeDto[]) {
+  if (!rows.length || !rows.every(row => allows(row, op))) return
+  batch.value = { op, rows: [...rows] }
+}
+
+function batchLost(results: BatchResult[]) {
+  void backToEntry()
+  // 失权后仅按原顺序保留结果，不再显示名称、错误详情或重试入口。
+  lostResults.value = results.map((row, i) => `第 ${i + 1} 项：${statuses[row.status]}`).join('；')
+}
 
 const { tasks, enqueue, retryTask, cancelTask, clearFinished } = useUploader(
   () => uploadParentId.value,
@@ -35,27 +61,16 @@ const { tasks, enqueue, retryTask, cancelTask, clearFinished } = useUploader(
 watch(crumbs, () => {
   newDirName.value = ''
   sharing.value = null
-  versionsVisible.value = false
-  versions.value = []
+  historyNode.value = null
+  batch.value = null
+  lostResults.value = ''
   dragActive.value = false
-})
+}, { flush: 'sync' })
+watch(nodes, () => { selected.value = [] })
 
 function actionError(reason: unknown, fallback: string) {
   if (isAccessLost(reason)) void backToEntry()
   else ElMessage.error(errorMessage(reason, fallback))
-}
-
-async function openVersions(node: nodesApi.NodeDto) {
-  const path = crumbs.value
-  versionsTitle.value = node.name
-  versions.value = []
-  versionsVisible.value = true
-  try {
-    const result = await nodesApi.listVersions(node.id)
-    if (path === crumbs.value && versionsVisible.value && versionsTitle.value === node.name) versions.value = result
-  } catch (reason) {
-    if (path === crumbs.value) actionError(reason, '读取版本历史失败')
-  }
 }
 
 async function createDir() {
@@ -83,36 +98,13 @@ async function rename(node: nodesApi.NodeDto) {
       inputValue: node.name,
       inputValidator: (v) => (v && v.trim() ? true : '名称不能为空'),
     })
+    if (path !== crumbs.value) return
     await nodesApi.renameNode(node.id, value.trim())
     if (path === crumbs.value) await reload()
   } catch (error) {
     if (error !== 'cancel' && error !== 'close') {
       if (path === crumbs.value) actionError(error, '重命名失败')
     }
-  }
-}
-
-async function removeNode(node: nodesApi.NodeDto) {
-  const path = crumbs.value
-  try {
-    await ElMessageBox.confirm(`将「${node.name}」移入回收站?`, '删除确认', { type: 'warning' })
-    await nodesApi.trashNode(node.id)
-    if (path === crumbs.value) await reload()
-  } catch (error) {
-    if (error !== 'cancel' && error !== 'close') {
-      if (path === crumbs.value) actionError(error, '删除失败')
-    }
-  }
-}
-
-async function restore(node: nodesApi.NodeDto) {
-  const path = crumbs.value
-  try {
-    await nodesApi.restoreNode(node.id)
-    ElMessage.success('已恢复')
-    if (path === crumbs.value) await reload()
-  } catch (error) {
-    if (path === crumbs.value) actionError(error, '恢复失败')
   }
 }
 
@@ -186,8 +178,16 @@ onMounted(reload)
       <input ref="fileInput" type="file" multiple hidden @change="onFilesPicked" />
     </div>
 
-    <el-table v-loading="loading" :data="nodes" size="small" :empty-text="atSharedEntry ? '暂无共享目录' : '这里什么都没有'">
-      <el-table-column label="名称" min-width="140">
+    <el-alert v-if="lostResults" :title="lostResults" type="info" @close="lostResults = ''" />
+    <div v-if="selected.length" class="actions">
+      已选 {{ selected.length }} 项
+      <el-button v-for="op in commonActions" :key="op" :type="op === 'permanent' ? 'danger' : 'default'"
+        @click="begin(op, selected)">批量{{ labels[op] }}</el-button>
+      <span v-if="!commonActions.length">所选项没有共同操作</span>
+    </div>
+    <el-table v-loading="loading" :data="nodes" size="small" @selection-change="selected = $event" :empty-text="atSharedEntry ? '暂无共享目录' : '这里什么都没有'">
+      <el-table-column v-if="nodes.some(selectable)" type="selection" width="36" :selectable="selectable" />
+      <el-table-column label="名称" min-width="120">
         <template #default="{ row }">
           <div class="filename">
             <span aria-hidden="true">{{ row.kind === 'DIR' ? '📁' : '📄' }}</span>
@@ -207,29 +207,32 @@ onMounted(reload)
       </el-table-column>
       <el-table-column :label="atSharedEntry ? '目录权限' : '操作'" width="140" align="right">
         <template #default="{ row }">
-          <template v-if="atSharedEntry">
+          <div v-if="atSharedEntry" class="row-actions">
             <el-tag v-if="row.capabilities.includes('CREATE')" size="small">可新建</el-tag>
             <el-tag v-if="row.capabilities.includes('UPLOAD')" size="small">可上传</el-tag>
             <el-tag v-if="!row.capabilities.includes('CREATE') && !row.capabilities.includes('UPLOAD')" size="small" type="info">只读</el-tag>
-          </template>
-          <template v-else-if="area === 'trash'">
-            <el-button v-if="row.capabilities.includes('RESTORE')" type="primary" text @click="restore(row)">恢复</el-button>
-          </template>
+            <el-button v-if="allows(row, 'copy')" text @click="begin('copy', [row])">复制</el-button>
+          </div>
+          <div v-else-if="area === 'trash'" class="row-actions">
+            <el-button v-if="allows(row, 'restore')" type="primary" text @click="begin('restore', [row])">恢复</el-button>
+            <el-button v-if="allows(row, 'permanent')" type="danger" text @click="begin('permanent', [row])">永久删除</el-button>
+          </div>
           <div v-else class="row-actions">
             <el-button v-if="row.kind === 'FILE' && row.capabilities.includes('READ')" text tag="a" :href="nodesApi.contentUrl(row.id)">
               下载
             </el-button>
             <el-button v-if="row.kind === 'DIR' && row.capabilities.includes('SHARE')" text type="primary" @click="sharing = row">共享</el-button>
             <el-dropdown
-              v-if="['HISTORY', 'RENAME', 'TRASH'].some(action => row.capabilities.includes(action))"
+              v-if="['HISTORY', 'RENAME', 'MOVE', 'COPY', 'TRASH'].some(action => row.capabilities.includes(action))"
               trigger="click" placement="bottom-end"
             >
               <el-button text>更多</el-button>
               <template #dropdown>
                 <el-dropdown-menu>
-                  <el-dropdown-item v-if="row.capabilities.includes('HISTORY')" @click="openVersions(row)">版本</el-dropdown-item>
+                  <el-dropdown-item v-if="row.capabilities.includes('HISTORY')" @click="historyNode = row">版本</el-dropdown-item>
                   <el-dropdown-item v-if="row.capabilities.includes('RENAME')" @click="rename(row)">重命名</el-dropdown-item>
-                  <el-dropdown-item v-if="row.capabilities.includes('TRASH')" @click="removeNode(row)">删除</el-dropdown-item>
+                  <el-dropdown-item v-for="op in actions.filter(action => allows(row, action))" :key="op"
+                    @click="begin(op, [row])">{{ labels[op] }}</el-dropdown-item>
                 </el-dropdown-menu>
               </template>
             </el-dropdown>
@@ -237,6 +240,10 @@ onMounted(reload)
         </template>
       </el-table-column>
     </el-table>
+    <VersionDialog v-if="historyNode" :key="historyNode.id" :node="historyNode"
+      @close="historyNode = null" @changed="reload" @lost="backToEntry" />
+    <TransferDialog v-if="batch" :rows="batch.rows" :op="batch.op" :source-area="area"
+      @close="batch = null" @changed="reload" @lost="batchLost" />
     <ShareDialog v-if="sharing" :node="sharing" @close="sharing = null" @lost="backToEntry" />
 
     <div v-if="tasks.length" class="uploads">
@@ -264,15 +271,6 @@ onMounted(reload)
         </el-button>
       </div>
     </div>
-    <el-dialog v-model="versionsVisible" :title="`版本历史 - ${versionsTitle}`" width="min(560px, 92vw)">
-      <el-table :data="versions" size="small" empty-text="暂无版本">
-        <el-table-column prop="versionNo" label="版本" width="80" />
-        <el-table-column label="大小" width="110">
-          <template #default="{ row }">{{ sizeText(row.sizeBytes) }}</template>
-        </el-table-column>
-        <el-table-column prop="createdAt" label="创建时间" />
-      </el-table>
-    </el-dialog>
   </div>
 </template>
 
@@ -316,7 +314,8 @@ onMounted(reload)
 }
 .filename { gap: 0.35rem; font-size: 0.9rem; }
 .filename > *, .meta, .owner { overflow-wrap: anywhere; min-width: 0; }
-.row-actions { justify-content: flex-end; }
+.row-actions { justify-content: flex-end; flex-wrap: wrap; gap: 0.25rem; }
+.row-actions .el-button { margin-left: 0; }
 .owner, .meta { color: var(--el-text-color-regular); }
 .owner { font-size: 0.9rem; }
 .meta { margin-left: 1.5rem; }

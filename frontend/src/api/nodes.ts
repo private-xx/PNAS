@@ -73,3 +73,21 @@ export async function listVersions(id: string): Promise<VersionDto[]> {
 export function contentUrl(id: string): string {
   return `/api/v1/nodes/${id}/content`
 }
+
+export async function transfer(id: string, op: 'move' | 'copy', destParentId: string, name?: string): Promise<NodeDto> {
+  const response = await http.post<NodeDto>(`/nodes/${id}/${op}`, { destParentId, name })
+  return response.data
+}
+
+export async function rollback(id: string, no: number, expectedCurrentVersionNo: number): Promise<VersionDto> {
+  const response = await http.post<VersionDto>(`/nodes/${id}/versions/${no}/rollback`, { expectedCurrentVersionNo })
+  return response.data
+}
+
+export async function purge(id: string, trashedAt: string): Promise<void> {
+  await http.delete(`/nodes/${id}/permanent`, { params: { trashedAt } })
+}
+
+export function versionContentUrl(id: string, no: number): string {
+  return `/api/v1/nodes/${id}/versions/${no}/content`
+}
