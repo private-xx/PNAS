@@ -15,8 +15,9 @@
 | M4a | 备份 Agent(设备/PAT + 增量备份三模式 + 运行仪表盘 + 最小恢复/校验 + jpackage) | ✅ **已合并**(PR #3;验收 36/36) |
 | M4b | NAS 出站备份、完整性巡检、站内告警与整机恢复 | ✅ 已交付，恢复演练通过，见 [恢复手册](docs/recovery-playbook.md) |
 | M5a | 影音媒体库、刮削、直放与 HLS、视频封面与扩展图片缩略图 | ✅ `m5a-streaming` 已交付。[设计](docs/superpowers/specs/2026-12-07-m5a-streaming-design.md) · [验收脚本](scripts/acceptance-m5a.sh) |
-| M5b | 安全加固与外网访问 | ✅ `m5b-security-hardening` 已交付。[网络与安全](docs/network-and-security.md) · [验收脚本](scripts/acceptance-m5b.sh) |
-| M6 | 试运行与文档 | 待启动 |
+| M5b | 安全加固与外网访问 | ✅ 已合并至 `main`（`a803a73`）。[网络与安全](docs/network-and-security.md) · [验收脚本](scripts/acceptance-m5b.sh) |
+| M6a | 目录共享、文件操作与安全回收 | 设计中。已选原目录授权与「共享给我」入口，[完整设计](docs/superpowers/specs/2026-12-12-m6a-core-workflows-design.md)待确认。 |
+| M6 整体验收 | 两周试运行与文档 | 尚未开始，按[需求分析 §1.3](docs/requirements-analysis.md) 的 SC-1 至 SC-6 验收。 |
 
 **已实现能力**包括服务端会话 + CSRF、RBAC(仅管理员建用户)与目录级 ACL(默认拒绝/显式 DENY 全链优先)、4 MiB 分块断点续传与 sha256 内容寻址去重、版本化写入(绝不静默覆盖)、回收站恢复、EXIF/MP4 元数据入库、异步缩略图(256/512)、时间线(本地日期分组 + 月桶)、日期相册、图片查看器、直放视频(Range)、任务中心(重试/取消/重建媒体索引)、只追加审计日志与管理员审计页 `/admin/audit`(支持按动作筛选和翻页)。
 
@@ -89,6 +90,7 @@ bash scripts/acceptance-m4.sh http://localhost:8080        # M4a 端到端验收
 | [需求分析](docs/requirements-analysis.md) | v0.3 已确认(M0 + 严谨化评审,2026) |
 | [系统架构设计](docs/architecture-design.md) | v0.3 已确认,ADR-01~12 全部通过,与需求 v0.3 同步 |
 | [进度记录](docs/progress.md) | 各里程碑结果、验收证据、环境与已知限制 |
+| [M6a 设计](docs/superpowers/specs/2026-12-12-m6a-core-workflows-design.md) | 成员与组、目录共享、移动和复制、版本回滚、回收站及空间回收的拟定规则与验收条件 |
 | [M2 交付与决策](docs/m2-delivery.md) | M2 证据、裁决与遗留项 |
 | [M3 交付与决策](docs/m3-delivery.md) | M3 证据、R1–R32 裁决、已接受边界与 M4/M5 衔接 |
 | [M5a 影音设计](docs/superpowers/specs/2026-12-07-m5a-streaming-design.md) / [端到端验收](scripts/acceptance-m5a.sh) | 媒体库、续播、转码、票据和缩略图 |
