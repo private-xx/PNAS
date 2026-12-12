@@ -41,7 +41,7 @@ from m6a_isolation import IMAGE, LABEL, Run, Unsafe, interrupt
 sentinel = Path(sys.argv[1])
 # 缺少本轮根标记时，连探测容器都不能做，也不递归删除目录。
 run = Run()
-run.marker.unlink()
+saved = run.marker.rename(run.root / 'saved')
 with patch('subprocess.run', side_effect=AssertionError('不应访问 Docker')):
     try:
         run.close()
@@ -49,7 +49,8 @@ with patch('subprocess.run', side_effect=AssertionError('不应访问 Docker')):
         assert exc.code == 2 and run.root.is_dir()
     else:
         raise AssertionError('未拒绝无标记目录')
-run.root.rmdir()
+saved.rename(run.marker)
+run.close()
 # 模拟标记丢失/容器 ID 被替换，只有本轮 ID 的只读 inspect 可以发生。
 with Run() as run:
     cid = 'a' * 64
@@ -76,6 +77,9 @@ with Run() as run:
         assert exc.code == 2 and not list(source.iterdir())
     else:
         raise AssertionError('未拒绝替换源目录')
+    finally:
+        source.rmdir()
+        (run.root / 'original').rename(source)
 signal.signal(signal.SIGTERM, interrupt)
 try:
     with Run() as run:
@@ -89,6 +93,165 @@ PY
   echo 'PASS abortCleansOnlyOwnResources'
 }
 abortCleansOnlyOwnResources
+python3 -IB - <<'PY'
+import os, select, subprocess, sys, unittest
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, 'scripts')
+from m6a_isolation import Run, Unsafe
+
+
+class Cleanup(unittest.TestCase):
+    def setUp(self):
+        self.run_dir = run = Run()
+        self.addCleanup(lambda: run.close() if run.root.exists() else None)
+        self.source = run.root / 'src-data'
+        run.new_source(self.source)
+
+    def refused(self, sentinel):
+        with self.assertRaises(Unsafe) as error:
+            self.run_dir.close()
+        self.assertEqual(error.exception.code, 2)
+        self.assertEqual(sentinel.read_bytes(), b'keep')
+
+    def test_replaced_source_preserves_sentinel(self):
+        original = self.source.rename(self.run_dir.root / 'original')
+        self.source.mkdir()
+        sentinel = self.source / 'sentinel'
+        sentinel.write_bytes(b'keep')
+        try:
+            self.refused(sentinel)
+        finally:
+            if original.exists():
+                sentinel.unlink()
+                self.source.rmdir()
+                original.rename(self.source)
+
+    def test_missing_source(self):
+        original = self.source.rename(self.run_dir.root / 'original')
+        sentinel = original / 'sentinel'
+        sentinel.write_bytes(b'keep')
+        try:
+            self.refused(sentinel)
+        finally:
+            if original.exists():
+                original.rename(self.source)
+
+    def test_lost_binding(self):
+        self.run_dir.binding(self.source)
+        marker, = self.source.glob('.pnas-source-*')
+        saved = marker.rename(self.source / 'saved')
+        sentinel = self.source / 'sentinel'
+        sentinel.write_bytes(b'keep')
+        try:
+            self.refused(sentinel)
+        finally:
+            if saved.exists():
+                saved.rename(marker)
+
+    def test_replaced_binding_directory(self):
+        self.run_dir.binding(self.source)
+        thumbs = self.source / 'derived' / 'thumbs'
+        saved = thumbs.rename(self.source / 'saved')
+        thumbs.mkdir()
+        sentinel = thumbs / 'sentinel'
+        sentinel.write_bytes(b'keep')
+        try:
+            self.refused(sentinel)
+        finally:
+            if saved.exists():
+                sentinel.unlink()
+                thumbs.rmdir()
+                saved.rename(thumbs)
+
+    def test_copied_root_marker(self):
+        marker = self.run_dir.marker
+        saved = marker.rename(self.run_dir.root / 'saved')
+        marker.write_bytes(saved.read_bytes())
+        sentinel = self.source / 'sentinel'
+        sentinel.write_bytes(b'keep')
+        try:
+            self.refused(sentinel)
+        finally:
+            if saved.exists():
+                saved.replace(marker)
+
+    def test_nested_mount(self):
+        deep = self.run_dir.root / 'other' / 'deep'
+        deep.mkdir(parents=True)
+        sentinel = deep / 'sentinel'
+        sentinel.write_bytes(b'keep')
+        is_mount = Path.is_mount
+        with patch.object(Path, 'is_mount', lambda p: p == deep or is_mount(p)):
+            self.refused(sentinel)
+
+    def test_unverifiable_tree(self):
+        sentinel = self.source / 'sentinel'
+        sentinel.write_bytes(b'keep')
+        with patch.object(Path, 'is_mount', side_effect=OSError):
+            self.refused(sentinel)
+
+    def test_lost_process_identity(self):
+        child = self.run_dir.spawn([sys.executable, '-I', '-c', 'import signal; signal.pause()'])
+        for invalid in (patch('os.waitid', side_effect=ChildProcessError), patch('os.getpgid', return_value=0)):
+            with invalid, patch('os.killpg', side_effect=AssertionError) as send:
+                with self.assertRaises(Unsafe):
+                    self.run_dir.stop(child)
+                send.assert_not_called()
+
+    def test_group_disappearance_after_reap(self):
+        child = self.run_dir.spawn([sys.executable, '-I', '-c', 'pass'])
+        killpg = os.killpg
+        probes = []
+
+        def delayed(pgid, sig):
+            if sig == 0:
+                probes.append(pgid)
+                if len(probes) == 1:
+                    raise PermissionError
+            return killpg(pgid, sig)
+
+        with patch('os.killpg', delayed):
+            self.run_dir.stop(child)
+        self.assertGreaterEqual(len(probes), 2)
+
+    def descendants(self, early):
+        # 仅后代写就绪字节；控制端关闭或超时也会自行退出，红灯不遗留进程。
+        program = '''
+import os, select, signal, sys
+if os.fork() == 0:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    os.write(1, b'!')
+    select.select([0], [], [], 30)
+elif sys.argv[1] == 'wait':
+    signal.pause()
+'''
+        child = self.run_dir.spawn([sys.executable, '-I', '-c', program, 'exit' if early else 'wait'],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        with child.stdin, child.stdout:
+            self.assertTrue(select.select([child.stdout], [], [], 5)[0])
+            self.assertEqual(child.stdout.read(1), b'!')
+            if early:
+                self.assertEqual(child.wait(timeout=5), 0)
+            try:
+                self.run_dir.stop(child)
+                self.assertTrue(select.select([child.stdout], [], [], 1)[0], '拒绝 TERM 的后代仍存活')
+                self.assertEqual(child.stdout.read(), b'')
+                with patch('os.killpg', side_effect=AssertionError('重复向已回收的组发信号')):
+                    self.run_dir.stop(child)
+            finally:
+                child.stdin.close()
+                self.assertTrue(select.select([child.stdout], [], [], 5)[0])
+
+    def test_leader_already_exited(self):
+        self.descendants(True)
+
+    def test_leader_exits_on_term(self):
+        self.descendants(False)
+
+
+unittest.main(verbosity=2)
+PY
 # 不得把未执行或只有退出码 0 且无统计的阶段报成通过。
 python3 -IB - <<'PY'
 import sys
