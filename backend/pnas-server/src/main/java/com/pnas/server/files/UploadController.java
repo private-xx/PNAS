@@ -1,9 +1,6 @@
 package com.pnas.server.files;
 
-import com.pnas.common.error.ErrorCode;
 import com.pnas.server.auth.SessionPrincipal;
-import com.pnas.server.common.error.BusinessException;
-import com.pnas.server.iam.UserRepository;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -20,13 +17,9 @@ import java.util.UUID;
 public class UploadController {
 
     private final UploadService uploads;
-    private final FilesService files;
-    private final UserRepository users;
 
-    public UploadController(UploadService uploads, FilesService files, UserRepository users) {
+    public UploadController(UploadService uploads) {
         this.uploads = uploads;
-        this.files = files;
-        this.users = users;
     }
 
     /** sourceMtime 可空:旧客户端不传时版本保留 NULL。 */
@@ -35,11 +28,7 @@ public class UploadController {
     @PostMapping
     public Map<String, UUID> start(@AuthenticationPrincipal SessionPrincipal me,
                                    @RequestBody StartUpload req) {
-        files.assertCan(me, req.destParentId(), 'w');
-        var owner = users.findById(me.userId()).orElseThrow(() -> new BusinessException(
-            ErrorCode.NOT_FOUND, HttpStatus.NOT_FOUND, "用户不存在"));
-        UUID uploadId = uploads.start(owner, req.destParentId(), req.filename(), req.size(),
-            req.sourceMtime());
+        UUID uploadId = uploads.start(me.userId(), req.destParentId(), req.filename(), req.size(), req.sourceMtime());
         return Map.of("uploadId", uploadId);
     }
 

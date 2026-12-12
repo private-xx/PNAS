@@ -4,15 +4,23 @@ import com.jayway.jsonpath.JsonPath;
 import com.pnas.server.AbstractIntegrationTest;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.blobstore.Sha256;
+import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.files.FilesService;
 import com.pnas.server.files.NodeRepository;
 import com.pnas.server.files.UploadService;
 import com.pnas.server.files.domain.Node;
+import com.pnas.server.iam.AclRepository;
+import com.pnas.server.iam.AclService;
+import com.pnas.server.iam.GroupService;
+import com.pnas.server.iam.ShareService;
 import com.pnas.server.iam.UserRepository;
+import com.pnas.server.iam.UserService;
+import com.pnas.server.iam.domain.AclEntry;
 import com.pnas.server.iam.domain.User;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
@@ -26,6 +34,7 @@ import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
@@ -38,6 +47,13 @@ class ManifestApiIntegrationTest extends AbstractIntegrationTest {
     @Autowired NodeRepository nodes;
     @Autowired UserRepository users;
     @Autowired JdbcTemplate jdbc;
+    @Autowired UserService members;
+    @Autowired AclService acl;
+    @Autowired AclRepository entries;
+    @Autowired GroupService groups;
+    @Autowired ShareService shares;
+    @Autowired ManifestService manifests;
+    @Autowired BackupPathPolicy paths;
 
     private static final Instant MTIME = Instant.parse("2026-10-02T09:30:00Z");
 
@@ -99,6 +115,105 @@ class ManifestApiIntegrationTest extends AbstractIntegrationTest {
     private UUID rootOf(Ctx ctx) throws Exception {
         String first = manifest(ctx.token(), ctx.deviceId(), null, 50);
         return UUID.fromString(JsonPath.read(first, "$.rootNodeId"));
+    }
+
+    private void forbidden(Runnable action) {
+        assertThatThrownBy(action::run).isInstanceOfSatisfying(BusinessException.class,
+            ex -> assertThat(ex.status()).isEqualTo(HttpStatus.FORBIDDEN));
+    }
+
+    @Test
+    void onlyActualDeviceRootsAreProtectedFromOwnerRenameAndPurge() throws Exception {
+        var alice = members.createMember("man-a-" + UUID.randomUUID(), "甲", "secret123");
+        var me = principal(alice);
+        var otherDevice = createDevice();
+        UUID backup = files.createDir(me, null, "自动备份").id();
+        UUID other = files.createDir(me, backup, otherDevice.deviceId()).id();
+        assertThat(paths.classify(other)).isEqualTo(BackupPathPolicy.Zone.DESCENDANT);
+        files.rename(me, other, "普通子目录");
+        UUID root = rootOf(createDevice(alice.getUsername(), "secret123"));
+        assertThat(paths.classify(root)).isEqualTo(BackupPathPolicy.Zone.DEVICE_ROOT);
+        jdbc.update("update nodes set trashed_at = now() where id = ?", root);
+        assertThat(files.listTrash(me).getFirst().capabilities()).doesNotContain("PERMANENT");
+    }
+
+    @Test
+    void inheritedWriteCannotPrepopulateBackupRoot() {
+        var alice = users.save(User.create("man-a-" + UUID.randomUUID(), "甲", "unused", User.Role.MEMBER));
+        var bob = users.save(User.create("man-b-" + UUID.randomUUID(), "乙", "unused", User.Role.MEMBER));
+        var me = principal(alice);
+        UUID home = files.homeOf(me).getId();
+        acl.setAcl(me, home, List.of(new AclService.EntryDto("USER", bob.getId(), "rw", true)));
+        UUID prepared = files.createDir(me, home, "普通目录").id();
+        forbidden(() -> files.rename(principal(bob), prepared, "自动备份"));
+        forbidden(() -> files.createDir(principal(bob), home, "自动备份"));
+        forbidden(() -> uploads.start(bob, home, "自动备份", 0));
+    }
+
+    @Test
+    void backupAclCannotChangeManifest() throws Exception {
+        var alice = members.createMember("man-a-" + UUID.randomUUID(), "甲", "secret123");
+        var bob = members.createMember("man-b-" + UUID.randomUUID(), "乙", "secret123");
+        var owner = principal(alice);
+        var reader = principal(bob);
+        var ctx = createDevice(alice.getUsername(), "secret123");
+        UUID device = UUID.fromString(ctx.deviceId());
+        UUID root = rootOf(ctx);
+        UUID backup = nodes.findById(root).orElseThrow().getParent().getId();
+        UUID home = files.homeOf(owner).getId();
+        UUID folder = files.createDir(owner, root, "子目录").id();
+        UUID file = upload(alice, folder, "照片", new byte[]{1}).nodeId();
+        var before = manifests.page(owner, device, null, 50);
+        assertThat(before.items()).hasSize(1);
+        UUID group = groups.create("man-" + UUID.randomUUID()).id();
+        groups.addMember(group, bob.getId());
+        var writable = new AclService.EntryDto("USER", bob.getId(), "rwd", true);
+        acl.setAcl(owner, home, List.of(writable));
+        // 普通同名目录仍允许协作，真实备份区即使从私人根继承也不可写。
+        UUID ordinary = files.createDir(owner, home, "普通").id();
+        UUID sameName = files.createDir(owner, ordinary, "自动备份").id();
+        acl.setAcl(owner, sameName, List.of(writable));
+        files.createDir(reader, sameName, "允许");
+        forbidden(() -> uploads.start(bob, folder, "照片", 0));
+        forbidden(() -> acl.setAcl(owner, backup, List.of(writable)));
+        forbidden(() -> acl.setAcl(owner, folder, List.of(new AclService.EntryDto("GROUP", group, "rd", true))));
+        acl.setAcl(owner, root, List.of(new AclService.EntryDto("USER", bob.getId(), "r", true)));
+        // 绕过新写入检查，模拟升级前已有的组授权与个人授权。
+        entries.save(AclEntry.of(nodes.findById(folder).orElseThrow(), AclEntry.PrincipalType.GROUP, group, "rwd", true));
+        entries.save(AclEntry.of(nodes.findById(file).orElseThrow(), AclEntry.PrincipalType.USER, bob.getId(), "rwd", true));
+        forbidden(() -> files.createDir(reader, folder, "禁止"));
+        forbidden(() -> uploads.start(bob, folder, "照片", 0));
+        forbidden(() -> files.rename(reader, file, "改名"));
+        forbidden(() -> files.trash(reader, file));
+        assertThat(acl.hasPermission(reader, file, 'w')).isFalse();
+        assertThat(acl.hasPermission(reader, folder, 'd')).isFalse();
+        try (var stream = files.content(reader, file, 0, 1).stream()) {
+            assertThat(stream.readAllBytes()).containsExactly(1);
+        }
+        assertThat(files.list(reader, folder, root).getFirst().capabilities()).containsExactlyInAnyOrder("READ", "COPY");
+        assertThat(shares.roots(reader)).filteredOn(n -> n.id().equals(folder)).singleElement()
+            .satisfies(n -> assertThat(n.capabilities()).containsExactlyInAnyOrder("READ", "COPY"));
+        for (UUID id : List.of(backup, root)) {
+            forbidden(() -> files.rename(owner, id, "改名"));
+            forbidden(() -> files.trash(owner, id));
+        }
+        assertThat(files.list(owner, backup).getFirst().capabilities()).contains("UPLOAD", "CREATE")
+            .doesNotContain("RENAME", "MOVE", "TRASH");
+        var after = manifests.page(owner, device, null, 50);
+        assertThat(after.items()).isEqualTo(before.items());
+
+        String bearer = "Bearer " + ctx.token();
+        String started = mvc.perform(post("/api/v1/uploads").header("Authorization", bearer)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"destParentId\":\"" + folder + "\",\"filename\":\"agent.txt\",\"size\":1}"))
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        String uploadId = JsonPath.read(started, "$.uploadId");
+        byte[] data = {9};
+        mvc.perform(put("/api/v1/uploads/{id}/chunks/0", uploadId).header("Authorization", bearer)
+                .header("X-Sha256", Sha256.hex(data)).content(data)).andExpect(status().isNoContent());
+        mvc.perform(post("/api/v1/uploads/{id}/complete", uploadId).header("Authorization", bearer))
+            .andExpect(status().isOk());
+        assertThat(manifest(ctx.token(), ctx.deviceId(), null, 50)).contains("agent.txt");
     }
 
     @Test

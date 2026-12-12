@@ -22,6 +22,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.io.ByteArrayInputStream;
 import java.time.Instant;
@@ -43,6 +44,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 class MediaTimelineServiceTest extends AbstractIntegrationTest {
 
+    @Autowired JdbcTemplate jdbc;
     @Autowired MediaTimelineService timeline;
     @Autowired MediaIngestService ingest;
     @Autowired UploadService uploads;
@@ -350,6 +352,8 @@ class MediaTimelineServiceTest extends AbstractIntegrationTest {
         var shared = files.createDir(principal(owner), null, "shared");
         setUserAcl(principal(owner), shared.id(), reader, "w", true);
         var visible = uploadPhoto(contributor, shared.id(), "2026-10-01T08:00:00");
+        // 显式模拟升级前共享上传归创建者的异属主节点。
+        jdbc.update("update nodes set owner_id = ? where id = ?", contributor.getId(), visible.nodeId());
         setUserAcl(principal(owner), files.ensureUserHome(owner).getId(), reader, "-", true);
 
         assertOnlyVisible(reader, visible, "2026-10");

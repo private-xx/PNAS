@@ -4,6 +4,7 @@ import com.pnas.common.error.ErrorCode;
 import com.pnas.server.audit.AuditService;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.blobstore.BlobStore;
+import com.pnas.server.common.MutationLock;
 import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.files.domain.FileVersion;
 import com.pnas.server.files.domain.Node;
@@ -21,8 +22,6 @@ import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -41,13 +40,14 @@ public class FilesService {
     private final AclService acl;
     private final UserRepository users;
     private final AuditService audit;
+    private final MutationLock lock;
     private final NodeAccess access;
     private final ShareService shares;
 
     public FilesService(NodeRepository nodes, FileVersionRepository versions,
                         VersionChunkRepository chunks, BlobStore blobs,
                         AclService acl, UserRepository users, AuditService audit,
-                        NodeAccess access, ShareService shares) {
+                        NodeAccess access, ShareService shares, MutationLock lock) {
         this.nodes = nodes;
         this.versions = versions;
         this.chunks = chunks;
@@ -55,6 +55,7 @@ public class FilesService {
         this.acl = acl;
         this.users = users;
         this.audit = audit;
+        this.lock = lock;
         this.access = access;
         this.shares = shares;
     }
@@ -74,7 +75,11 @@ public class FilesService {
     @Transactional
     public Node ensureUserHome(User owner) {
         return nodes.findByParentIdIsNullAndOwnerIdAndTrashedAtIsNull(owner.getId())
-            .orElseGet(() -> nodes.save(Node.dir(owner, null, "我的文件-" + owner.getUsername())));
+            .orElseGet(() -> {
+                lock.acquire();
+                return nodes.findByParentIdIsNullAndOwnerIdAndTrashedAtIsNull(owner.getId())
+                    .orElseGet(() -> nodes.save(Node.dir(owner, null, "我的文件-" + owner.getUsername())));
+            });
     }
 
     @Transactional
@@ -118,62 +123,49 @@ public class FilesService {
 
     @Transactional
     public NodeDto createDir(SessionPrincipal me, UUID parentId, String name) {
-        Node parent = parentId == null ? homeOf(me) : requireNode(parentId);
-        require(parent, me, 'w');
-        if (parent.getKind() != Node.Kind.DIR) {
-            throw new BusinessException(ErrorCode.PARENT_NOT_DIRECTORY,
-                HttpStatus.BAD_REQUEST, "父节点不是目录");
-        }
-        if (nodes.existsByParentIdAndNameAndTrashedAtIsNull(parent.getId(), name)) {
-            throw new BusinessException(ErrorCode.NAME_CONFLICT,
-                HttpStatus.CONFLICT, "同目录下已存在同名节点: " + name);
-        }
-        User owner = users.findById(me.userId()).orElseThrow();
-        Node node = nodes.save(Node.dir(owner, parent, name));
-        audit.record(me.userId(), "NODE_CREATE_DIR", "NODE", node.getId().toString(),
-            Collections.singletonMap("name", name));
+        NodeNames.validate(name);
+        lock.acquire();
+        Node parent = access.require(me, parentId == null ? homeOf(me).getId() : parentId, "CREATE");
+        requireAvailable(me, parent, name);
+        Node node = nodes.save(Node.dir(parent.getOwner(), parent, name));
+        audit.record(me.userId(), "NODE_CREATE_DIR", "NODE", node.getId().toString(), Map.of("name", name));
         return shares.describe(me, node);
     }
 
     @Transactional
     public NodeDto rename(SessionPrincipal me, UUID nodeId, String newName) {
-        Node node = access.requireActive(nodeId).getFirst();
-        access.requireMutableEntry(me, node);
-        if (node.getParent() != null) {
-            require(node.getParent(), me, 'w');
-            if (nodes.existsByParentIdAndNameAndTrashedAtIsNull(node.getParent().getId(), newName)) {
-                throw new BusinessException(ErrorCode.NAME_CONFLICT,
-                    HttpStatus.CONFLICT, "同目录下已存在同名节点: " + newName);
-            }
-        } else {
-            require(node, me, 'w');
-        }
+        NodeNames.validate(newName);
+        lock.acquire();
+        Node node = access.require(me, nodeId, "RENAME");
+        requireAvailable(me, node.getParent(), newName);
         String oldName = node.getName();
         node.setName(newName);
-        Map<String, Object> detail = new HashMap<>();
-        detail.put("oldName", oldName);
-        detail.put("newName", newName);
-        audit.record(me.userId(), "NODE_RENAME", "NODE", nodeId.toString(), detail);
+        audit.record(me.userId(), "NODE_RENAME", "NODE", nodeId.toString(),
+            Map.of("oldName", oldName, "newName", newName));
         return shares.describe(me, node);
+    }
+
+    private void requireAvailable(SessionPrincipal me, Node parent, String name) {
+        access.requireDestination(me, parent, name);
+        if (nodes.existsByParentIdAndNameAndTrashedAtIsNull(parent.getId(), name)) {
+            throw new BusinessException(ErrorCode.NAME_CONFLICT, HttpStatus.CONFLICT, "同目录下已存在同名节点");
+        }
     }
 
     /** 删除 = 进回收站(软删除,可恢复,FR-FS-03)。 */
     @Transactional
     public void trash(SessionPrincipal me, UUID nodeId) {
+        lock.acquire();
         Node node = requireNodeForUpdate(nodeId);
-        require(node, me, 'd');
-        access.requireMutableEntry(me, node);
-        if (node.getParent() == null) {
-            throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "不能删除根目录");
-        }
-        if (node.getTrashedAt() == null) {
-            node.setTrashedAt(Instant.now());
-            audit.record(me.userId(), "NODE_TRASH", "NODE", nodeId.toString(), Map.of("name", node.getName()));
-        }
+        if (node.getTrashedAt() != null && (me.isAdmin() || node.getOwner().getId().equals(me.userId()))) return;
+        access.require(me, nodeId, "TRASH");
+        node.setTrashedAt(Instant.now());
+        audit.record(me.userId(), "NODE_TRASH", "NODE", nodeId.toString(), Map.of("name", node.getName()));
     }
 
     @Transactional
     public NodeDto restore(SessionPrincipal me, UUID nodeId) {
+        lock.acquire();
         Node node = requireNodeForUpdate(nodeId);
         if (node.getTrashedAt() == null) {
             throw new BusinessException(ErrorCode.TRASH_RESTORE_CONFLICT,
@@ -186,6 +178,7 @@ public class FilesService {
         }
         require(parent, me, 'w');
         String base = node.getName();
+        access.requireDestination(me, parent, base);
         String candidate = base;
         for (int suffix = 1; nodes.existsByParentIdAndNameAndTrashedAtIsNull(parent.getId(), candidate); suffix++) {
             candidate = suffix == 1 ? base + " (restored)" : base + " (restored " + suffix + ")";

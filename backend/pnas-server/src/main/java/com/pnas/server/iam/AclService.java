@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.pnas.common.error.ErrorCode;
 import com.pnas.server.audit.AuditService;
 import com.pnas.server.auth.SessionPrincipal;
+import com.pnas.server.backup.BackupPathPolicy;
 import com.pnas.server.blobstore.Sha256;
 import com.pnas.server.common.MutationLock;
 import com.pnas.server.common.error.BusinessException;
@@ -40,27 +41,27 @@ public class AclService {
     private final GroupRepository groups;
     private final UserRepository users;
     private final AuditService audit;
-    private final AclEvaluator evaluator;
+    private final BackupPathPolicy backups;
     private final MutationLock lock;
     private final LegacyAccessGuard guard;
 
     public AclService(AclRepository acls, NodeAccess access, ObjectMapper json,
                       GroupRepository groups, UserRepository users, AuditService audit,
-                      AclEvaluator evaluator, MutationLock lock, LegacyAccessGuard guard) {
+                      BackupPathPolicy backups, MutationLock lock, LegacyAccessGuard guard) {
         this.acls = acls;
         this.access = access;
         this.json = json;
         this.groups = groups;
         this.users = users;
         this.audit = audit;
-        this.evaluator = evaluator;
+        this.backups = backups;
         this.lock = lock;
         this.guard = guard;
     }
 
     @Transactional(readOnly = true)
     public boolean hasPermission(SessionPrincipal me, UUID nodeId, char perm) {
-        return !access.activeChain(nodeId).isEmpty() && evaluator.hasPermission(me, nodeId, perm);
+        return access.hasPermission(me, nodeId, perm);
     }
 
     @Transactional(readOnly = true)
@@ -114,17 +115,23 @@ public class AclService {
         }
         users.lockStatusUpdates(); // 用户状态检查与停用串行
         var existing = Set.copyOf(current);
+        boolean protectedPath = backups.classify(nodeId) != BackupPathPolicy.Zone.ORDINARY;
         List<AclEntry> toSave = new ArrayList<>();
         Set<String> seen = new HashSet<>();
         for (EntryDto dto : entries) {
             var type = validate(dto, existing);
+            boolean inherit = !Boolean.FALSE.equals(dto.inherit());
+            if (protectedPath && (dto.perms().contains("w") || dto.perms().contains("d"))
+                    && !existing.contains(new EntryDto(type.name(), dto.principalId(), dto.perms(), inherit))) {
+                throw new BusinessException(ErrorCode.FORBIDDEN, HttpStatus.FORBIDDEN, "备份区仅允许只读共享");
+            }
             String key = type.name() + ":" + dto.principalId();
             if (!seen.add(key)) {
                 throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST,
                     "同一主体在本次请求中重复: " + key);
             }
             toSave.add(AclEntry.of(node, type, dto.principalId(),
-                dto.perms(), dto.inherit() == null || dto.inherit()));
+                dto.perms(), inherit));
         }
         Set<UUID> userIds = new HashSet<>();
         Set<UUID> groupIds = new HashSet<>();

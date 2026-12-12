@@ -50,20 +50,21 @@ public class ShareService {
     public List<NodeDto> roots(SessionPrincipal me) {
         return entries.findDirectRoots(me.userId()).stream()
             .map(access::activeChain).filter(chain -> !chain.isEmpty())
-            .flatMap(chain -> readable(me, chain.getFirst(), false, true, true).stream())
+            .flatMap(chain -> readable(me, chain.getFirst(), chain.subList(1, chain.size()),
+                me.isAdmin(), true, true).stream())
             .sorted(Comparator.comparing(NodeDto::name).thenComparing(NodeDto::id)).toList();
     }
 
     public List<NodeDto> children(SessionPrincipal me, UUID parentId, UUID shareRootId) {
         var direct = entries.findDirectRoots(me.userId());
-        requireReadableDirectory(me, parentId, shareRootId, direct);
-        boolean writable = evaluator.hasPermission(me, parentId, 'w');
+        var parents = requireReadableDirectory(me, parentId, shareRootId, direct);
+        boolean writable = access.hasPermission(me, parents, 'w');
         // 父链已验证，仅列活动子项。先过滤，不为无权读取的节点构造 DTO。
         return nodes.findByParentIdAndTrashedAtIsNullOrderByNameAsc(parentId).stream()
-            .flatMap(n -> readable(me, n, writable, direct.contains(n.getId()), false).stream()).toList();
+            .flatMap(n -> readable(me, n, parents, writable, direct.contains(n.getId()), false).stream()).toList();
     }
 
-    private void requireReadableDirectory(SessionPrincipal me, UUID id, UUID shareRootId, Set<UUID> direct) {
+    private List<Node> requireReadableDirectory(SessionPrincipal me, UUID id, UUID shareRootId, Set<UUID> direct) {
         var chain = access.requireActive(id);
         // 只有直接入口可以截短逐级读检查；每一级的 ACL 仍由完整祖先链计算。
         int last = chain.size() - 1;
@@ -78,27 +79,31 @@ public class ShareService {
         if (chain.getFirst().getKind() != Node.Kind.DIR) {
             throw new BusinessException(ErrorCode.PARENT_NOT_DIRECTORY, HttpStatus.BAD_REQUEST, "目标不是目录");
         }
+        return chain;
     }
 
     private BusinessException forbidden() {
         return new BusinessException(ErrorCode.FORBIDDEN, HttpStatus.FORBIDDEN, "无权访问该节点");
     }
 
-    private Optional<NodeDto> readable(SessionPrincipal me, Node n, boolean parentWritable,
+    private Optional<NodeDto> readable(SessionPrincipal me, Node n, List<Node> parents, boolean parentWritable,
                                        boolean direct, boolean hideParent) {
         var perms = evaluator.permissions(me, n.getId());
         if (!perms.contains('r')) return Optional.empty();
-        return Optional.of(dto(n, hideParent, access.capabilities(me, n, perms, parentWritable, direct)));
+        return Optional.of(dto(n, hideParent, access.capabilities(me, n, parents, perms, parentWritable, direct)));
     }
 
     /** 创建、改名、恢复和回收站沿用同一能力输出；不向共享接收者返回入口的私人父 ID。 */
     public NodeDto describe(SessionPrincipal me, Node n) {
         if (n.getTrashedAt() != null) {
-            return dto(n, false, me.sessionId() == null ? Set.of("RESTORE") : Set.of("RESTORE", "PERMANENT"));
+            return dto(n, false, access.trashCapabilities(me, n));
         }
         boolean direct = n.getKind() == Node.Kind.DIR && entries.findDirectRoots(me.userId()).contains(n.getId());
-        boolean writable = n.getParent() != null && evaluator.hasPermission(me, n.getParent().getId(), 'w');
-        return dto(n, direct, access.capabilities(me, n, evaluator.permissions(me, n.getId()), writable, direct));
+        var chain = access.requireActive(n.getId());
+        var parents = chain.subList(1, chain.size());
+        boolean writable = access.hasPermission(me, parents, 'w');
+        var perms = evaluator.permissions(me, n.getId());
+        return dto(n, direct, access.capabilities(me, n, parents, perms, writable, direct));
     }
 
     private NodeDto dto(Node n, boolean hideParent, Set<String> capabilities) {

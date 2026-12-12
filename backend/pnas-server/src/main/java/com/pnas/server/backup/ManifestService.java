@@ -3,6 +3,7 @@ package com.pnas.server.backup;
 import com.pnas.common.error.ErrorCode;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.backup.domain.Device;
+import com.pnas.server.common.MutationLock;
 import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.files.FilesService;
 import com.pnas.server.files.NodeRepository;
@@ -71,13 +72,15 @@ public class ManifestService {
     private final FilesService files;
     private final NodeRepository nodes;
     private final EntityManager entityManager;
+    private final MutationLock lock;
 
     public ManifestService(DeviceRepository devices, FilesService files, NodeRepository nodes,
-                           EntityManager entityManager) {
+                           EntityManager entityManager, MutationLock lock) {
         this.devices = devices;
         this.files = files;
         this.nodes = nodes;
         this.entityManager = entityManager;
+        this.lock = lock;
     }
 
     @Transactional
@@ -89,7 +92,7 @@ public class ManifestService {
 
         Node home = files.homeOf(me);
         UUID ownerId = home.getOwner().getId();
-        Node backup = ensureDir(home, ownerId, "自动备份");
+        Node backup = ensureDir(home, ownerId, BackupPathPolicy.BACKUP_NAME);
         Node root = ensureDir(backup, ownerId, device.getId().toString());
 
         boolean hasCursor = cursor != null && !cursor.isBlank();
@@ -127,6 +130,8 @@ public class ManifestService {
         if (existing != null) {
             return requireDirectory(existing, name);
         }
+        // 已有根不可移走或改名；只有首建需要加入树写锁，冲突时回读实际节点。
+        lock.acquire();
         nodes.insertDirIfAbsent(parent.getId(), ownerId, name);
         Node created = nodes.findByParentIdAndNameAndTrashedAtIsNull(parent.getId(), name)
             .orElseThrow(() -> new IllegalStateException("无法创建备份目录: " + name));

@@ -5,13 +5,14 @@ import com.pnas.server.audit.AuditService;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.blobstore.BlobStore;
 import com.pnas.server.blobstore.Sha256;
+import com.pnas.server.common.MutationLock;
 import com.pnas.server.common.PnasProperties;
 import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.files.domain.FileVersion;
 import com.pnas.server.files.domain.Node;
 import com.pnas.server.files.domain.UploadSession;
 import com.pnas.server.files.domain.VersionChunk;
-import com.pnas.server.iam.AclService;
+import com.pnas.server.iam.UserRepository;
 import com.pnas.server.iam.domain.User;
 import com.pnas.server.job.JobService;
 import org.slf4j.Logger;
@@ -21,6 +22,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -50,63 +52,64 @@ public class UploadService {
     private final FileVersionRepository versions;
     private final VersionChunkRepository chunks;
     private final BlobStore blobs;
-    private final AclService acl;
+    private final NodeAccess access;
+    private final MutationLock lock;
+    private final UserRepository users;
     private final AuditService audit;
     private final ObjectProvider<JobService> jobs;
     /** afterCommit 阶段原事务资源仍绑定,入队必须显式开新事务,否则写入会"参与"已提交事务而丢失(R18)。 */
-    private final TransactionTemplate enqueueTx;
+    private final TransactionTemplate shortTx;
     private final int chunkSize;
 
     public UploadService(UploadSessionRepository sessions, NodeRepository nodes,
                          FileVersionRepository versions, VersionChunkRepository chunks,
-                         BlobStore blobs, AclService acl, AuditService audit, ObjectProvider<JobService> jobs,
+                         BlobStore blobs, NodeAccess access, MutationLock lock, UserRepository users,
+                         AuditService audit, ObjectProvider<JobService> jobs,
                          PlatformTransactionManager txManager, PnasProperties props) {
         this.sessions = sessions;
         this.nodes = nodes;
         this.versions = versions;
         this.chunks = chunks;
         this.blobs = blobs;
-        this.acl = acl;
+        this.access = access;
+        this.lock = lock;
+        this.users = users;
         this.audit = audit;
         this.jobs = jobs;
-        this.enqueueTx = new TransactionTemplate(txManager);
-        this.enqueueTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        this.shortTx = new TransactionTemplate(txManager);
+        this.shortTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.chunkSize = props.upload().chunkSize();
     }
 
     public record Completed(UUID nodeId, int versionNo, long size, boolean dedup) {}
 
-    /** 建上传会话。调用方必须先校验对 destParent 的写权限(见 Task 7 Controller)。 */
     @Transactional
-    public UUID start(User owner, UUID destParentId, String filename, long totalSize) {
-        return start(owner, destParentId, filename, totalSize, null);
+    public UUID start(User actor, UUID destParentId, String filename, long totalSize) {
+        return start(actor.getId(), destParentId, filename, totalSize, null);
     }
 
-    /**
-     * 建上传会话(携带源文件 mtime;旧客户端走 4 参重载传 null)。
-     * 事务注解保留在重载上:4 参版本在同一事务内经 this 调用本方法,自调用不经代理。
-     */
     @Transactional
-    public UUID start(User owner, UUID destParentId, String filename, long totalSize,
-                      Instant sourceMtime) {
-        Node dir = nodes.findById(destParentId)
-            .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND,
-                HttpStatus.NOT_FOUND, "目标目录不存在"));
-        if (dir.getKind() != Node.Kind.DIR) {
-            throw new BusinessException(ErrorCode.PARENT_NOT_DIRECTORY,
-                HttpStatus.BAD_REQUEST, "目标不是目录");
+    public UUID start(User actor, UUID destParentId, String filename, long totalSize, Instant sourceMtime) {
+        return start(actor.getId(), destParentId, filename, totalSize, sourceMtime);
+    }
+
+    @Transactional
+    public UUID start(UUID actorId, UUID destParentId, String filename, long totalSize, Instant sourceMtime) {
+        if (destParentId == null) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "缺少目标目录");
         }
         if (totalSize < 0) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST,
                 "文件大小不能为负: " + totalSize);
         }
-        if (filename == null || filename.isBlank()) {
-            throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "文件名不能为空");
-        }
+        lock.acquire();
+        User actor = users.findById(actorId).orElseThrow(() -> new BusinessException(
+            ErrorCode.NOT_FOUND, HttpStatus.NOT_FOUND, "用户不存在"));
         var s = new UploadSession();
-        s.setUser(owner);
-        s.setDestParent(dir);
+        s.setUser(actor);
+        s.setDestParent(nodes.getReferenceById(destParentId));
         s.setFilename(filename);
+        requireWriteOnDest(s);
         s.setTotalSize(totalSize);
         s.setSourceMtime(sourceMtime);
         s.setChunkSize(chunkSize);
@@ -117,45 +120,50 @@ public class UploadService {
         return sessions.save(s).getId();
     }
 
-    @Transactional
+    /** 预检和登记使用独立快照；网络接收、哈希校验及去重期间不占事务或树锁。 */
+    @Transactional(propagation = Propagation.NEVER)
     public void acceptChunk(UUID actorId, UUID uploadId, int seq, InputStream body, String sha256) {
-        UploadSession s = requireOpenFor(uploadId, actorId);
-        requireWriteOnDest(s);
-        if (chunkCount(s) == 0) {
-            throw new BusinessException(ErrorCode.CHUNK_INVALID, HttpStatus.BAD_REQUEST,
-                "空文件无需上传分块");
-        }
-        long expected = expectedChunkSize(s, seq);
+        long expected = shortTx.execute(status -> {
+            UploadSession s = requireOpenFor(uploadId, actorId);
+            requireWriteOnDest(s);
+            if (chunkCount(s) == 0) {
+                throw new BusinessException(ErrorCode.CHUNK_INVALID, HttpStatus.BAD_REQUEST, "空文件无需上传分块");
+            }
+            return expectedChunkSize(s, seq);
+        });
         try {
             blobs.store(body, expected, sha256);
         } catch (IOException e) {
-            throw new BusinessException(ErrorCode.CHUNK_INVALID,
-                HttpStatus.BAD_REQUEST, "分块校验失败: " + e.getMessage());
+            throw new BusinessException(ErrorCode.CHUNK_INVALID, HttpStatus.BAD_REQUEST, "分块校验失败");
         }
-        if (!s.getReceivedChunks().contains(seq)) {
-            s.getReceivedChunks().add(seq);
-        }
-        s.getChunkHashes().put(seq, sha256);
-        s.getChunkSizes().put(seq, expected);
+        shortTx.executeWithoutResult(status -> {
+            lock.acquire();
+            UploadSession s = requireOwnedForUpdate(uploadId, actorId);
+            requireOpen(s);
+            requireWriteOnDest(s);
+            if (!s.getReceivedChunks().contains(seq)) s.getReceivedChunks().add(seq);
+            s.getChunkHashes().put(seq, sha256);
+            s.getChunkSizes().put(seq, expected);
+        });
     }
 
     @Transactional
     public Completed complete(UUID actorId, UUID uploadId) {
+        lock.acquire();
         UploadSession s = requireOwnedForUpdate(uploadId, actorId);
+        Node existing = requireWriteOnDest(s);
+        if (existing != null && existing.getKind() != Node.Kind.FILE) {
+            throw new BusinessException(ErrorCode.NAME_CONFLICT, HttpStatus.CONFLICT, "同名目录已存在，不能作为文件写入");
+        }
         if ("COMPLETE".equals(s.getState())) {
-            // 幂等:客户端在"服务端已完成但响应丢失"后重试/探测时,返回既有结果,避免重复上传或重复建版本
-            Node file = nodes.findByParentIdAndNameAndTrashedAtIsNull(
-                    s.getDestParent().getId(), s.getFilename())
-                .orElseThrow(() -> new BusinessException(ErrorCode.CONFLICT, HttpStatus.CONFLICT,
-                    "会话已完成但目标文件已被移动/改名;请刷新目录确认结果"));
-            int existingVer = versions.findTopByNodeIdOrderByVersionNoDesc(file.getId())
+            if (existing == null) {
+                throw new BusinessException(ErrorCode.CONFLICT, HttpStatus.CONFLICT, "会话已完成但目标文件已被移动或改名");
+            }
+            int existingVer = versions.findTopByNodeIdOrderByVersionNoDesc(existing.getId())
                 .map(FileVersion::getVersionNo).orElse(0);
-            return new Completed(file.getId(), existingVer, s.getTotalSize(), true);
+            return new Completed(existing.getId(), existingVer, s.getTotalSize(), true);
         }
-        if (!"OPEN".equals(s.getState())) {
-            throw new BusinessException(ErrorCode.UPLOAD_SESSION_INVALID, HttpStatus.BAD_REQUEST,
-                "上传会话不在 OPEN 状态");
-        }
+        requireOpen(s);
         int count = chunkCount(s);
         if (s.getReceivedChunks().size() != count) {
             throw new BusinessException(ErrorCode.CHUNK_MISSING, HttpStatus.BAD_REQUEST,
@@ -169,16 +177,8 @@ public class UploadService {
         }
         var user = s.getUser();
         Node dir = s.getDestParent();
-        requireWriteOnDest(s); // 权限可能在会话存续期间被回收(FR-AUTH-06):提交前再校验一次
-        Node existing = nodes.findByParentIdAndNameAndTrashedAtIsNull(dir.getId(), s.getFilename())
-            .orElse(null);
-        if (existing != null && existing.getKind() != Node.Kind.FILE) {
-            // 同名目录不能被当作文件写入(否则会给目录挂上 FileVersion,P2 评审 Critical#1)
-            throw new BusinessException(ErrorCode.NAME_CONFLICT, HttpStatus.CONFLICT,
-                "同名目录已存在,不能作为文件写入: " + s.getFilename());
-        }
         // 同目录同名文件 → 新增版本;否则创建 FILE 节点(版本化写入,FR-FS-04)
-        Node file = existing != null ? existing : nodes.save(Node.file(user, dir, s.getFilename()));
+        Node file = existing != null ? existing : nodes.save(Node.file(dir.getOwner(), dir, s.getFilename()));
         int nextVer = versions.findTopByNodeIdOrderByVersionNoDesc(file.getId())
             .map(v -> v.getVersionNo() + 1).orElse(1);
 
@@ -239,7 +239,7 @@ public class UploadService {
                 public void afterCommit() {
                     // 必须 REQUIRES_NEW:afterCommit 时原事务资源仍绑定,默认传播会加入已提交事务导致丢写
                     try {
-                        enqueueTx.executeWithoutResult(status -> enqueueMediaScan(nodeId, versionId));
+                        shortTx.executeWithoutResult(status -> enqueueMediaScan(nodeId, versionId));
                     } catch (Exception e) {
                         log.warn("提交后入队 media.scan 失败,nodeId={} versionId={}", nodeId, versionId, e);
                     }
@@ -288,21 +288,33 @@ public class UploadService {
     /** 会话必须是 OPEN 且属于该主体(操作上传的其他端点用)。 */
     private UploadSession requireOpenFor(UUID uploadId, UUID actorId) {
         UploadSession s = requireOwned(uploadId, actorId);
+        requireOpen(s);
+        return s;
+    }
+
+    private void requireOpen(UploadSession s) {
         if (!"OPEN".equals(s.getState())) {
             throw new BusinessException(ErrorCode.UPLOAD_SESSION_INVALID,
                 HttpStatus.BAD_REQUEST, "上传会话不在 OPEN 状态");
         }
-        return s;
     }
 
-    /** 提交前复检目标目录的写权限(以会话所属用户为主体)。 */
-    private void requireWriteOnDest(UploadSession s) {
-        User u = s.getUser();
-        var principal = new SessionPrincipal(u.getId(), u.getUsername(), u.getRole(), null);
-        if (!acl.hasPermission(principal, s.getDestParent().getId(), 'w')) {
-            throw new BusinessException(ErrorCode.FORBIDDEN, HttpStatus.FORBIDDEN,
-                "目标目录写权限已被回收,上传不能提交");
+    /** 各阶段均重新解析同名目标，不能只在开始时判断是否为覆盖。 */
+    private Node requireWriteOnDest(UploadSession s) {
+        User actor = s.getUser();
+        if (actor.getStatus() != User.Status.ACTIVE) {
+            throw new BusinessException(ErrorCode.FORBIDDEN, HttpStatus.FORBIDDEN, "账号已停用");
         }
+        var me = new SessionPrincipal(actor.getId(), actor.getUsername(), actor.getRole(), null);
+        Node dir = access.require(me, s.getDestParent().getId(), "UPLOAD");
+        String name = NodeNames.validate(s.getFilename());
+        access.requireDestination(me, dir, name);
+        Node existing = nodes.findByParentIdAndNameAndTrashedAtIsNull(dir.getId(), name)
+            .orElse(null);
+        if (existing != null && existing.getKind() == Node.Kind.FILE) {
+            access.require(me, existing.getId(), "OVERWRITE");
+        }
+        return existing;
     }
 
     private int chunkCount(UploadSession s) {
