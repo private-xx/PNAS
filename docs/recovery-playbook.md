@@ -141,6 +141,8 @@ gzip -dc "$TARGET/snapshots/$SNAPSHOT_ID/db.sql.gz" \
 
 先阻断外部访问、出站投递和原目标挂载，停所有执行者；不要依靠启动后再改开关。物理还原和外部备份同样适用。先离线迁移到 V15，核对 `current_database()`、`current_schema()`、服务器身份与还原记录，归档原审计、任务、候选和绑定。确认仅有本次维护连接且不会有新连接。以下事务**仅用于已核实的隔离还原库**，不是故障现场的清理脚本。整机重建一次性终止历史在途任务，包括 `trash.expire` 和 `storage.gc` 的 `QUEUED`、`RUNNING` 及等待退避的 `FAILED`；不要把 `RUNNING` 直接重置为排队。
 
+出站快照只保存已发布版本引用的块。数据库里的 `OPEN` 记录即使显示所有分块已收齐，也不能证明这些块随快照还原。**仅在隔离还原库**取消全部 `OPEN` 会话，保留 `COMPLETE` 回执；通知用户重新选择源文件、重新上传，不能沿用旧进度。正常运行库不执行此操作。
+
 ```sql
 BEGIN;
 UPDATE outbound_backup_targets SET enabled=false WHERE enabled;
@@ -150,17 +152,19 @@ ON CONFLICT (key) DO UPDATE SET updated_at=now(),
   value=app_settings.value || '{"trashEnabled":false,"gcEnabled":false}'::jsonb;
 UPDATE jobs SET state='DEAD', finished_at=now(), error='整机恢复时终止历史任务'
 WHERE state IN ('QUEUED','RUNNING','FAILED');
+UPDATE upload_sessions SET state='CANCELLED', version=version+1 WHERE state='OPEN';
 DELETE FROM gc_candidates;
 DELETE FROM gc_source;
 COMMIT;
 SELECT value FROM app_settings WHERE key='storage.policy';
 SELECT (SELECT count(*) FROM outbound_backup_targets WHERE enabled) AS enabled_targets,
        (SELECT count(*) FROM jobs WHERE state IN ('QUEUED','RUNNING','FAILED')) AS pending,
+       (SELECT count(*) FROM upload_sessions WHERE state='OPEN') AS open_uploads,
        (SELECT count(*) FROM gc_candidates) AS candidates,
        (SELECT count(*) FROM gc_source) AS bindings;
 ```
 
-两开关必须均为 `false`，四个计数都必须为 0。按 §0 在新根离线重新登记并复核绑定。核对引用和快照哈希，确认 Webhook、原备份路径和其他外部副作用仍被隔离。**首次启动保持调度关闭**，仅监听隔离回环端口；密码由部署环境注入，不引导新管理员。
+两开关必须均为 `false`，五个计数都必须为 0。按 §0 在新根离线重新登记并复核绑定。核对引用和快照哈希，确认 Webhook、原备份路径和其他外部副作用仍被隔离。**首次启动保持调度关闭**，仅监听隔离回环端口；密码由部署环境注入，不引导新管理员。
 
 ```bash
 : "${RECOVERY_PORT:?填写本次恢复实例的空闲回环端口}"

@@ -4,6 +4,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.pnas.server.AbstractIntegrationTest;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.blobstore.Sha256;
+import com.pnas.server.blobstore.BlobStore;
+import com.pnas.server.common.error.BusinessException;
+import java.nio.file.Files;
 import com.pnas.server.files.domain.FileVersion;
 import com.pnas.server.iam.AclService;
 import com.pnas.server.iam.UserRepository;
@@ -31,6 +34,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
@@ -46,6 +50,8 @@ class VersionApiIntegrationTest extends AbstractIntegrationTest {
     @Autowired UploadService uploads;
     @Autowired FileVersionRepository versions;
     @Autowired VersionWriter writer;
+    @Autowired BlobStore blobs;
+    @Autowired TreeTransferService transfers;
     @Autowired AclService acl;
     @Autowired JdbcTemplate jdbc;
 
@@ -78,6 +84,42 @@ class VersionApiIntegrationTest extends AbstractIntegrationTest {
             uploads.acceptChunk(owner.me().userId(), upload, i / BLOCK, new ByteArrayInputStream(part), Sha256.hex(part));
         }
         return upload;
+    }
+
+    @Test
+    void missingReceivedBlockCannotPublish() throws Exception {
+        byte[] bytes = UUID.randomUUID().toString().getBytes();
+        var session = prepare("待发布", bytes, null);
+        var path = blobs.blobPath(Sha256.hex(bytes));
+        Files.delete(path);
+        try {
+            assertThatThrownBy(() -> uploads.complete(owner.me().userId(), session))
+                .isInstanceOf(BusinessException.class);
+            assertThat(jdbc.queryForObject("select state from upload_sessions where id=?", String.class, session))
+                .isEqualTo("OPEN");
+        } finally {
+            Files.write(path, bytes);
+        }
+        assertThat(uploads.complete(owner.me().userId(), session).versionNo()).isOne();
+    }
+
+    @Test
+    void shortBlockRejectsCopyAndRollbackAtomically() throws Exception {
+        byte[] bytes = UUID.randomUUID().toString().getBytes();
+        UUID file = upload("待复制", bytes);
+        var path = blobs.blobPath(Sha256.hex(bytes));
+        Files.write(path, new byte[]{1});
+        try {
+            assertThatThrownBy(() -> transfers.copy(owner.me(), file, parent, "副本"))
+                .isInstanceOf(BusinessException.class);
+            assertThat(jdbc.queryForObject("select count(*) from nodes where parent_id=? and name='副本'",
+                Integer.class, parent)).isZero();
+            upload("待复制", (byte) 2);
+            rollback(owner, file, 1, 2).andExpect(status().isBadRequest());
+            assertThat(versions.findByNodeIdAndVersionNo(file, 3)).isEmpty();
+        } finally {
+            Files.write(path, bytes);
+        }
     }
 
     private UUID upload(String name, byte... data) {

@@ -408,6 +408,13 @@ class Gen {
         self.check(self.versioned == member.upload(member_dir, "versions.txt", second),
             "覆盖上传保留同一文件节点")
         self.report["sampleSha256"] = self.samples
+        # 完整接收但未提交，唯一块不能被 version_chunks 间接带入快照。
+        pending = os.urandom(128)
+        self.pending_hash = hashlib.sha256(pending).hexdigest()
+        self.pending = uuid.UUID(admin.json("POST", "/uploads", {"destParentId": admin_dir,
+            "filename": "pending.bin", "size": len(pending)})["uploadId"])
+        admin.expect(admin.request("PUT", f"/api/v1/uploads/{self.pending}/chunks/0", pending,
+            {"X-Sha256": self.pending_hash, "Content-Type": "application/octet-stream"}), 204, "上传未提交块")
 
         def source_thumbnail():
             for asset in admin.json("GET", "/media/timeline?limit=20"):
@@ -440,6 +447,8 @@ class Gen {
         self.passed("空库整库导入成功（ON_ERROR_STOP）")
         self.check(self.sql(self.dst_db, "SELECT count(*) FROM gc_source") == "0",
             "出站快照不携带源卷授权")
+        self.check(self.sql(self.dst_db, f"SELECT state='OPEN' AND chunk_hashes->>'0'='{self.pending_hash}' "
+            f"FROM upload_sessions WHERE id='{self.pending}'") == "t", "还原库包含已收独有块的 OPEN 记录")
         # 只在本轮离线还原库模拟外部备份带回的危险状态，绝不允许这批夹具被领取。
         self.sql(self.dst_db, """BEGIN;
             INSERT INTO gc_source VALUES(true,gen_random_uuid(),1,2,3,4,5,6);
@@ -461,6 +470,7 @@ class Gen {
                 updated_at=now() WHERE key='storage.policy';
             UPDATE jobs SET state = 'DEAD', finished_at = now(), error = '历史任务已在恢复演练中终止'
                 WHERE state IN ('QUEUED', 'RUNNING', 'FAILED');
+            UPDATE upload_sessions SET state='CANCELLED', version=version+1 WHERE state='OPEN';
             DELETE FROM gc_candidates;
             DELETE FROM gc_source;
             COMMIT;""")
@@ -472,6 +482,9 @@ class Gen {
                 WHERE type IN ('trash.expire','storage.gc') AND state='DEAD' AND payload->>'dryRun'='false')=6
             AND (SELECT value @> '{"trashEnabled":false,"gcEnabled":false}' FROM app_settings
                 WHERE key='storage.policy')""") == "t", "启动前关闭两开关、清空候选与旧绑定、终结六项遗留维护")
+        self.check(self.sql(self.dst_db, f"SELECT state='CANCELLED' AND NOT EXISTS "
+            f"(SELECT FROM upload_sessions WHERE state='OPEN') FROM upload_sessions WHERE id='{self.pending}'")
+            == "t", "首次启动前已取消未提交上传")
         self.check(int(self.sql(self.dst_db, "SELECT count(*) FROM audit_events WHERE action = 'USER_CREATE'")) >= 1,
             "还原库保留源审计事件")
         audit = subprocess.run(self.psql(self.dst_db, "-c",
@@ -484,6 +497,12 @@ class Gen {
         self.bind("dst", self.dst_db)
         admin = self.start("dst", self.dst_db, self.dst_port)
         admin.login("admin", self.admin_password)
+        self.check(admin.request("POST", f"/api/v1/uploads/{self.pending}/complete")[0] == 400
+            and self.sql(self.dst_db, "SELECT count(*) FROM nodes WHERE name='pending.bin'") == "0",
+            "旧会话不能发布缺块版本，须重新上传")
+        receipt = self.sql(self.dst_db, f"SELECT id FROM upload_sessions WHERE completed_node_id='{uuid.UUID(self.big)}'")
+        self.check(admin.json("POST", f"/uploads/{uuid.UUID(receipt)}/complete")["nodeId"] == self.big,
+            "已完成上传的原回执仍可重放")
         policy = admin.json("GET", "/admin/storage/policy")
         self.check(not policy["trashEnabled"] and not policy["gcEnabled"], "停调度首启复核实删开关")
         ids = [admin.json("POST", "/admin/storage/maintenance", {"type": kind})["jobId"]
@@ -578,6 +597,7 @@ class Gen {
             manifest, dump, blobs = verify_snapshot(self.target, self.report["snapshotId"])
             self.report.update(snapshotCreatedAt=manifest["createdAt"], dbBytes=manifest["dbBytes"],
                 blobsVerified=len(blobs), blobBytes=sum(blob["sizeBytes"] for blob in manifest["blobs"]))
+            self.check(self.pending_hash not in blobs, "快照不复制未发布的独有块")
             self.check(len(blobs) >= 5, "校验数据库压缩包与全部样本块")
         with self.phase("3b. 恢复文件块", "copyBlobs"):
             self.resources.new_source(self.work / "dst-data")

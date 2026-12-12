@@ -112,6 +112,24 @@ class UploadServiceTest extends AbstractIntegrationTest {
         assertThat(libraryScanCount(library)).isOne();
     }
 
+    @Test
+    void rejectsGapsWrongTotalAndWrongManifestBeforeAppend() {
+        var owner = admin();
+        var source = upload(owner, files.ensureUserHome(owner).getId(), UUID.randomUUID().toString(), new byte[]{7});
+        var data = writer.from(versions.findByNodeIdAndVersionNo(source.nodeId(), 1).orElseThrow());
+        for (var bad : List.of(
+            new VersionWriter.Data(1, null, data.manifestSha256(), null,
+                List.of(new VersionWriter.Part(1, data.parts().getFirst().blobHash(), 1))),
+            new VersionWriter.Data(2, null, data.manifestSha256(), null, data.parts()),
+            new VersionWriter.Data(1, null, "0".repeat(64), null, data.parts()))) {
+            assertThatThrownBy(() -> tx.executeWithoutResult(status -> {
+                lock.acquire();
+                writer.append(nodes.findByIdForUpdate(source.nodeId()).orElseThrow(), owner, bad);
+            })).isInstanceOf(BusinessException.class);
+        }
+        assertThat(versions.findByNodeIdAndVersionNo(source.nodeId(), 2)).isEmpty();
+    }
+
     private int libraryScanCount(UUID library) {
         return jdbc.queryForObject("select count(*) from jobs where type='library.scan' and payload->>'libraryId'=?",
             Integer.class, library.toString());

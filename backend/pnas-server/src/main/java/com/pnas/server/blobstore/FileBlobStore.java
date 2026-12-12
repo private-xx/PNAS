@@ -7,14 +7,18 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 @Component
 public class FileBlobStore implements BlobStore {
+    private static final Pattern SHA = Pattern.compile("[0-9a-f]{64}");
     private final Path root;
 
     public FileBlobStore(Path root) throws IOException {
@@ -34,9 +38,26 @@ public class FileBlobStore implements BlobStore {
 
     @Override public boolean exists(String sha) { return Files.exists(blobPath(sha)); }
 
+    private Path checkedPath(String sha) throws IOException {
+        if (sha == null || !SHA.matcher(sha).matches()) throw new IOException("invalid chunk hash");
+        Path path = blobPath(sha);
+        if (Files.isSymbolicLink(root.resolve("blobs")) || Files.isSymbolicLink(path.getParent())) {
+            throw new IOException("invalid chunk directory");
+        }
+        return path;
+    }
+
+    @Override public void verifySize(String sha, long size) throws IOException {
+        var attrs = Files.readAttributes(checkedPath(sha), BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!attrs.isRegularFile() || attrs.size() != size) throw new IOException("invalid stored chunk");
+    }
+
     @Override public void store(InputStream in, long size, String sha) throws IOException {
-        Path target = blobPath(sha);
-        if (Files.exists(target)) return;
+        Path target = checkedPath(sha);
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+            verifySize(sha, size);
+            return;
+        }
         Path tmp = root.resolve("tmp").resolve(UUID.randomUUID() + ".tmp");
         MessageDigest md;
         try {
@@ -66,6 +87,7 @@ public class FileBlobStore implements BlobStore {
         } catch (FileAlreadyExistsException e) {
             // 并发写入相同哈希:目标已由另一次上传落盘,丢弃本次临时文件即为成功(去重语义)
             Files.deleteIfExists(tmp);
+            verifySize(sha, size);
         }
     }
 
