@@ -1,12 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, onScopeDispose, ref } from 'vue'
-import { errorMessage } from '@/api/http'
-import { getHome, listNodes, listSharedRoots, type NodeDto } from '@/api/nodes'
-import { isAccessLost, type FileArea } from './useFileLocation'
-import { labels, statuses, useFileBatch, type BatchAction, type BatchResult } from './fileBatch'
+import { onMounted, ref } from 'vue'
+import { labels, statuses, useFileBatch, useTransferTarget, type BatchResult, type TransferProps } from './fileBatch'
 
-const props = defineProps<{ rows: NodeDto[]; op: BatchAction; sourceArea: FileArea }>()
-const emit = defineEmits<{ close: []; lost: [results: BatchResult[]]; changed: [] }>()
+const props = defineProps<TransferProps>()
+const emit = defineEmits<{ close: []; lost: [results: BatchResult[]]; sourceLost: []; changed: [] }>()
 const { start, cancel, retry, canRetry, results, conflicts, busy, cancelled, progress } = useFileBatch(
   props.rows, props.op, results => emit('lost', results), () => emit('changed'),
 )
@@ -14,73 +11,8 @@ const choosing = props.op === 'move' || props.op === 'copy'
 const permanent = props.op === 'permanent'
 const confirmed = ref(false)
 const names = ref<Record<string, string>>({})
-const sources = new Map(props.rows.map(row => [row.id, row]))
-
-// 仅在目标列表成功返回后发布可提交的目录 ID。关闭或切换也要阻断后续的取数请求。
-type TargetArea = Exclude<FileArea, 'trash'>
-const area = ref<TargetArea>(props.op === 'move' && props.sourceArea === 'shared' ? 'shared' : 'home')
-const crumbs = ref<NodeDto[]>([])
-const current = computed(() => crumbs.value.at(-1))
-const directories = ref<NodeDto[]>([])
-const destination = ref<string | null>(null)
-const loading = ref(false)
-const error = ref('')
-let homeId: string | null = null
-let request = 0
-onScopeDispose(() => { request++ })
-
-function readable(row: NodeDto) {
-  return row.kind === 'DIR' && row.capabilities.includes('READ') && !sources.has(row.id)
-}
-
-async function browse(next: TargetArea, path: NodeDto[] = [], refresh = false) {
-  const sequence = ++request
-  area.value = next
-  crumbs.value = path
-  directories.value = []
-  destination.value = null
-  loading.value = true
-  error.value = ''
-  try {
-    const shared = next === 'shared'
-    if (!shared && !homeId) {
-      const home = await getHome()
-      if (sequence !== request) return
-      homeId = home.id
-    }
-    function list(depth: number) {
-      if (!depth && shared) return listSharedRoots()
-      const parentId = depth ? path[depth - 1].id : homeId
-      if (!parentId) throw new Error('无法取得目标目录')
-      return listNodes(parentId, false, shared ? path[0].id : undefined)
-    }
-    // 返回上层时重新读取目录能力，不用面包屑里的旧权限决定能否提交。
-    if (refresh && path.length) {
-      const siblings = await list(path.length - 1)
-      if (sequence !== request) return
-      const updated = siblings.find(row => row.id === current.value?.id && readable(row))
-      if (!updated) {
-        crumbs.value = []
-        error.value = '目标已不可用，请重新选择目录'
-        return
-      }
-      crumbs.value[path.length - 1] = updated
-    }
-    const items = await list(path.length)
-    if (sequence !== request) return
-    directories.value = items.filter(readable)
-    if (!current.value) destination.value = shared ? null : homeId
-    else if (current.value.capabilities.includes('CREATE')) destination.value = current.value.id
-  } catch (reason) {
-    if (sequence !== request) return
-    if (isAccessLost(reason)) {
-      crumbs.value = []
-      error.value = '目标已不可用，请重新选择目录'
-    } else error.value = errorMessage(reason, '读取目标目录失败')
-  } finally {
-    if (sequence === request) loading.value = false
-  }
-}
+const { sources, area, crumbs, current, directories, destination, loading, error, browse } =
+  useTransferTarget(props, () => emit('sourceLost'))
 
 function confirm() {
   if ((choosing && !destination.value) || busy.value) return

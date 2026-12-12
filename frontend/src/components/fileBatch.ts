@@ -1,7 +1,10 @@
 import { computed, onScopeDispose, ref } from 'vue'
 import { errorMessage } from '@/api/http'
-import { listVersions, purge, restoreNode, rollback, transfer, trashNode, type NodeDto, type VersionDto } from '@/api/nodes'
-import { isAccessLost } from './useFileLocation'
+import {
+  getHome, listNodes, listSharedRoots, listVersions, purge, restoreNode, rollback, transfer, trashNode,
+  type NodeDto, type VersionDto,
+} from '@/api/nodes'
+import { isAccessLost, type FileArea } from './useFileLocation'
 
 export interface BatchResult {
   id: string
@@ -173,4 +176,104 @@ export function useFileBatch(
   }
 
   return { start, cancel, retry, canRetry, results, conflicts, busy, cancelled, progress }
+}
+
+export interface TransferProps {
+  rows: NodeDto[]
+  op: BatchAction
+  sourceArea: FileArea
+  sourcePath: NodeDto[]
+}
+
+export function useTransferTarget(props: TransferProps, sourceLost: () => void) {
+  const sourceIds = props.sourcePath.map(row => row.id)
+  const sources = new Map(props.rows.map(row => [row.id, row]))
+
+  // 仅在目标列表成功返回后发布可提交的目录 ID。关闭或切换也要阻断后续的取数请求。
+  type TargetArea = Exclude<FileArea, 'trash'>
+  const area = ref<TargetArea>(props.op === 'move' && props.sourceArea === 'shared' ? 'shared' : 'home')
+  const crumbs = ref<NodeDto[]>([])
+  const current = computed(() => crumbs.value.at(-1))
+  const directories = ref<NodeDto[]>([])
+  const destination = ref<string | null>(null)
+  const loading = ref(false)
+  const error = ref('')
+  let homeId: string | null = null
+  let request = 0
+  onScopeDispose(() => { request++ })
+
+  function readable(row: NodeDto) {
+    return row.kind === 'DIR' && row.capabilities.includes('READ') && !sources.has(row.id)
+  }
+
+  async function browse(next: TargetArea, path: NodeDto[] = [], refresh = false) {
+    const sequence = ++request
+    area.value = next
+    crumbs.value = path
+    directories.value = []
+    destination.value = null
+    loading.value = true
+    error.value = ''
+
+    // 返回上级会先查父列表。按实际发起请求的路径判断，不能只比较末级 ID：
+    // 同一目录可能通过不同的直接共享入口到达。
+    let listedPath: NodeDto[] = []
+    function onSourcePath() {
+      return next === props.sourceArea && listedPath.every((row, i) => row.id === sourceIds[i])
+    }
+    function accept(items: NodeDto[]) {
+      if (sequence !== request) return false
+      const childId = sourceIds[listedPath.length]
+      if (onSourcePath() && childId && !items.some(row => row.id === childId && readable(row))) {
+        crumbs.value = []
+        sourceLost()
+        return false
+      }
+      return true
+    }
+
+    try {
+      const shared = next === 'shared'
+      if (!shared && !homeId) {
+        const home = await getHome()
+        if (sequence !== request) return
+        homeId = home.id
+      }
+      function list(dirs: NodeDto[]) {
+        listedPath = dirs
+        if (!dirs.length && shared) return listSharedRoots()
+        const parentId = dirs.length ? dirs[dirs.length - 1].id : homeId
+        if (!parentId) throw new Error('无法取得目标目录')
+        return listNodes(parentId, false, shared ? path[0].id : undefined)
+      }
+      // 返回上层时重新读取目录能力，不用面包屑里的旧权限决定能否提交。
+      if (refresh && path.length) {
+        const siblings = await list(path.slice(0, -1))
+        if (!accept(siblings)) return
+        const updated = siblings.find(row => row.id === current.value?.id && readable(row))
+        if (!updated) {
+          crumbs.value = []
+          error.value = '目标已不可用，请重新选择目录'
+          return
+        }
+        crumbs.value[path.length - 1] = updated
+      }
+      const items = await list(path)
+      if (!accept(items)) return
+      directories.value = items.filter(readable)
+      if (!current.value) destination.value = shared ? null : homeId
+      else if (current.value.capabilities.includes('CREATE')) destination.value = current.value.id
+    } catch (reason) {
+      if (sequence !== request) return
+      if (isAccessLost(reason)) {
+        crumbs.value = []
+        if (onSourcePath()) sourceLost()
+        else error.value = '目标已不可用，请重新选择目录'
+      } else error.value = errorMessage(reason, '读取目标目录失败')
+    } finally {
+      if (sequence === request) loading.value = false
+    }
+  }
+
+  return { sources, area, crumbs, current, directories, destination, loading, error, browse }
 }

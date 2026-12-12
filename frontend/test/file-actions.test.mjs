@@ -189,3 +189,87 @@ test('批量执行中防重入，离开后不再提交或干扰新操作；当�
     scope.stop()
   }
 })
+
+const directory = id => ({ id, name: '同名目录', kind: 'DIR', capabilities: ['READ', 'CREATE'] })
+const album = directory('album'), trip = directory('trip'), other = directory('other')
+
+async function targetFixture(t) {
+  const { useTransferTarget } = await actions()
+  const scope = effectScope()
+  t.after(() => scope.stop())
+  let lost = 0
+  const target = scope.run(() => useTransferTarget({
+    op: 'copy', rows: files, sourceArea: 'shared', sourcePath: [album, trip],
+  }, () => lost++))
+  return { target, losses: () => lost, scope }
+}
+
+test('目标浏览：当前共享目录或其祖先失权时通知源视图退出', async t => {
+  for (const [path, status] of [[[album, trip], 403], [[album], 404]]) {
+    const { target, losses } = await targetFixture(t)
+    http.defaults.adapter = async () => { throw failure(status) }
+    await target.browse('shared', path)
+    assert.equal(losses(), 1)
+    assert.equal(target.destination.value, null)
+    assert.deepEqual(target.crumbs.value, [])
+  }
+})
+
+test('目标浏览：按实际请求的父级判断撤权，入口或父列表缺少源路径时停止后续请求', async t => {
+  for (const [path, refresh, status] of [
+    [[album, trip], true, 200], [[album], true, 200], [[album], false, 200],
+    [[album, other], true, 403],
+  ]) {
+    const { target, losses } = await targetFixture(t)
+    const calls = []
+    http.defaults.adapter = async ({ url, params }) => {
+      calls.push(params?.parentId ?? url)
+      if (status !== 200) throw failure(status)
+      return { data: [other] }
+    }
+    await target.browse('shared', path, refresh)
+    assert.equal(losses(), 1)
+    assert.deepEqual(calls, [path.length === 1 && refresh ? '/nodes/shared-with-me' : 'album'])
+    assert.equal(target.destination.value, null)
+  }
+})
+
+test('目标浏览：无关目标、不同入口的同一节点、仅目标消失或非失权错误均保留源视图', async t => {
+  const { target, losses } = await targetFixture(t)
+  http.defaults.adapter = async () => { throw failure(403) }
+  for (const path of [[other], [album, other], [trip], [album, trip, other]]) {
+    await target.browse('shared', path)
+    assert.equal(losses(), 0)
+    assert.match(target.error.value, /不可用/)
+  }
+  await target.browse('home')
+  http.defaults.adapter = async () => ({ data: [trip] })
+  await target.browse('shared', [album, other], true)
+  assert.match(target.error.value, /不可用/)
+  http.defaults.adapter = async () => { throw failure(500) }
+  await target.browse('shared', [album])
+  assert.equal(losses(), 0)
+})
+
+test('目标浏览：切换或关闭之后，旧失权及旧父列表缺项不能清理源路径', async t => {
+  for (const closed of [false, true]) {
+    for (const refresh of [false, true]) {
+      const { target, losses, scope } = await targetFixture(t)
+      const started = Promise.withResolvers(), pending = Promise.withResolvers()
+      http.defaults.adapter = async ({ params }) => {
+        if (params?.parentId === 'other') return { data: [] }
+        started.resolve()
+        return pending.promise
+      }
+      const old = target.browse('shared', [album, trip], refresh)
+      await started.promise
+      if (closed) scope.stop()
+      else await target.browse('shared', [other])
+      if (refresh) pending.resolve({ data: [] })
+      else pending.reject(failure(404))
+      await old
+      assert.equal(losses(), 0)
+      if (!closed) assert.equal(target.destination.value, other.id)
+    }
+  }
+})

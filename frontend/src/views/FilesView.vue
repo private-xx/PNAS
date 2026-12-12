@@ -242,8 +242,8 @@ onMounted(reload)
     </el-table>
     <VersionDialog v-if="historyNode" :key="historyNode.id" :node="historyNode"
       @close="historyNode = null" @changed="reload" @lost="backToEntry" />
-    <TransferDialog v-if="batch" :rows="batch.rows" :op="batch.op" :source-area="area"
-      @close="batch = null" @changed="reload" @lost="batchLost" />
+    <TransferDialog v-if="batch" :rows="batch.rows" :op="batch.op" :source-area="area" :source-path="crumbs"
+      @close="batch = null" @changed="reload" @lost="batchLost" @source-lost="backToEntry" />
     <ShareDialog v-if="sharing" :node="sharing" @close="sharing = null" @lost="backToEntry" />
 
     <div v-if="tasks.length" class="uploads">
