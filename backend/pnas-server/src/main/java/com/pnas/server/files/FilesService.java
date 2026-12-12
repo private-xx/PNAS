@@ -17,8 +17,10 @@ import com.pnas.server.iam.domain.User;
 import com.pnas.server.stream.LibraryRepository;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -48,12 +50,15 @@ public class FilesService {
     private final ShareService shares;
     private final LibraryRepository libraries;
     private final FileEvents events;
+    private final TransactionTemplate transactions;
 
     public FilesService(NodeRepository nodes, FileVersionRepository versions,
                         VersionChunkRepository chunks, BlobStore blobs,
                         AclService acl, UserRepository users, AuditService audit,
                         NodeAccess access, ShareService shares, MutationLock lock,
-                        LibraryRepository libraries, FileEvents events, MaintenanceLock maintenance) {
+                        LibraryRepository libraries, FileEvents events, MaintenanceLock maintenance,
+                        TransactionTemplate transactions) {
+        this.transactions = transactions;
         this.maintenance = maintenance;
         this.libraries = libraries;
         this.events = events;
@@ -104,27 +109,27 @@ public class FilesService {
     }
 
     /** 列出目录内容;parentId 为空时返回调用者私有根的内容。 */
-    @Transactional
     public List<NodeDto> list(SessionPrincipal me, UUID parentId) {
         return list(me, parentId, null);
     }
 
-    @Transactional
     public List<NodeDto> list(SessionPrincipal me, UUID parentId, UUID shareRootId) {
         if (parentId == null && shareRootId != null) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "共享浏览需要 parentId");
         }
-        return shares.children(me, parentId == null ? homeOf(me).getId() : parentId, shareRootId);
+        // 私人根可能需要在树锁后重查、创建。结束该写事务，再由 children 开启一致读快照。
+        UUID parent = parentId == null ? transactions.execute(status -> homeOf(me).getId()) : parentId;
+        return shares.children(me, parent, shareRootId);
     }
 
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public List<NodeDto> listTrash(SessionPrincipal me) {
         return nodes.findByOwnerIdAndTrashedAtIsNotNullOrderByTrashedAtDesc(me.userId())
             .stream().map(n -> shares.describe(me, n))
             .filter(dto -> dto.capabilities().contains("RESTORE")).toList();
     }
 
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public List<VersionDto> listVersions(SessionPrincipal me, UUID nodeId) {
         access.require(me, nodeId, "HISTORY");
         return versions.findAllByNodeIdOrderByVersionNoDesc(nodeId).stream().map(VersionDto::from).toList();
@@ -207,7 +212,7 @@ public class FilesService {
      * 读取文件内容的指定区间(Range 下载)。start 从 0 计,length 为字节数。
      * 只打开需要的分块,避免大文件全量加载。
      */
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public ContentStream content(SessionPrincipal me, UUID nodeId, long start, long length) {
         FileVersion version = currentVersion(me, nodeId);
         long total = version.getSizeBytes();
@@ -264,7 +269,7 @@ public class FilesService {
     // ---------------------------------------------------------------- 内部
 
     /** 当前版本大小(用于 Range 计算)。 */
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public long sizeOf(SessionPrincipal me, UUID nodeId) {
         return currentVersion(me, nodeId).getSizeBytes();
     }

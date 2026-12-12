@@ -48,7 +48,7 @@ public class VersionService {
 
     public record Download(UUID versionId, long totalSize, RangeSpec range, InputStream stream) {}
 
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public Download download(SessionPrincipal me, UUID id, Integer no, String range) {
         FileVersion version;
         if (no == null) {

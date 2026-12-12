@@ -9,6 +9,7 @@ import com.pnas.server.files.NodeRepository;
 import com.pnas.server.files.domain.Node;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.Comparator;
@@ -18,7 +19,7 @@ import java.util.Set;
 import java.util.UUID;
 
 @Service
-@Transactional(readOnly = true)
+@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
 public class ShareService {
     public record Target(String principalType, UUID principalId, String displayName) {}
 
