@@ -79,21 +79,49 @@ public class UserService {
     }
 
     @Transactional
-    public void updateStatus(UUID actorId, UUID userId, User.Status newStatus) {
-        if (newStatus == User.Status.DISABLED && userId.equals(actorId)) {
-            throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "不能禁用自己的账号");
+    public UserDto update(UUID actorId, UUID userId, String displayName, User.Role role) {
+        if (displayName == null && role == null) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "至少提供 displayName 或 role");
         }
-        // 串行化状态变更，使最后一位活跃管理员的校验与状态写入处于同一事务。
-        users.lockStatusUpdates();
-        User user = lockUser(userId);
+        if (displayName != null && displayName.isBlank()) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "显示名不能为空");
+        }
+        User user = lockForAdminChange(actorId, userId);
+        String name = displayName == null ? user.getDisplayName() : displayName.strip();
+        boolean renamed = !name.equals(user.getDisplayName());
+        User.Role oldRole = user.getRole();
+        boolean roleChanged = role != null && role != oldRole;
+        if (roleChanged) {
+            if (userId.equals(actorId)) {
+                throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "不能修改自己的角色");
+            }
+            ensureAdminRemains(user);
+            revokeCredentials(userId);
+            user.setRole(role);
+        }
+        if (renamed) user.setDisplayName(name);
+        if (renamed || roleChanged) {
+            audit.record(actorId, "USER_UPDATE", "USER", userId.toString(), Map.of(
+                "displayNameChanged", renamed, "oldRole", oldRole.name(), "newRole", user.getRole().name()));
+        }
+        long activeSessions = jdbc.queryForObject("""
+            select count(*) from http_sessions where user_id = ? and revoked_at is null and expires_at > now()
+            """, Long.class, userId);
+        return new UserDto(userId, user.getUsername(), user.getDisplayName(), user.getRole(), user.getStatus(),
+            user.getCreatedAt(), activeSessions);
+    }
+
+    @Transactional
+    public void updateStatus(UUID actorId, UUID userId, User.Status newStatus) {
+        User user = lockForAdminChange(actorId, userId);
         User.Status oldStatus = user.getStatus();
         if (oldStatus == newStatus) return;
         if (newStatus == User.Status.DISABLED) {
-            if (user.getRole() == User.Role.ADMIN && users.countByRoleAndStatus(User.Role.ADMIN, User.Status.ACTIVE) <= 1) {
-                throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "不能禁用最后一位启用的管理员");
+            if (userId.equals(actorId)) {
+                throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "不能禁用自己的账号");
             }
-            revokeActiveSessions(userId);
-            jdbc.update("update devices set revoked_at = now() where user_id = ? and revoked_at is null", userId);
+            ensureAdminRemains(user);
+            revokeCredentials(userId);
         }
         user.setStatus(newStatus);
         audit.record(actorId, "USER_STATUS_UPDATE", "USER", userId.toString(),
@@ -109,9 +137,31 @@ public class UserService {
         return revoked;
     }
 
+    private User lockForAdminChange(UUID actorId, UUID userId) {
+        // 两个请求都可能已通过认证。角色和启停先取同一事务锁，再复核操作者和目标。
+        users.lockStatusUpdates();
+        User actor = users.findForUpdateByIdAndStatus(actorId, User.Status.ACTIVE)
+            .filter(user -> user.getRole() == User.Role.ADMIN)
+            .orElseThrow(() -> new BusinessException(ErrorCode.FORBIDDEN, HttpStatus.FORBIDDEN, "仅启用的管理员可管理用户"));
+        return actorId.equals(userId) ? actor : lockUser(userId);
+    }
+
     private User lockUser(UUID userId) {
         return users.findForUpdate(userId).orElseThrow(() ->
             new BusinessException(ErrorCode.NOT_FOUND, HttpStatus.NOT_FOUND, "用户不存在"));
+    }
+
+    private void ensureAdminRemains(User user) {
+        if (user.getRole() == User.Role.ADMIN && user.getStatus() == User.Status.ACTIVE
+                && users.countByRoleAndStatus(User.Role.ADMIN, User.Status.ACTIVE) <= 1) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "必须保留至少一位启用的管理员");
+        }
+    }
+
+    private void revokeCredentials(UUID userId) {
+        revokeActiveSessions(userId);
+        jdbc.update("update devices set revoked_at = now() where user_id = ? and revoked_at is null", userId);
+        jdbc.update("delete from stream_tickets where user_id = ?", userId);
     }
 
     private int revokeActiveSessions(UUID userId) {

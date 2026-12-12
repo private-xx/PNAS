@@ -2,13 +2,16 @@ package com.pnas.server.iam;
 
 import com.jayway.jsonpath.JsonPath;
 import com.pnas.server.AbstractIntegrationTest;
+import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.files.FilesService;
+import com.pnas.server.iam.domain.User;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 
+import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -83,7 +86,7 @@ class GroupApiIntegrationTest extends AbstractIntegrationTest {
     void renameAndDeleteGroupAlsoCleansAclEntries() throws Exception {
         var admin = login("admin", "admin-secret");
         var adminUser = users.findByUsername("admin").orElseThrow();
-        var home = files.ensureUserHome(adminUser);
+        var member = users.save(User.create("grp-acl-" + UUID.randomUUID(), "Member", "unused", User.Role.MEMBER));
 
         String groupName = "待删组-" + UUID.randomUUID().toString().substring(0, 6);
         String created = mvc.perform(post("/api/v1/groups")
@@ -94,12 +97,13 @@ class GroupApiIntegrationTest extends AbstractIntegrationTest {
             .andReturn().getResponse().getContentAsString();
         UUID groupId = UUID.fromString(JsonPath.read(created, "$.id"));
 
-        // 给该组一条 ACL 授权,验证删除组时不会留下悬挂授权
-        var principal = new com.pnas.server.auth.SessionPrincipal(
+        // 在独立目录上同时授权给组与个人，删组只应清理组条目。
+        var principal = new SessionPrincipal(
             adminUser.getId(), adminUser.getUsername(), adminUser.getRole(), UUID.randomUUID());
-        acl.setAcl(principal, home.getId(), java.util.List.of(
-            new com.pnas.server.iam.AclService.EntryDto("GROUP", groupId, "r", true)));
-        assertThat(acl.listAcl(principal, home.getId())).hasSize(1);
+        var dir = files.createDir(principal, null, "group-acl-" + UUID.randomUUID());
+        var personal = new AclService.EntryDto("USER", member.getId(), "r", true);
+        acl.setAcl(principal, dir.id(), List.of(personal, new AclService.EntryDto("GROUP", groupId, "r", true)));
+        assertThat(acl.listAcl(principal, dir.id())).hasSize(2);
 
         // 重命名
         String renamed = "已改名-" + UUID.randomUUID().toString().substring(0, 6);
@@ -114,7 +118,24 @@ class GroupApiIntegrationTest extends AbstractIntegrationTest {
         mvc.perform(delete("/api/v1/groups/{id}", groupId)
                 .header("Cookie", admin.cookie()).header("X-CSRF", admin.csrf()))
             .andExpect(status().isNoContent());
-        assertThat(acl.listAcl(principal, home.getId())).isEmpty();
+        assertThat(acl.listAcl(principal, dir.id())).containsExactly(personal);
+    }
+
+    @Test
+    void adminDeviceCannotManageGroups() throws Exception {
+        var admin = login("admin", "admin-secret");
+        String device = mvc.perform(post("/api/v1/devices")
+                .header("Cookie", admin.cookie()).header("X-CSRF", admin.csrf())
+                .contentType(MediaType.APPLICATION_JSON).content("{\"name\":\"Laptop\",\"platform\":\"MAC\"}"))
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        String bearer = "Bearer " + JsonPath.read(device, "$.token");
+        String groups = "/api/v1/groups";
+        String group = groups + "/" + UUID.randomUUID();
+        for (var request : List.of(get(groups), post(groups), patch(group), delete(group),
+                post(group + "/members"), delete(group + "/members/" + UUID.randomUUID()))) {
+            mvc.perform(request.header("Authorization", bearer).contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isForbidden());
+        }
     }
 
     @Test

@@ -91,7 +91,7 @@ public class GroupController {
     }
 
     private void requireAdmin(SessionPrincipal me) {
-        if (!me.isAdmin()) {
+        if (me == null || !me.isAdmin() || me.sessionId() == null) {
             throw new BusinessException(ErrorCode.FORBIDDEN, HttpStatus.FORBIDDEN, "仅管理员可管理组");
         }
     }
