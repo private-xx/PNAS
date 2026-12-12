@@ -8,6 +8,8 @@ export interface NodeDto {
   sizeBytes: number
   updatedAt: string
   trashedAt: string | null
+  ownerDisplayName: string
+  capabilities: string[]
 }
 
 export interface VersionDto {
@@ -18,10 +20,23 @@ export interface VersionDto {
   createdAt: string
 }
 
-export async function listNodes(parentId: string | null, trash = false): Promise<NodeDto[]> {
+export async function getHome(): Promise<{ id: string }> {
+  const response = await http.get<{ id: string }>('/nodes/home')
+  return response.data
+}
+
+export async function listSharedRoots(): Promise<NodeDto[]> {
+  const response = await http.get<NodeDto[]>('/nodes/shared-with-me')
+  return response.data
+}
+
+export async function listNodes(parentId: string | null, trash = false, shareRootId?: string): Promise<NodeDto[]> {
   const params: Record<string, unknown> = {}
   if (parentId) {
     params.parentId = parentId
+  }
+  if (shareRootId) {
+    params.shareRootId = shareRootId
   }
   if (trash) {
     params.trash = true

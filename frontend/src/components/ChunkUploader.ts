@@ -54,21 +54,31 @@ function isCancelled(task: UploadTask): boolean {
   return task.status === 'cancelled'
 }
 
-/** 会话语义已终结(不存在/已取消/非 OPEN):400/404/410。**不含 409** —— 409 是并发冲突,应报错而非静默重传。 */
-function isStaleSession(error: unknown): boolean {
-  const status = (error as { response?: { status?: number } })?.response?.status
-  return status === 400 || status === 404 || status === 410
+// 分块遇到非 OPEN 时可能已经完成。只有 complete 明确判定会话失效才允许重建。
+function invalidSession(error: unknown): boolean {
+  const response = (error as { response?: { status: number; data?: { code?: string } } })?.response
+  return response?.status === 400 && response.data?.code === 'upload_session_invalid'
 }
 
-async function putChunkWithRetry(uploadId: string, seq: number, blob: Blob): Promise<void> {
+async function cancelSession(uploadId: string) {
+  try {
+    await uploadsApi.cancelUpload(uploadId)
+  } catch {
+    /* 会话可能已完成或已失效 */
+  }
+}
+
+async function putChunkWithRetry(task: UploadTask, uploadId: string, seq: number, blob: Blob): Promise<void> {
   let lastError: unknown
   for (let attempt = 1; attempt <= CHUNK_RETRIES; attempt++) {
+    if (isCancelled(task)) return
     try {
       await uploadsApi.putChunk(uploadId, seq, blob)
       return
     } catch (error) {
-      if (isStaleSession(error)) {
-        throw error // 会话失效无需重试,交给上层处理
+      const status = (error as { response?: { status?: number } })?.response?.status
+      if (status && status >= 400 && status < 500) {
+        throw error // 失权、冲突或无效分块不能靠重发解决
       }
       lastError = error
       if (attempt < CHUNK_RETRIES) {
@@ -83,7 +93,11 @@ async function putChunkWithRetry(uploadId: string, seq: number, blob: Blob): Pro
  * 分块上传器:并发 3、逐块 SHA-256、失败重试;以"目标目录 + 文件指纹"持久化进度,**刷新/中断后可续**;
  * 取消会在下一个分块边界停止且**不会被任何恢复路径复活**。
  */
-export function useUploader(destParentId: () => string | null, onCompleted: () => void) {
+export function useUploader(
+  destParentId: () => string | null,
+  onCompleted: (parentId: string) => void,
+  onFailed?: (parentId: string, error: unknown) => void,
+) {
   const tasks: Ref<UploadTask[]> = ref([])
 
   function finishTask(task: UploadTask): void {
@@ -108,13 +122,14 @@ export function useUploader(destParentId: () => string | null, onCompleted: () =
     let sent = new Set<number>(resume[fp]?.sent ?? [])
     if (!uploadId) {
       uploadId = await uploadsApi.startUpload(parentId, task.file)
+      if (isCancelled(task)) return cancelSession(uploadId)
       sent = new Set<number>()
-      resume[fp] = { uploadId, sent: [] }
-      saveResume(resume)
+      // 开始请求期间其他任务也可能推进或清理进度，不能写回旧快照。
+      saveResume({ ...loadResume(), [fp]: { uploadId, sent: [] } })
     }
     task.uploadId = uploadId
 
-    const total = Math.max(1, Math.ceil(task.file.size / uploadsApi.CHUNK_SIZE))
+    const total = Math.ceil(task.file.size / uploadsApi.CHUNK_SIZE)
     try {
       for (let seq = 0; seq < total; seq++) {
         if (isCancelled(task)) {
@@ -123,7 +138,8 @@ export function useUploader(destParentId: () => string | null, onCompleted: () =
         if (!sent.has(seq)) {
           const start = seq * uploadsApi.CHUNK_SIZE
           const blob = task.file.slice(start, Math.min(task.file.size, start + uploadsApi.CHUNK_SIZE))
-          await putChunkWithRetry(uploadId, seq, blob)
+          await putChunkWithRetry(task, uploadId, seq, blob)
+          if (isCancelled(task)) return
           sent.add(seq)
           const current = loadResume()
           current[fp] = { uploadId, sent: Array.from(sent) }
@@ -139,49 +155,54 @@ export function useUploader(destParentId: () => string | null, onCompleted: () =
       if (isCancelled(task)) {
         return // 取消导致的失败不得触发任何恢复逻辑
       }
-      if (allowSessionReset && isStaleSession(error)) {
-        // 先探测:服务端可能已完成(崩溃/响应丢失),complete 幂等返回既有结果
-        try {
-          await uploadsApi.completeUpload(uploadId)
-          if (isCancelled(task)) {
-            return // 完成响应回来前用户已取消:不得翻成 done
-          }
-          finishTask(task)
-          onCompleted()
-          return
-        } catch {
-          dropResume(fp)
-          task.uploadId = undefined
-          return uploadOne(task, false) // 确已失效:仅重建一次
-        }
+      if (!allowSessionReset || !invalidSession(error)) throw error
+      try {
+        // 分块可能碰到已完成会话，先向原会话查询提交结果。
+        await uploadsApi.completeUpload(uploadId)
+      } catch (probeError) {
+        if (isCancelled(task)) return
+        if (!invalidSession(probeError)) throw probeError
+        dropResume(fp)
+        task.uploadId = undefined
+        return uploadOne(task, false)
       }
-      throw error
     }
 
     if (isCancelled(task)) {
       return // 完成请求期间被取消:不标记完成、不触发刷新
     }
     finishTask(task)
-    onCompleted()
+    onCompleted(parentId)
+  }
+
+  // 所有入队和重试共享并发上限；领取时同步置为 uploading，不重复消费队列快照。
+  const workers = new Set<Promise<void>>()
+  const pending = () => tasks.value.find(task => task.status === 'pending')
+
+  async function work() {
+    let next = pending()
+    while (next) {
+      try {
+        await uploadOne(next)
+      } catch (error) {
+        if (!isCancelled(next)) {
+          next.status = 'error'
+          next.message = errorMessage(error, '上传失败')
+          onFailed?.(next.parentId, error)
+        }
+      }
+      next = pending()
+    }
   }
 
   async function drain(): Promise<void> {
-    const queue = tasks.value.filter((t) => t.status === 'pending')
-    const workers = Array.from({ length: Math.min(CONCURRENCY, queue.length) }, async () => {
-      let next = queue.shift()
-      while (next) {
-        try {
-          await uploadOne(next)
-        } catch (error) {
-          if (!isCancelled(next)) {
-            next.status = 'error'
-            next.message = errorMessage(error, '上传失败')
-          }
-        }
-        next = queue.shift()
+    do {
+      while (workers.size < CONCURRENCY && pending()) {
+        const worker = work().finally(() => workers.delete(worker))
+        workers.add(worker)
       }
-    })
-    await Promise.all(workers)
+      await Promise.all(workers)
+    } while (pending())
   }
 
   async function enqueue(files: FileList | File[]): Promise<void> {
@@ -230,14 +251,8 @@ export function useUploader(destParentId: () => string | null, onCompleted: () =
     }
     task.status = 'cancelled'
     task.message = '已取消'
-    if (task.uploadId) {
-      try {
-        await uploadsApi.cancelUpload(task.uploadId)
-      } catch {
-        /* 会话可能已完成/已失效,忽略 */
-      }
-    }
     dropResume(task.fingerprint)
+    if (task.uploadId) await cancelSession(task.uploadId)
   }
 
   /** 清理已结束的任务(避免队列无限增长)。 */
