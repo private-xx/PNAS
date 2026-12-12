@@ -7,6 +7,7 @@ import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.files.FileVersionRepository;
 import com.pnas.server.files.FilesService;
 import com.pnas.server.files.UploadService;
+import com.pnas.server.files.VersionService;
 import com.pnas.server.iam.AclService;
 import com.pnas.server.iam.GroupService;
 import com.pnas.server.iam.UserRepository;
@@ -50,6 +51,7 @@ class MediaTimelineServiceTest extends AbstractIntegrationTest {
     @Autowired UploadService uploads;
     @Autowired FilesService files;
     @Autowired FileVersionRepository versions;
+    @Autowired VersionService downloads;
     @Autowired UserService userService;
     @Autowired UserRepository users;
     @Autowired AclService acls;
@@ -151,6 +153,61 @@ class MediaTimelineServiceTest extends AbstractIntegrationTest {
         assertThatThrownBy(() -> timeline.requireReadable(principal(owner), trashed.assetId()))
             .isInstanceOf(BusinessException.class)
             .hasMessageContaining("不存在");
+    }
+
+    @Test
+    void downloadRechecksReadAndVersionBeforeParsingRange() throws Exception {
+        var owner = newMember();
+        var reader = principal(newMember());
+        var home = files.ensureUserHome(owner);
+        var photo = uploadPhoto(owner, "2026-04-10T08:00:00");
+        setUserAcl(principal(owner), home.getId(), reader, "r", true);
+        var asset = timeline.requireReadable(reader, photo.assetId());
+        UUID expected = asset.getFileVersionId();
+
+        // 模拟索引检查后、选版前发生撤权或追加版本。即使清单完全相同，也不能沿用旧 ID。
+        acls.setAcl(principal(owner), home.getId(), List.of());
+        assertThatThrownBy(() -> downloads.downloadCurrent(reader, photo.nodeId(), expected, null))
+            .isInstanceOfSatisfying(BusinessException.class, e -> assertThat(e.status()).isEqualTo(HttpStatus.NOT_FOUND));
+        setUserAcl(principal(owner), home.getId(), reader, "r", true);
+        var item = timeline.timeline(reader, null, 1, null).getFirst();
+        try (var in = files.openVersion(expected)) {
+            byte[] same = in.readAllBytes();
+            var upload = uploads.start(owner, home.getId(), item.name(), same.length);
+            uploads.acceptChunk(owner.getId(), upload, 0, new ByteArrayInputStream(same), Sha256.hex(same));
+            assertThat(uploads.complete(owner.getId(), upload).nodeId()).isEqualTo(photo.nodeId());
+        }
+        assertThatThrownBy(() -> downloads.downloadCurrent(reader, photo.nodeId(), expected, "bytes=999999-"))
+            .isInstanceOfSatisfying(BusinessException.class, e -> assertThat(e.status()).isEqualTo(HttpStatus.NOT_FOUND));
+    }
+
+    @Test
+    void skipsStaleAssetsBeforeFirstPageCursorAndCounts() throws Exception {
+        var owner = newMember();
+        var me = principal(owner);
+        var firstStale = uploadPhoto(owner, "2026-04-10T08:00:00");
+        var first = uploadPhoto(owner, "2026-03-10T08:00:00");
+        var nextStale = uploadPhoto(owner, "2026-02-10T08:00:00");
+        var next = uploadPhoto(owner, "2026-01-10T08:00:00");
+        var home = files.ensureUserHome(owner);
+        for (var item : timeline.timeline(me, null, 4, null)) {
+            if (!item.nodeId().equals(firstStale.nodeId()) && !item.nodeId().equals(nextStale.nodeId())) continue;
+            byte[] bytes = {42};
+            var upload = uploads.start(owner, home.getId(), item.name(), bytes.length);
+            uploads.acceptChunk(owner.getId(), upload, 0, new ByteArrayInputStream(bytes), Sha256.hex(bytes));
+            assertThat(uploads.complete(owner.getId(), upload).nodeId()).isEqualTo(item.nodeId());
+        }
+
+        var page = timeline.timeline(me, null, 1, MediaKind.IMAGE);
+        assertThat(page).extracting(TimelineItem::assetId).containsExactly(first.assetId());
+        String cursor = page.getFirst().takenAt() + "|" + first.assetId();
+        assertThat(timeline.timeline(me, cursor, 1, MediaKind.IMAGE)).extracting(TimelineItem::assetId)
+            .containsExactly(next.assetId());
+        var counts = List.of(new PeriodCount("2026-03", 1), new PeriodCount("2026-01", 1));
+        assertThat(timeline.buckets(me, 2026, MediaKind.IMAGE)).isEqualTo(counts);
+        assertThat(timeline.albumsDates(me)).containsExactly(new YearMonths(2026, counts));
+        assertUnreadable(me, firstStale);
+        assertUnreadable(me, nextStale);
     }
 
     @Test

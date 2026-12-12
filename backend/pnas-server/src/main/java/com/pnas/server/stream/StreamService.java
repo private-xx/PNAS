@@ -7,7 +7,7 @@ import com.pnas.server.blobstore.DerivedStore;
 import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.files.FileVersionRepository;
 import com.pnas.server.files.FilesService;
-import com.pnas.server.files.RangeSpec;
+import com.pnas.server.files.VersionService;
 import com.pnas.server.files.domain.FileVersion;
 import com.pnas.server.job.JobService;
 import com.pnas.server.stream.domain.TranscodeAsset;
@@ -56,20 +56,20 @@ public class StreamService {
     private final FileVersionRepository versions;
     private final TranscodeAssetRepository assets;
     private final TranscodeService transcode;
-    private final FilesService files;
+    private final VersionService downloads;
     private final DerivedStore derived;
     private final JobService jobs;
     private final AuditService audit;
 
     StreamService(StreamTicketService tickets, StreamNodeAccess access, FileVersionRepository versions,
-                  TranscodeAssetRepository assets, TranscodeService transcode, FilesService files,
+                  TranscodeAssetRepository assets, TranscodeService transcode, VersionService downloads,
                   DerivedStore derived, JobService jobs, AuditService audit) {
         this.tickets = tickets;
         this.access = access;
         this.versions = versions;
         this.assets = assets;
         this.transcode = transcode;
-        this.files = files;
+        this.downloads = downloads;
         this.derived = derived;
         this.jobs = jobs;
         this.audit = audit;
@@ -77,7 +77,7 @@ public class StreamService {
 
     @Transactional
     public TicketView issueTicket(SessionPrincipal me, UUID nodeId, boolean forceTranscode) {
-        var issued = tickets.issue(me, nodeId);
+        var issued = tickets.issueForSession(me, nodeId);
         var version = latestVersion(nodeId);
         assets.lock(TranscodeService.enqueueLock(version.getId()));
         var asset = assets.findByFileVersionId(version.getId()).orElse(null);
@@ -127,25 +127,27 @@ public class StreamService {
     public DirectPlayback direct(String ticket, UUID nodeId, String rangeHeader) {
         var principal = tickets.verifyTicket(ticket, nodeId);
         var version = latestVersion(nodeId);
-        var spec = RangeSpec.parse(rangeHeader, version.getSizeBytes());
+        var download = downloads.downloadCurrent(principal, nodeId, version.getId(), rangeHeader);
+        var spec = download.range();
         var contentType = MediaTypeFactory.getMediaType(version.getNode().getName())
             .filter(type -> type.getType().equals("video")).orElse(MediaType.APPLICATION_OCTET_STREAM);
-        return new DirectPlayback(files.content(principal, nodeId, spec.start(), spec.length()), spec.ranged(), contentType);
+        var content = new FilesService.ContentStream(download.stream(), download.totalSize(), spec.start(), spec.length());
+        return new DirectPlayback(content, spec.ranged(), contentType);
     }
 
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public String master(String ticket, UUID nodeId) throws IOException {
         tickets.verifyTicket(ticket, nodeId);
         return rewrite(readyDirectory(nodeId).resolve(HlsFiles.MASTER), HlsFiles.VARIANT_URI, ticket);
     }
 
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public String variant(String ticket, UUID nodeId, String profile) throws IOException {
         tickets.verifyTicket(ticket, nodeId);
         return rewrite(variantDirectory(nodeId, profile).resolve(HlsFiles.INDEX), HlsFiles.SEGMENT, ticket);
     }
 
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public Segment segment(String ticket, UUID nodeId, String profile, String segment) throws IOException {
         tickets.verifyTicket(ticket, nodeId);
         if (!HlsFiles.SEGMENT.matcher(segment).matches()) throw notFound();

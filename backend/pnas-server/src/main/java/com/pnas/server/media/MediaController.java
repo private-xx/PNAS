@@ -4,11 +4,7 @@ import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.blobstore.DerivedStore;
 import com.pnas.server.common.error.BusinessException;
 import com.pnas.common.error.ErrorCode;
-import com.pnas.server.files.FileVersionRepository;
-import com.pnas.server.files.FilesService;
-import com.pnas.server.files.NodeRepository;
-import com.pnas.server.files.RangeSpec;
-import com.pnas.server.files.domain.FileVersion;
+import com.pnas.server.files.VersionService;
 import com.pnas.server.job.JobService;
 import com.pnas.server.media.domain.MediaAsset;
 import com.pnas.server.media.domain.MediaKind;
@@ -36,20 +32,14 @@ import java.util.UUID;
 public class MediaController {
 
     private final MediaTimelineService timeline;
-    private final FileVersionRepository versions;
-    private final NodeRepository nodes;
     private final DerivedStore derived;
-    private final FilesService files;
+    private final VersionService versions;
     private final JobService jobs;
 
-    public MediaController(MediaTimelineService timeline, FileVersionRepository versions,
-                           NodeRepository nodes, DerivedStore derived,
-                           FilesService files, JobService jobs) {
+    public MediaController(MediaTimelineService timeline, DerivedStore derived, VersionService versions, JobService jobs) {
         this.timeline = timeline;
         this.versions = versions;
-        this.nodes = nodes;
         this.derived = derived;
-        this.files = files;
         this.jobs = jobs;
     }
 
@@ -82,13 +72,12 @@ public class MediaController {
 
     @GetMapping("/assets/{id}")
     public AssetDetail detail(@AuthenticationPrincipal SessionPrincipal me, @PathVariable UUID id) {
-        MediaAsset asset = timeline.requireReadable(me, id);
-        var node = nodes.findById(asset.getNodeId()).orElseThrow();
-        var version = versions.findById(asset.getFileVersionId()).orElseThrow();
-        return new AssetDetail(asset.getId(), asset.getNodeId(), node.getName(), asset.getKind().name(),
+        var current = timeline.readable(me, id);
+        MediaAsset asset = current.asset();
+        return new AssetDetail(asset.getId(), asset.getNodeId(), current.name(), asset.getKind().name(),
             asset.getTakenAt(), asset.getTakenAtSource().name(), asset.getWidth(), asset.getHeight(),
             asset.getDurationMs(), asset.getThumbStatus().name(), asset.getGpsLat() != null,
-            version.getSizeBytes());
+            current.version().getSizeBytes());
     }
 
     @GetMapping("/assets/{id}/thumb")
@@ -100,13 +89,12 @@ public class MediaController {
             throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST,
                 "仅支持 256 或 512 缩略图");
         }
-        MediaAsset asset = timeline.requireReadable(me, id);
-        if (asset.getThumbStatus() != ThumbStatus.READY) {
+        var current = timeline.readable(me, id);
+        if (current.asset().getThumbStatus() != ThumbStatus.READY) {
             throw new BusinessException(ErrorCode.THUMB_UNSUPPORTED, HttpStatus.NOT_FOUND,
                 "该媒体暂无可用缩略图");
         }
-        var version = versions.findById(asset.getFileVersionId()).orElseThrow();
-        String sha = version.getManifestSha256();
+        String sha = current.version().getManifestSha256();
         String etag = "\"" + sha + "-" + size + "\"";
         if (etag.equals(ifNoneMatch)) {
             return ResponseEntity.status(HttpStatus.NOT_MODIFIED).eTag(etag).build();
@@ -127,24 +115,22 @@ public class MediaController {
             @AuthenticationPrincipal SessionPrincipal me,
             @PathVariable UUID id,
             @RequestHeader(value = HttpHeaders.RANGE, required = false) String rangeHeader) {
-        MediaAsset asset = timeline.requireReadable(me, id);
-        var version = versions.findById(asset.getFileVersionId()).orElseThrow();
-        long declaredTotal = files.sizeOf(me, asset.getNodeId());
-        RangeSpec spec = RangeSpec.parse(rangeHeader, declaredTotal);
-        var cs = files.content(me, asset.getNodeId(), spec.start(), spec.length());
+        var current = timeline.readable(me, id);
+        var download = versions.downloadCurrent(me, current.asset().getNodeId(), current.version().getId(), rangeHeader);
+        var spec = download.range();
         StreamingResponseBody body = out -> {
-            try (InputStream in = cs.stream()) {
+            try (InputStream in = download.stream()) {
                 in.transferTo(out);
             }
         };
         var builder = ResponseEntity.status(spec.ranged() ? HttpStatus.PARTIAL_CONTENT : HttpStatus.OK)
-            .contentLength(cs.length())
+            .contentLength(spec.length())
             .header(HttpHeaders.ACCEPT_RANGES, "bytes")
             .header(HttpHeaders.CONTENT_DISPOSITION, "inline")
-            .contentType(contentTypeOf(asset, version));
+            .contentType(contentTypeOf(current));
         if (spec.ranged()) {
             builder.header(HttpHeaders.CONTENT_RANGE,
-                "bytes " + cs.start() + "-" + (cs.start() + cs.length() - 1) + "/" + cs.totalSize());
+                "bytes " + spec.start() + "-" + (spec.start() + spec.length() - 1) + "/" + download.totalSize());
         }
         return builder.body(body);
     }
@@ -162,8 +148,8 @@ public class MediaController {
      * 内容类型:优先版本 MIME;上传链路历史上固定写 {@code application/octet-stream},
      * 此时按文件名推断(保证图片与 {@code <video>} 能直放/在线播放);最后回退 octet-stream。
      */
-    private MediaType contentTypeOf(MediaAsset asset, FileVersion version) {
-        String mime = version.getMimeType();
+    private MediaType contentTypeOf(MediaTimelineService.Readable current) {
+        String mime = current.version().getMimeType();
         if (mime != null && !mime.isBlank()) {
             try {
                 MediaType parsed = MediaType.parseMediaType(mime.trim());
@@ -174,8 +160,7 @@ public class MediaController {
                 // 版本里的 MIME 非法:继续按文件名推断
             }
         }
-        return nodes.findById(asset.getNodeId())
-            .flatMap(n -> MediaTypeFactory.getMediaType(n.getName()))
+        return MediaTypeFactory.getMediaType(current.name())
             .orElse(MediaType.APPLICATION_OCTET_STREAM);
     }
 

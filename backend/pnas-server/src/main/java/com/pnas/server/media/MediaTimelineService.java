@@ -3,14 +3,16 @@ package com.pnas.server.media;
 import com.pnas.common.error.ErrorCode;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.common.error.BusinessException;
-import com.pnas.server.files.NodeRepository;
+import com.pnas.server.files.FileVersionRepository;
+import com.pnas.server.files.NodeAccess;
+import com.pnas.server.files.domain.FileVersion;
 import com.pnas.server.files.domain.Node;
-import com.pnas.server.iam.AclService;
 import com.pnas.server.media.domain.MediaAsset;
 import com.pnas.server.media.domain.MediaKind;
 import com.pnas.server.media.domain.ThumbStatus;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.sql.Timestamp;
@@ -23,8 +25,7 @@ import java.util.Map;
 import java.util.UUID;
 
 /**
- * 时间线、月桶和日期相册在 SQL 中应用与 {@link AclService#hasPermission} 一致的读权限，
- * 并跳过回收站子树。单条读取直接调用 ACL 判定并检查回收状态。
+ * 时间线、月桶和日期相册在 SQL 中筛选可读文件的当前版本；单条读取复用文件路径和 ACL 判定。
  */
 @Service
 public class MediaTimelineService {
@@ -42,13 +43,13 @@ public class MediaTimelineService {
     private static final String ANY_KIND = "";
 
     private final MediaAssetRepository assets;
-    private final NodeRepository nodes;
-    private final AclService acl;
+    private final NodeAccess access;
+    private final FileVersionRepository versions;
 
-    public MediaTimelineService(MediaAssetRepository assets, NodeRepository nodes, AclService acl) {
+    public MediaTimelineService(MediaAssetRepository assets, NodeAccess access, FileVersionRepository versions) {
         this.assets = assets;
-        this.nodes = nodes;
-        this.acl = acl;
+        this.access = access;
+        this.versions = versions;
     }
 
     /** 游标分页:返回按 taken_at 倒序的一页;cursor 为空表示第一页。 */
@@ -91,17 +92,24 @@ public class MediaTimelineService {
         return out;
     }
 
-    /** 单条读取:不存在、已回收、无读权限一律 404(不泄露存在性)。 */
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public MediaAsset requireReadable(SessionPrincipal me, UUID assetId) {
+        return readable(me, assetId).asset();
+    }
+
+    record Readable(MediaAsset asset, String name, FileVersion version) {}
+
+    /** 名称、缩略图哈希、详情和 MIME 来自同一授权快照，不在控制器重新按节点选版。 */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public Readable readable(SessionPrincipal me, UUID assetId) {
         MediaAsset asset = assets.findById(assetId).orElseThrow(MediaTimelineService::notFound);
-        Node node = nodes.findById(asset.getNodeId()).orElseThrow(MediaTimelineService::notFound);
-        // 关键:不能只查节点自身的 trashed_at。M2 删除目录是逐节点的,子节点仍为 null,
-        // 若不沿父链判断,回收站目录下的媒体仍会经 /thumb、/content 被读出来。
-        if (inTrashedSubtree(node) || !acl.hasPermission(me, node.getId(), 'r')) {
+        var chain = access.activeChain(asset.getNodeId());
+        if (chain.isEmpty() || chain.getFirst().getKind() != Node.Kind.FILE || !access.hasPermission(me, chain, 'r')) {
             throw notFound();
         }
-        return asset;
+        var version = versions.findTopByNodeIdOrderByVersionNoDesc(asset.getNodeId())
+            .filter(v -> v.getId().equals(asset.getFileVersionId())).orElseThrow(MediaTimelineService::notFound);
+        return new Readable(asset, chain.getFirst().getName(), version);
     }
 
     // ---------------------------------------------------------------- 内部
@@ -152,16 +160,6 @@ public class MediaTimelineService {
             return instant;
         }
         throw new IllegalStateException("无法解析 taken_at: " + value);
-    }
-
-    /** 节点自身或任一祖先在回收站中(M2 回收站逐节点,删除目录不会级联标记子节点)。 */
-    private static boolean inTrashedSubtree(Node node) {
-        for (Node current = node; current != null; current = current.getParent()) {
-            if (current.getTrashedAt() != null) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private static BusinessException notFound() {

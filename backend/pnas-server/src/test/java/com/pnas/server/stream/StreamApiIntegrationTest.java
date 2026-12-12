@@ -7,9 +7,12 @@ import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.blobstore.DerivedStore;
 import com.pnas.server.blobstore.Sha256;
 import com.pnas.server.common.PnasProperties;
+import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.files.FileVersionRepository;
 import com.pnas.server.files.FilesService;
 import com.pnas.server.files.UploadService;
+import com.pnas.server.iam.AclService;
+import com.pnas.server.iam.GroupService;
 import com.pnas.server.iam.UserRepository;
 import com.pnas.server.iam.UserService;
 import com.pnas.server.iam.domain.User;
@@ -17,16 +20,20 @@ import com.pnas.server.job.JobService;
 import jakarta.servlet.http.Cookie;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.ByteArrayInputStream;
 import java.net.URI;
@@ -41,8 +48,12 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
@@ -67,6 +78,11 @@ class StreamApiIntegrationTest extends AbstractIntegrationTest {
     @Autowired DerivedStore derived;
     @Autowired PnasProperties properties;
     @Autowired JdbcTemplate jdbc;
+    @Autowired AclService acls;
+    @Autowired GroupService groups;
+    @Autowired StreamService stream;
+    @Autowired StreamTicketService tickets;
+    @Autowired TransactionTemplate tx;
 
     @Test
     void playsDirectMp4WithRangeAndCanForceHls() throws Exception {
@@ -191,6 +207,84 @@ class StreamApiIntegrationTest extends AbstractIntegrationTest {
         String adminTicket = ticket(admin, node).get("ticket").asText();
         files.trash(admin.principal(), node);
         mvc.perform(get(path(node, "/master.m3u8")).param("ticket", adminTicket)).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void revokedShareStopsPlayback() throws Exception {
+        Auth admin = login("admin", "admin-secret");
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        var user = userService.createMember("view-" + suffix, "观众", "secret123");
+        Auth viewer = login(user.getUsername(), "secret123");
+        var group = groups.create("view-" + suffix);
+        groups.addMember(group.id(), user.getId());
+        var parent = files.createDir(admin.principal(), home(admin), "private-" + suffix);
+        var shared = files.createDir(admin.principal(), parent.id(), "shared");
+        var groupRead = new AclService.EntryDto("GROUP", group.id(), "r", true);
+        var personal = new AclService.EntryDto("USER", user.getId(), "r", true);
+        acls.setAcl(admin.principal(), shared.id(), List.of(groupRead));
+        UUID node = upload(admin, shared.id(), "clip.mkv", Files.readAllBytes(
+            FfmpegTranscodeEngineTest.video(tmp.resolve("clip.mkv"), 360, "mpeg4", false)));
+        String token = ticket(viewer, node).get("ticket").asText();
+        drainDueJobs(jobs);
+        assertPlayback(node, token, 200);
+        groups.removeMember(group.id(), user.getId());
+        assertPlayback(node, token, 404);
+
+        groups.addMember(group.id(), user.getId());
+        acls.setAcl(admin.principal(), shared.id(), List.of(groupRead, personal));
+        groups.removeMember(group.id(), user.getId());
+        assertPlayback(node, token, 200);
+        acls.setAcl(admin.principal(), shared.id(), List.of());
+        assertPlayback(node, token, 404);
+        acls.setAcl(admin.principal(), shared.id(), List.of(personal));
+        assertPlayback(node, token, 200);
+        files.trash(admin.principal(), parent.id());
+        assertPlayback(node, token, 404);
+    }
+
+    private void assertPlayback(UUID node, String token, int status) throws Exception {
+        for (String route : List.of("/direct", "/master.m3u8", "/source/index.m3u8", "/source/seg_00000.ts")) {
+            var response = download(path(node, route) + "?ticket=" + token, null);
+            assertThat(response.statusCode()).as(route).isEqualTo(status);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void inFlightIssueCannotOutliveRoleChangeOrDisableAndReenable(boolean changeRole) throws Exception {
+        UUID admin = users.findByUsername("admin").orElseThrow().getId();
+        var user = userService.createMember("race-" + UUID.randomUUID().toString().substring(0, 8), "观众", "secret123");
+        var viewer = login(user.getUsername(), "secret123");
+        UUID node = upload(viewer, home(viewer), "clip.mp4", new byte[]{42});
+        UUID session = jdbc.queryForObject("select id from http_sessions where user_id = ?", UUID.class, user.getId());
+        var me = new SessionPrincipal(user.getId(), user.getUsername(), user.getRole(), session);
+
+        // 管理事务已撤销凭证但未提交；等待独立签发事务在数据库中实际排队，再释放用户行锁。
+        var issue = tx.execute(status -> {
+            if (changeRole) {
+                userService.update(admin, user.getId(), null, User.Role.ADMIN);
+            } else {
+                userService.updateStatus(admin, user.getId(), User.Status.DISABLED);
+                userService.updateStatus(admin, user.getId(), User.Status.ACTIVE);
+            }
+            var pid = new CompletableFuture<Integer>();
+            var result = CompletableFuture.supplyAsync(() -> tx.execute(other -> {
+                pid.complete(jdbc.queryForObject("select pg_backend_pid()", Integer.class));
+                return stream.issueTicket(me, node, false);
+            }));
+            int issuer = pid.orTimeout(5, TimeUnit.SECONDS).join();
+            await().pollInSameThread().atMost(Duration.ofSeconds(5)).until(() -> result.isDone() || jdbc.queryForObject(
+                "select pg_backend_pid() = any(pg_blocking_pids(?))", Boolean.class, issuer));
+            return result;
+        });
+        assertThatThrownBy(() -> issue.get(5, TimeUnit.SECONDS)).cause()
+            .isInstanceOfSatisfying(BusinessException.class, e -> assertThat(e.status()).isEqualTo(HttpStatus.UNAUTHORIZED));
+        // 内部签发也不能用已撤销的真实会话补签，即使此时用户再次处于启用状态。
+        assertThatThrownBy(() -> tickets.issue(me, node))
+            .isInstanceOfSatisfying(BusinessException.class, e -> assertThat(e.status()).isEqualTo(HttpStatus.UNAUTHORIZED));
+        assertThat(jdbc.queryForObject("select count(*) from stream_tickets where user_id = ?", Integer.class,
+            user.getId())).isZero();
+        assertThat(jobCount(node)).isZero();
     }
 
     @Test

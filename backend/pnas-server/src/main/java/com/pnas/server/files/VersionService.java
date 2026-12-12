@@ -11,6 +11,7 @@ import com.pnas.server.iam.domain.User;
 import jakarta.persistence.EntityManager;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.io.InputStream;
@@ -52,6 +53,28 @@ public class VersionService {
             access.require(me, id, "HISTORY");
             version = specified(id, no);
         }
+        return open(version, range);
+    }
+
+    /** 媒体只允许读取索引所指的当前版本，先校验再解析 Range，不暴露新版大小或授权变化。 */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public Download downloadCurrent(SessionPrincipal me, UUID id, UUID expectedVersionId, String range) {
+        FileVersion version;
+        try {
+            version = files.currentVersion(me, id);
+        } catch (BusinessException e) {
+            if (e.status() == HttpStatus.FORBIDDEN || e.status() == HttpStatus.NOT_FOUND) throw mediaNotFound();
+            throw e;
+        }
+        if (!version.getId().equals(expectedVersionId)) throw mediaNotFound();
+        return open(version, range);
+    }
+
+    private static BusinessException mediaNotFound() {
+        return new BusinessException(ErrorCode.NOT_FOUND, HttpStatus.NOT_FOUND, "媒体不存在");
+    }
+
+    private Download open(FileVersion version, String range) {
         var spec = RangeSpec.parse(range, version.getSizeBytes());
         return new Download(version.getId(), version.getSizeBytes(), spec,
             files.openRange(version.getId(), spec.start(), spec.length()));

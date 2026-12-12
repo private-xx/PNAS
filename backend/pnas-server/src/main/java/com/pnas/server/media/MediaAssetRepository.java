@@ -19,7 +19,7 @@ public interface MediaAssetRepository extends JpaRepository<MediaAsset, UUID> {
 
     // 在同一条 SQL 中查组成员关系，无组用户的子查询自然返回空集。
     // tree 中的 anc_* 只含当前节点之前的继承状态，节点自身的 ACL 在 readable 中判定。
-    String READABLE_NODES = """
+    String VISIBLE_ASSETS = """
         WITH RECURSIVE user_acl AS (
             SELECT node_id,
                    bool_or(perms LIKE '%-%') AS self_denied,
@@ -37,39 +37,47 @@ public interface MediaAssetRepository extends JpaRepository<MediaAsset, UUID> {
             )
             GROUP BY node_id
         ),
-        tree (id, owner_id, anc_denied, anc_allow_r, visited) AS (
-            SELECT n.id, n.owner_id, false, false, ARRAY[n.id]
+        tree (id, owner_id, kind, anc_denied, anc_allow_r, visited) AS (
+            SELECT n.id, n.owner_id, n.kind, false, false, ARRAY[n.id]
             FROM nodes n
             WHERE n.parent_id IS NULL AND n.trashed_at IS NULL
             UNION ALL
-            SELECT c.id, c.owner_id,
+            SELECT c.id, c.owner_id, c.kind,
                    t.anc_denied OR COALESCE(ua.inh_denied, false),
                    CASE WHEN ua.inh_matched THEN ua.inh_allow_r ELSE t.anc_allow_r END,
                    t.visited || c.id
             FROM tree t
             JOIN nodes c ON c.parent_id = t.id AND c.trashed_at IS NULL
             LEFT JOIN user_acl ua ON ua.node_id = t.id
-            WHERE NOT (c.id = ANY(t.visited))
+            WHERE t.kind = 'DIR' AND NOT (c.id = ANY(t.visited))
         ),
         readable AS (
             SELECT t.id
             FROM tree t
             LEFT JOIN user_acl ua ON ua.node_id = t.id
-            WHERE CASE
+            WHERE t.kind = 'FILE' AND CASE
                 WHEN :admin OR t.owner_id = :userId THEN true
                 WHEN t.anc_denied OR COALESCE(ua.self_denied, false) THEN false
                 WHEN ua.self_matched THEN ua.self_allow_r
                 ELSE t.anc_allow_r
             END
+        ),
+        visible_assets AS (
+            SELECT ma.*
+            FROM readable r
+            JOIN media_assets ma ON ma.node_id = r.id
+            WHERE ma.file_version_id = (
+                SELECT v.id FROM file_versions v WHERE v.node_id = r.id
+                ORDER BY v.version_no DESC LIMIT 1
+            )
         )
         """;
 
     String TIMELINE_ITEMS = """
         SELECT ma.id, ma.node_id, n.name, ma.kind, ma.taken_at, ma.width, ma.height,
                ma.duration_ms, ma.thumb_status, v.size_bytes
-        FROM readable r
-        JOIN media_assets ma ON ma.node_id = r.id
-        JOIN nodes n ON n.id = r.id
+        FROM visible_assets ma
+        JOIN nodes n ON n.id = ma.node_id
         JOIN file_versions v ON v.id = ma.file_version_id
         WHERE (CAST(:kind AS text) = '' OR ma.kind = CAST(:kind AS text))
         """;
@@ -80,14 +88,14 @@ public interface MediaAssetRepository extends JpaRepository<MediaAsset, UUID> {
         """;
 
     /** 时间线第一页:按 (taken_at, id) 倒序取一页。 */
-    @Query(value = READABLE_NODES + TIMELINE_ITEMS + TIMELINE_ORDER_AND_LIMIT, nativeQuery = true)
+    @Query(value = VISIBLE_ASSETS + TIMELINE_ITEMS + TIMELINE_ORDER_AND_LIMIT, nativeQuery = true)
     List<Object[]> timelinePageFirst(@Param("userId") UUID userId,
                                      @Param("admin") boolean admin,
                                      @Param("kind") String kind,
                                      @Param("limit") int limit);
 
     /** 时间线后续页:游标元组 {@code (taken_at, id)} 严格小于上一页最后一条。 */
-    @Query(value = READABLE_NODES + TIMELINE_ITEMS + """
+    @Query(value = VISIBLE_ASSETS + TIMELINE_ITEMS + """
           AND (ma.taken_at, ma.id) < (CAST(:cursorTakenAt AS timestamptz), CAST(:cursorId AS uuid))
         """ + TIMELINE_ORDER_AND_LIMIT, nativeQuery = true)
     List<Object[]> timelinePageAfter(@Param("userId") UUID userId,
@@ -99,8 +107,7 @@ public interface MediaAssetRepository extends JpaRepository<MediaAsset, UUID> {
 
     String MONTH_COUNTS = """
         SELECT to_char(ma.taken_at, 'YYYY-MM') AS period, count(*) AS cnt
-        FROM readable r
-        JOIN media_assets ma ON ma.node_id = r.id
+        FROM visible_assets ma
         WHERE (CAST(:kind AS text) = '' OR ma.kind = CAST(:kind AS text))
         """;
 
@@ -117,7 +124,7 @@ public interface MediaAssetRepository extends JpaRepository<MediaAsset, UUID> {
      * 的"EXIF 无时区按本地墙上时间解释"一致;若部署显式配置了不同的 server/JDBC TimeZone,
      * 跨月/跨日边界的分组会整体偏移。</p>
      */
-    @Query(value = READABLE_NODES + MONTH_COUNTS + """
+    @Query(value = VISIBLE_ASSETS + MONTH_COUNTS + """
           AND date_part('year', ma.taken_at) = :year
         """ + MONTH_ORDER, nativeQuery = true)
     List<Object[]> bucketCountsForYear(@Param("userId") UUID userId,
@@ -126,7 +133,7 @@ public interface MediaAssetRepository extends JpaRepository<MediaAsset, UUID> {
                                        @Param("kind") String kind);
 
     /** 全部年份的月份桶计数(日期相册视图);时区语义同 {@link #bucketCountsForYear}。 */
-    @Query(value = READABLE_NODES + MONTH_COUNTS + MONTH_ORDER, nativeQuery = true)
+    @Query(value = VISIBLE_ASSETS + MONTH_COUNTS + MONTH_ORDER, nativeQuery = true)
     List<Object[]> bucketCountsAll(@Param("userId") UUID userId,
                                    @Param("admin") boolean admin,
                                    @Param("kind") String kind);

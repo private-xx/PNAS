@@ -34,6 +34,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.hasItem;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
@@ -69,13 +70,17 @@ class MediaApiIntegrationTest extends AbstractIntegrationTest {
     }
 
     private String uploadAndIndex(UUID parentId, String name, byte[] content) throws Exception {
+        upload(parentId, name, content);
+        drainDueJobs(jobs);
+        return name;
+    }
+
+    private void upload(UUID parentId, String name, byte[] content) {
         var admin = users.findByUsername("admin").orElseThrow();
         UUID uploadId = uploads.start(admin, parentId, name, content.length);
         uploads.acceptChunk(admin.getId(), uploadId, 0, new ByteArrayInputStream(content),
             Sha256.hex(content));
         uploads.complete(admin.getId(), uploadId);
-        drainDueJobs(jobs);
-        return name;
     }
 
     private record IndexedPhoto(String assetId, byte[] content) {}
@@ -269,6 +274,65 @@ class MediaApiIntegrationTest extends AbstractIntegrationTest {
         mvc.perform(get("/api/v1/media/timeline").param("kind", "image")
                 .header("Cookie", admin.cookie()))
             .andExpect(status().isOk());
+    }
+
+    @Test
+    void staleAssetNeverServesNewBytes() throws Exception {
+        var admin = users.findByUsername("admin").orElseThrow();
+        var owner = new SessionPrincipal(admin.getId(), admin.getUsername(), admin.getRole(), null);
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        var reader = userService.createMember("photo-" + suffix, "读者", "secret123");
+        var folder = files.createDir(owner, null, "photos-" + suffix);
+        acls.setAcl(owner, folder.id(), List.of(new AclService.EntryDto("USER", reader.getId(), "r", true)));
+        var auth = login(reader.getUsername(), "secret123");
+        String name = "photo.jpg";
+        String old = assetIdByName(auth, uploadAndIndex(folder.id(), name,
+            TestImages.jpegWithExif(LocalDateTime.parse("2041-05-11T12:00:00"), 1, 2, 1, 200, 100)));
+        String url = "/api/v1/media/assets/" + old;
+        String etag = mvc.perform(get(url + "/thumb").header("Cookie", auth.cookie()))
+            .andExpect(status().isOk()).andReturn().getResponse().getHeader("ETag");
+
+        // 已发布 v2，但尚未执行扫描任务。旧索引连条件请求和 Range 也不能命中。
+        byte[] next = TestImages.jpegWithExif(LocalDateTime.parse("2041-06-11T12:00:00"), 3, 4, 1, 640, 480);
+        upload(folder.id(), name, next);
+        var content = performStreaming(get(url + "/content").header("Cookie", auth.cookie()), next);
+        assertAll(
+            () -> assertThat(java.util.Arrays.equals(content.getContentAsByteArray(), next))
+                .as("旧索引不能读取新版正文").isFalse(),
+            () -> assertThat(content.getStatus()).isEqualTo(404),
+            () -> mvc.perform(get(url).header("Cookie", auth.cookie())).andExpect(status().isNotFound()),
+            () -> mvc.perform(get(url + "/thumb").header("Cookie", auth.cookie()).header("If-None-Match", etag))
+                .andExpect(status().isNotFound()),
+            () -> mvc.perform(get(url + "/content").header("Cookie", auth.cookie()).header("Range", "bytes=0-3"))
+                .andExpect(status().isNotFound()),
+            () -> mvc.perform(get("/api/v1/media/timeline").header("Cookie", auth.cookie()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$").isEmpty()),
+            () -> mvc.perform(get("/api/v1/media/timeline/buckets?year=2041").header("Cookie", auth.cookie()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$").isEmpty()),
+            () -> mvc.perform(get("/api/v1/media/albums/dates").header("Cookie", auth.cookie()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$").isEmpty()));
+
+        drainDueJobs(jobs);
+        String current = assetIdByName(auth, name);
+        assertThat(current).isNotEqualTo(old);
+        String currentUrl = "/api/v1/media/assets/" + current;
+        mvc.perform(get(currentUrl).header("Cookie", auth.cookie())).andExpect(status().isOk())
+            .andExpect(jsonPath("$.sizeBytes").value(next.length)).andExpect(jsonPath("$.width").value(640));
+        var thumb = mvc.perform(get(currentUrl + "/thumb").header("Cookie", auth.cookie()).header("If-None-Match", etag))
+            .andExpect(status().isOk()).andReturn().getResponse();
+        assertThat(thumb.getHeader("ETag")).isNotNull().isNotEqualTo(etag);
+        var full = performStreaming(get(currentUrl + "/content").header("Cookie", auth.cookie()), next);
+        assertThat(full.getContentAsByteArray()).isEqualTo(next);
+        mvc.perform(get("/api/v1/media/timeline/buckets?year=2041").header("Cookie", auth.cookie()))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(1))
+            .andExpect(jsonPath("$[0].period").value("2041-06")).andExpect(jsonPath("$[0].count").value(1));
+        for (String path : List.of("", "/thumb", "/content")) {
+            mvc.perform(get(url + path).header("Cookie", auth.cookie())).andExpect(status().isNotFound());
+        }
+        acls.setAcl(owner, folder.id(), List.of());
+        for (String path : List.of("", "/thumb", "/content")) {
+            mvc.perform(get(currentUrl + path).header("Cookie", auth.cookie())).andExpect(status().isNotFound());
+        }
     }
 
     @Test

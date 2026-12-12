@@ -1,6 +1,7 @@
 package com.pnas.server.stream;
 
 import com.pnas.common.error.ErrorCode;
+import com.pnas.server.auth.ServerSessionRepository;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.blobstore.Sha256;
 import com.pnas.server.common.PnasProperties;
@@ -16,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
@@ -27,21 +29,42 @@ public class StreamTicketService {
     private final SecureRandom random = new SecureRandom();
     private final StreamTicketRepository tickets;
     private final UserRepository users;
+    private final ServerSessionRepository sessions;
     private final StreamNodeAccess access;
     private final long ttlSeconds;
 
     public record IssuedTicket(String ticket, Instant expiresAt) {}
 
-    StreamTicketService(StreamTicketRepository tickets, UserRepository users, StreamNodeAccess access,
-                        PnasProperties properties) {
+    StreamTicketService(StreamTicketRepository tickets, UserRepository users, ServerSessionRepository sessions,
+                        StreamNodeAccess access, PnasProperties properties) {
         this.tickets = tickets;
         this.users = users;
+        this.sessions = sessions;
         this.access = access;
         this.ttlSeconds = properties.stream().ticketTtlSeconds();
     }
 
+    /** 受信内部调用可不绑定持久化会话；已有会话仍须有效。HTTP 入口使用 issueForSession。 */
     @Transactional
     public IssuedTicket issue(SessionPrincipal me, UUID nodeId) {
+        return issue(me, nodeId, false);
+    }
+
+    /** HTTP 签发还需锁后复核原会话，防止停用再启用、角色改回原值后沿用在途身份。 */
+    @Transactional
+    IssuedTicket issueForSession(SessionPrincipal me, UUID nodeId) {
+        return issue(me, nodeId, true);
+    }
+
+    private IssuedTicket issue(SessionPrincipal me, UUID nodeId, boolean requireSession) {
+        // 与 UserService 的角色、启停事务串行：先签发则随后被删除，后签发则按锁后身份检查。
+        users.findForUpdateByIdAndStatus(me.userId(), User.Status.ACTIVE)
+            .filter(user -> user.getRole() == me.role()).orElseThrow(StreamTicketService::unauthorized);
+        var session = Optional.ofNullable(me.sessionId()).flatMap(sessions::findById);
+        if (requireSession && session.isEmpty()) throw unauthorized();
+        session.ifPresent(s -> {
+            if (!s.getUser().getId().equals(me.userId()) || !s.isValid(Instant.now())) throw unauthorized();
+        });
         access.requireReadableFile(me, nodeId, null);
         Instant now = Instant.now();
         byte[] entropy = new byte[32];
