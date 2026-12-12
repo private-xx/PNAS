@@ -122,7 +122,7 @@ public class TreeTransferService {
         for (Node original : tree) {
             boolean root = original.getId().equals(id);
             Node parent = root ? destination : copies.get(original.getParent().getId());
-            String newName = root ? selection.name() : original.getName();
+            String newName = root ? selection.name() : NodeNames.validate(original.getName());
             Node copy;
             if (original.getKind() == Node.Kind.DIR) {
                 copy = nodes.save(Node.dir(destination.getOwner(), parent, newName));

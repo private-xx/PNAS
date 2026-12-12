@@ -196,6 +196,18 @@ class TreeTransferIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
+    void copyRejectsInvalidLegacyDescendantWithoutPartialResults() throws Exception {
+        UUID source = dir(left, "资料");
+        UUID invalid = upload(owner, dir(source, "深层"), "历史文件", (byte) 1);
+        jdbc.update("update nodes set name=? where id=?", "bad/name", invalid);
+        var treeBefore = tree();
+        var response = transfer(member, "copy", source, right, null).andExpect(status().isBadRequest())
+            .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertThat(response).doesNotContain("bad/name", invalid.toString());
+        assertThat(tree()).isEqualTo(treeBefore);
+    }
+
+    @Test
     void legacyBoundariesCannotBeMovedOrCreated() throws Exception {
         UUID legacy = dir(left, "旧属主");
         UUID clean = dir(right, "正常");
