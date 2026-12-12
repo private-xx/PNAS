@@ -201,11 +201,11 @@ Test=($K/files/NodesApiIntegrationTest.java $K/stream/LibraryApiIntegrationTest.
 ```
 **Interfaces:** 沿用 `FilesService.trash(SessionPrincipal me, UUID nodeId): void`、`listTrash(SessionPrincipal me): List<NodeDto>`、`restore(SessionPrincipal me, UUID nodeId): NodeDto` 与 `LibraryService.scan(UUID libraryId): Map<String,Object>`，复用 T4 的子树防护和 T3.3 的 `FileEvents`。
 
-- [ ] 写 `restoreKeepsIndependentTrash`：先删子项再删父，`assertThat(trashIds).containsExactly(parentId)`；恢复同名至 ` (restored 2)`，子项仍回收，原 ACL 重新生效。覆盖父无写、父回收、协作者越界、私人根与设备根。`manualItemSurvivesParentTrash` 断言重扫后墙、详情、计数和海报隐藏，恢复后 `assertThat(restoredItemId).isEqualTo(itemId)` 且人工内容及哈希不变。
-- [ ] 跑 `be NodesApiIntegrationTest,LibraryApiIntegrationTest`，确认嵌套项外露或重扫删除人工记录。
-- [ ] 短事务只标记选中节点，协作者仅能在共享根内按 d 和整树约束软删。只列本人最外层可恢复项，恢复限 owner/ADMIN，复核父活动可写，保留独立标记及原 ACL；记录审计并刷新库。`LibraryService` 区分移出范围与仅因回收不可见，后者保留 `manual_override OR poster_sha IS NOT NULL`，所有查询统一隐藏；自动项可重建。
-- [ ] 跑 `be NodesApiIntegrationTest,LibraryApiIntegrationTest,SharedRootsIntegrationTest,TreeTransferIntegrationTest,StreamApiIntegrationTest`，确认恢复后不重复建人工条目。
-- [ ] `save 'feat(trash): 保留独立回收标记和人工媒体资料'`
+- [x] 写 `restoreKeepsIndependentTrash`：先删子项再删父，`assertThat(trashIds).containsExactly(parentId)`；恢复同名至 ` (restored 2)`，子项仍回收，原 ACL 重新生效。覆盖父无写、父回收、协作者越界、私人根与设备根。`manualItemSurvivesParentTrash` 断言重扫后墙、详情、计数和海报隐藏，恢复后 `assertThat(restoredItemId).isEqualTo(itemId)` 且人工内容及哈希不变。
+- [x] 跑 `be NodesApiIntegrationTest,LibraryApiIntegrationTest`，确认嵌套项外露或重扫删除人工记录。
+- [x] 短事务只标记选中节点，协作者仅能在共享根内按 d 和整树约束软删。只列本人最外层可恢复项，恢复限 owner/ADMIN，复核父活动可写，保留独立标记及原 ACL；记录审计并刷新库。`LibraryService` 区分移出范围与仅因回收不可见，后者保留 `manual_override OR poster_sha IS NOT NULL`，所有查询统一隐藏；自动项可重建。
+- [x] 跑 `be NodesApiIntegrationTest,LibraryApiIntegrationTest,SharedRootsIntegrationTest,TreeTransferIntegrationTest,StreamApiIntegrationTest`，确认恢复后不重复建人工条目。
+- [x] `save 'feat(trash): 保留独立回收标记和人工媒体资料'`
 
 ### T6.2 永久删除与可预览的过期策略
 
@@ -217,12 +217,12 @@ Test=($K/files/{TrashPurgeIntegrationTest,StoragePolicyIntegrationTest}.java $K/
 ```
 **Interfaces:** `TrashPurgeService.purge(UUID id, Instant trashedAt, UUID actorId, boolean expiredOnly): void`，手动由控制器传当前会话人，定时为系统身份。`StoragePolicyService.get(): Policy`、`put(SessionPrincipal me, Policy policy): Policy`，`Policy(int retentionDays, boolean trashEnabled, boolean gcEnabled)`，对应 `GET/PUT /admin/storage/policy`。`POST /admin/storage/maintenance` 接收 `{type:'TRASH'|'GC', dryRun?:boolean, retentionDays?:number}`，仅 TRASH 预览可试算天数；返回 `{jobId:UUID}`。沿用 `JobService.enqueue(String,Map<String,Object>): UUID` 与 `JobHandler.run(Job): Map<String,Object>`。
 
-- [ ] 写 `staleTrashBatchIsRejected`：往返微秒级原值，恢复再回收后旧批次 `409`，成功 `204`。`expiryRechecksEachTree` 用注入 `Clock` 验证 `30d−1µs` 不删、`30d` 到期、策略临时延长、独立子项未到期、恢复竞争、OPEN、终态外键、混合属主、绑定媒体库根和备份保护。`assertThat(orphanRoots).isEmpty()`，实删后物理块仍在。`policyIsPreviewFirst` 断言 0/3651 拒绝、1/3650 接受、缺省预览、关闭开关阻止已入队实删。
-- [ ] 跑 `be TrashPurgeIntegrationTest,StoragePolicyIntegrationTest`，确认尚无清除和试算接口。
-- [ ] V13 增加回收时间及上传目标状态索引。`DELETE /nodes/{id}/permanent?trashedAt=…` 只接受已回收的对应批次，检查交互式 owner/ADMIN；锁内重读整树和占用，冲突时手动 `409`、后台跳过并计原因。每树独立事务，先清理指向树内目录的终态会话，再按叶到根删除并让外键级联，保留审计；不得调用物理删除。
-- [ ] `TimeConfig` 提供可替换的 `Clock.systemUTC()`。`app_settings` 的 `storage.policy` 默认 `(30,false,false)`；校验 `1..3650`。管理员缩短前可预览新到期数。每天 UTC 调度 `trash.expire`，遵守 `pnas.jobs.scheduler-enabled`，去重排队；`dryRun` 缺省 true，实删必须显式启用对应开关，执行及重试每树复核当时策略和批次。仅管理员交互会话可操作维护任务，记录策略和汇总（计数字段见 T7.2）；T7.2 注册前不接受 GC 实删或投递未注册任务。
-- [ ] 跑 `be TrashPurgeIntegrationTest,StoragePolicyIntegrationTest,SchemaMigrationTest,NodesApiIntegrationTest,JobQueueTest`，检查升级无自动实删、预览零删除、重试不重复计数。
-- [ ] `save 'feat(storage): 按删除批次清除并预览回收站保留策略'`
+- [x] 写 `staleTrashBatchIsRejected`：往返微秒级原值，恢复再回收后旧批次 `409`，成功 `204`。`expiryRechecksEachTree` 用注入 `Clock` 验证 `30d−1µs` 不删、`30d` 到期、策略临时延长、独立子项未到期、恢复竞争、OPEN、终态外键、混合属主、绑定媒体库根和备份保护。`assertThat(orphanRoots).isEmpty()`，实删后物理块仍在。`policyIsPreviewFirst` 断言 0/3651 拒绝、1/3650 接受、缺省预览、关闭开关阻止已入队实删。
+- [x] 跑 `be TrashPurgeIntegrationTest,StoragePolicyIntegrationTest`，确认尚无清除和试算接口。
+- [x] V13 增加回收时间及上传目标状态索引。`DELETE /nodes/{id}/permanent?trashedAt=…` 只接受已回收的对应批次，检查交互式 owner/ADMIN；锁内重读整树和占用，冲突时手动 `409`、后台跳过并计原因。每树独立事务，先清理指向树内目录的终态会话，再按叶到根删除并让外键级联，保留审计；不得调用物理删除。
+- [x] `TimeConfig` 提供可替换的 `Clock.systemUTC()`。`app_settings` 的 `storage.policy` 默认 `(30,false,false)`；校验 `1..3650`。管理员缩短前可预览新到期数。每天 UTC 调度 `trash.expire`，遵守 `pnas.jobs.scheduler-enabled`，去重排队；`dryRun` 缺省 true，实删必须显式启用对应开关，执行及重试每树复核当时策略和批次。仅管理员交互会话可操作维护任务，记录策略和汇总（计数字段见 T7.2）；T7.2 注册前不接受 GC 实删或投递未注册任务。
+- [x] 跑 `be TrashPurgeIntegrationTest,StoragePolicyIntegrationTest,SchemaMigrationTest,NodesApiIntegrationTest,JobQueueTest`，检查升级无自动实删、预览零删除、重试不重复计数。
+- [x] `save 'feat(storage): 按删除批次清除并预览回收站保留策略'`
 
 ### T7.1 保护读写、生成和出站复制的实际使用期
 
