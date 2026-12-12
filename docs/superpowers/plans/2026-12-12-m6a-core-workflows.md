@@ -8,7 +8,7 @@
 
 **Tech Stack:** Java 21、Spring Boot、JPA/JDBC、PostgreSQL 16、Flyway、JUnit/Testcontainers、Vue 3、TypeScript、Element Plus、Node 22、Vite。
 
-**Spec:** [已确认的 M6a 设计与 T1–T9 验收条件](../specs/2026-12-12-m6a-core-workflows-design.md)。T1 已完成；以下是拟实施的代码契约，不代表功能已上线。
+**Spec:** [已确认的 M6a 设计与 T1–T9 验收条件](../specs/2026-12-12-m6a-core-workflows-design.md)。T1 已完成。以下只勾选已通过任务验证和独立评审的步骤；不代表功能已上线。
 
 ## Global Constraints
 
@@ -69,11 +69,11 @@ Test=($K/auth/SessionAndUserAdminIntegrationTest.java $K/iam/GroupApiIntegration
 ```
 **Interfaces:** 复用 `UserRepository.lockStatusUpdates()`、`UserService.updateStatus(UUID,UUID,User.Status)`；新增 `UserService.update(UUID actorId, UUID userId, String displayName, User.Role role): UserDto`，供 `PATCH /users/{id}` 调用。组仍用原 `/groups` 和 `/members` 路由。
 
-- [ ] 写 `roleChangeRevokesOnlyOnChange`：`assertThat(activeCredentials).containsExactly(0,0,0)`（会话、设备、票据）；仅改显示名、重复同值均不吊销。`concurrentDemoteAndDisable` 让两名管理员互相操作，`assertThat(activeAdmins).isEqualTo(1)`。覆盖自降级、自停用、空请求、空白显示名、普通成员和设备调用管理接口。
-- [ ] 跑 `be SessionAndUserAdminIntegrationTest,GroupApiIntegrationTest`，确认 PATCH 尚不可用或旧管理员仍能提交。
-- [ ] 在 `IamController` 仅接收 `displayName`、`role`，至少一项、登录名不可改；沿用 `ADMIN/MEMBER`。在 `UserService` 的角色和启停事务共用 `iam:user-status`，锁后重读操作者与目标，检查启用管理员下限；实际升降级同事务撤销 `http_sessions`、`devices`、删除对应 `stream_tickets` 并审计。管理路由要求启用管理员且 `me.sessionId()!=null`，不扩大 Agent 权限。
-- [ ] 跑 `be SessionAndUserAdminIntegrationTest,GroupApiIntegrationTest,BearerAuthIntegrationTest,AuthFlowIntegrationTest`，确认原建组、改名、加退成员、删组及个人 ACL 保留均通过。
-- [ ] `save 'feat(iam): 支持成员编辑并串行保护管理员身份变更'`
+- [x] 写 `roleChangeRevokesOnlyOnChange`：`assertThat(activeCredentials).containsExactly(0,0,0)`（会话、设备、票据）；仅改显示名、重复同值均不吊销。`concurrentDemoteAndDisable` 让两名管理员互相操作，`assertThat(activeAdmins).isEqualTo(1)`。覆盖自降级、自停用、空请求、空白显示名、普通成员和设备调用管理接口。
+- [x] 跑 `be SessionAndUserAdminIntegrationTest,GroupApiIntegrationTest`，确认 PATCH 尚不可用或旧管理员仍能提交。
+- [x] 在 `IamController` 仅接收 `displayName`、`role`，至少一项、登录名不可改；沿用 `ADMIN/MEMBER`。在 `UserService` 的角色和启停事务共用 `iam:user-status`，锁后重读操作者与目标，检查启用管理员下限；实际升降级同事务撤销 `http_sessions`、`devices`、删除对应 `stream_tickets` 并审计。管理路由要求启用管理员且 `me.sessionId()!=null`，不扩大 Agent 权限。
+- [x] 跑 `be SessionAndUserAdminIntegrationTest,GroupApiIntegrationTest,BearerAuthIntegrationTest,AuthFlowIntegrationTest`，确认原建组、改名、加退成员、删组及个人 ACL 保留均通过。
+- [x] `save 'feat(iam): 支持成员编辑并串行保护管理员身份变更'`
 
 ### T2.2 历史属主与权限差异保护
 
@@ -85,11 +85,11 @@ Test=($K/iam/LegacyAccessIntegrationTest.java)
 ```
 **Interfaces:** 将 `AclService.hasPermission(SessionPrincipal,UUID,char): boolean` 的判定提取到同签名 `AclEvaluator.hasPermission`，供服务与差异检查共用，避免相互注入。提供 `MutationLock.acquire(): void`、`LegacyAccessGuard.check(Set<UUID> nodeIds, Set<UUID> userIds, Runnable change): void`、`containsBoundary(UUID rootId): boolean`。`nodeIds` 是受影响的规则起点，不是整库节点。
 
-- [ ] 写 `removingDenyCannotExpandLegacyTree`：构造甲→乙→乙、祖先个人 r 和组拒绝；退组、删组、改 ACL 各自 `assertThat(status).isEqualTo(409)` 且成员、规则、授权不变。补加组获写、最近层改变、回收中子树、只收窄、无关组、紧急停用和普通同属主目录。
-- [ ] 跑 `be LegacyAccessIntegrationTest`，确认退组能意外恢复读取。
-- [ ] 在 `MutationLock` 取 PostgreSQL 事务级 advisory lock `pnas:tree-write`；组成员增删、删组和 ACL 替换在读旧值前取得。用带访问集合的递归查询找父子属主不同的边界及其后代（含已回收，比较恢复后的授权）。在写入前用新旧规则主体、组成员及本次增删对象确定用户并集，记录实际 `r/w/d`，执行变更、flush 并重新查询；任一新增位即抛 `409`，建议先撤正向授权。保持原 owner/ADMIN 及角色变更、停用语义。
-- [ ] 跑 `be LegacyAccessIntegrationTest,AclDecisionTest,GroupApiIntegrationTest,SessionAndUserAdminIntegrationTest`，确认同事务回滚且不拦截无关写入。
-- [ ] `save 'fix(iam): 阻止组及 ACL 变更间接扩大历史子树权限'`
+- [x] 写 `removingDenyCannotExpandLegacyTree`：构造甲→乙→乙、祖先个人 r 和组拒绝；退组、删组、改 ACL 各自 `assertThat(status).isEqualTo(409)` 且成员、规则、授权不变。补加组获写、最近层改变、回收中子树、只收窄、无关组、紧急停用和普通同属主目录。
+- [x] 跑 `be LegacyAccessIntegrationTest`，确认退组能意外恢复读取。
+- [x] 在 `MutationLock` 取 PostgreSQL 事务级 advisory lock `pnas:tree-write`；组成员增删、删组和 ACL 替换在读旧值前取得。用带访问集合的递归查询找父子属主不同的边界及其后代（含已回收，比较恢复后的授权）。在写入前用新旧规则主体、组成员及本次增删对象确定用户并集，记录实际 `r/w/d`，执行变更、flush 并重新查询；任一新增位即抛 `409`，建议先撤正向授权。保持原 owner/ADMIN 及角色变更、停用语义。
+- [x] 跑 `be LegacyAccessIntegrationTest,AclDecisionTest,GroupApiIntegrationTest,SessionAndUserAdminIntegrationTest`，确认同事务回滚且不拦截无关写入。
+- [x] `save 'fix(iam): 阻止组及 ACL 变更间接扩大历史子树权限'`
 
 ### T3.1 私人根、共享入口和条件授权
 
