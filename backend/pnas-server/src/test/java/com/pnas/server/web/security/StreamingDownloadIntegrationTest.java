@@ -87,6 +87,8 @@ class StreamingDownloadIntegrationTest extends AbstractIntegrationTest {
                     var full = get(client, download.path(), ownerCookie, null);
                     assertThat(full.statusCode()).as(download.path()).isEqualTo(200);
                     assertThat(full.headers().firstValue("Content-Range")).isEmpty();
+                    assertThat(full.headers().allValues("X-Content-Type-Options")).containsExactly("nosniff");
+                    assertThat(full.headers().allValues("X-Frame-Options")).containsExactly("DENY");
                     assertThat(full.body()).containsExactly(download.content());
                     assertAsyncDispatchSucceeded(download.path());
 

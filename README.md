@@ -15,7 +15,7 @@
 | M4a | 备份 Agent(设备/PAT + 增量备份三模式 + 运行仪表盘 + 最小恢复/校验 + jpackage) | ✅ **已合并**(PR #3;验收 36/36) |
 | M4b | NAS 出站备份、完整性巡检、站内告警与整机恢复 | ✅ 已交付，恢复演练通过，见 [恢复手册](docs/recovery-playbook.md) |
 | M5a | 影音媒体库、刮削、直放与 HLS、视频封面与扩展图片缩略图 | ✅ `m5a-streaming` 已交付。[设计](docs/superpowers/specs/2026-12-07-m5a-streaming-design.md) · [验收脚本](scripts/acceptance-m5a.sh) |
-| M5b | 安全加固与外网访问 | 待启动 |
+| M5b | 安全加固与外网访问 | ✅ `m5b-security-hardening` 已交付。[网络与安全](docs/network-and-security.md) · [验收脚本](scripts/acceptance-m5b.sh) |
 | M6 | 试运行与文档 | 待启动 |
 
 **已实现能力**包括服务端会话 + CSRF、RBAC(仅管理员建用户)与目录级 ACL(默认拒绝/显式 DENY 全链优先)、4 MiB 分块断点续传与 sha256 内容寻址去重、版本化写入(绝不静默覆盖)、回收站恢复、EXIF/MP4 元数据入库、异步缩略图(256/512)、时间线(本地日期分组 + 月桶)、日期相册、图片查看器、直放视频(Range)、任务中心(重试/取消/重建媒体索引)、只追加审计日志与管理员审计页 `/admin/audit`(支持按动作筛选和翻页)。
@@ -26,11 +26,15 @@
 
 **M5a 影音**支持电影、剧集和照片库、从文件名刮削元数据、人工编辑和上传海报。影院页按目录 ACL 显示条目，支持标题搜索和按用户续播。兼容视频走 Range 直放，其余视频可按需转码为 720p/480p HLS。播放票据绑定用户和节点，每次使用时重新校验权限。时间线可生成视频首秒封面及 WebP、HEIC/HEIF、AVIF 的 256/512 JPEG 缩略图。
 
+**M5b 安全与外网访问**提供 PostgreSQL 持久化的账号及 IP 登录保护、个人会话管理和管理员启停账号。禁用账号即时吊销会话与设备令牌。Nginx HTTPS 入口提供 HSTS、安全响应头和 HTTP 跳转。管理员可配置带 HMAC-SHA256 签名的异步 Webhook，默认拦截私网与环回地址。时间线列表、月桶与媒体单条读取遵循相同的 ACL。
+
+[网络与安全指南](docs/network-and-security.md) · [自签证书脚本](scripts/gen-self-signed-cert.sh) · [Compose TLS 覆盖](deploy/docker-compose.tls.yml) · [M5b 验收脚本](scripts/acceptance-m5b.sh)
+
 ## 质量门禁(最近一次实测)
 
-- 后端全套件 **243/243 PASS**（2026-12-07，JDK 21、Testcontainers PostgreSQL 16、带 `libx264` 的 FFmpeg，含 6 项 ArchUnit）
-- Agent 模块 **60/60 PASS**（2026-12-07，JDK 21）
-- 前端 `npm run typecheck && npm run build` **PASS**（2026-12-07，Node.js 22.17.1）
+- 后端全套件 **305/305 PASS**（2026-12-08，JDK 21、Testcontainers PostgreSQL 16、带 `libx264` 的 FFmpeg，含 6 项 ArchUnit）
+- Agent 模块 **60/60 PASS**（2026-12-08，JDK 21）
+- 前端 `npm run typecheck && npm run build` **PASS**（2026-12-08，Node.js 22.17.1）
 - M5a 端到端验收连续两轮均为 **PASS=91 / FAIL=0**，Tomcat 访问日志中 HTTP 500 为 0。[验收脚本](scripts/acceptance-m5a.sh)
 - M4b 整机恢复演练 **PASS=22 / FAIL=0**，SC-6 实测 **RTO 11.425 秒，≤ 12 小时**。[演练报告](docs/recovery-playbook.md#本机实测报告)
 - M4a 端到端验收 **PASS=36 / FAIL=0**(`scripts/acceptance-m4.sh`,连跑两轮;设备/令牌/4 文件备份/增量/verify `checked=4`/restore `cmp`/吊销 401)
@@ -60,6 +64,7 @@ cd frontend && npm install && npm run dev
 #    M5a 服务端需可调用 ffmpeg 和 ffprobe，脚本本机需 python3 和带 libx264 的 ffmpeg
 bash scripts/acceptance-m3.sh http://localhost:8080
 bash scripts/acceptance-m5a.sh http://127.0.0.1:8080
+BASE_URL=http://127.0.0.1:8080 scripts/acceptance-m5b.sh   # 纯 HTTP 隔离实例需设 PNAS_REQUIRE_TLS=false
 bash scripts/perf-m3-timeline.sh  http://localhost:8080   # 可选:1000 条时间线首屏
 
 # 6) 备份 Agent(独立模块)
@@ -87,6 +92,7 @@ bash scripts/acceptance-m4.sh http://localhost:8080        # M4a 端到端验收
 | [M2 交付与决策](docs/m2-delivery.md) | M2 证据、裁决与遗留项 |
 | [M3 交付与决策](docs/m3-delivery.md) | M3 证据、R1–R32 裁决、已接受边界与 M4/M5 衔接 |
 | [M5a 影音设计](docs/superpowers/specs/2026-12-07-m5a-streaming-design.md) / [端到端验收](scripts/acceptance-m5a.sh) | 媒体库、续播、转码、票据和缩略图 |
+| [M5b 安全设计](docs/superpowers/specs/2026-12-07-m5b-security-hardening-design.md) / [网络与安全指南](docs/network-and-security.md) | 登录保护、凭证吊销、TLS 部署与 Webhook |
 | [M4b 设计 spec](docs/superpowers/specs/2026-12-04-m4b-outbound-backup-design.md) / [恢复手册](docs/recovery-playbook.md) | 出站备份、完整性巡检、站内告警、整机恢复 SOP 与实测报告 |
 | [M4a 设计 spec](docs/superpowers/specs/2026-10-24-m4a-backup-agent-design.md) / [实施计划](docs/superpowers/plans/2026-10-24-m4a-backup-agent.md) | M4a 备份 Agent 的设计与 14 任务拆分 |
 | [M3 设计 spec](docs/superpowers/specs/2026-09-28-m3-media-design.md) / [实施计划](docs/superpowers/plans/2026-09-28-m3-media.md) | M3 的设计与任务拆分 |
@@ -99,7 +105,7 @@ backend/    Maven 多模块:pnas-common / pnas-server(单体服务;media 模块�
 frontend/   Vue 3 + TypeScript(Vite),Element Plus;生产由 nginx 托管
 deploy/     docker-compose、Dockerfile、nginx 配置、env 示例
 docs/       需求/架构/进度/交付记录,以及 superpowers 下的 spec 与实施计划
-scripts/    acceptance-m2.sh / acceptance-m3.sh / acceptance-m4.sh / acceptance-m5a.sh / restore-drill.sh
+scripts/    acceptance-m2.sh / acceptance-m3.sh / acceptance-m4.sh / acceptance-m5a.sh / acceptance-m5b.sh / restore-drill.sh
 agent/      M4a 桌面备份 Agent(独立 Maven 模块:扫描/增量/HTTP/运行器/恢复/打包)
 ```
 

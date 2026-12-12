@@ -2,7 +2,9 @@ package com.pnas.server.auth;
 
 import com.pnas.common.error.ErrorCode;
 import com.pnas.server.audit.AuditService;
+import com.pnas.server.auth.LoginAttemptId.Scope;
 import com.pnas.server.auth.domain.ServerSession;
+import com.pnas.server.common.RequestContext;
 import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.iam.UserRepository;
 import com.pnas.server.iam.domain.User;
@@ -10,6 +12,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -17,90 +20,125 @@ import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
-/** 会话生命周期:登录(创建会话)、登出(吊销)。CSRF 强校验由 {@code CsrfGuardFilter} 统一负责。 */
+/** 登录、登出与个人会话管理。 */
 @Service
 public class AuthService {
     private static final Duration TTL = Duration.ofDays(30);
-    private static final int MAX_FAILURES = 5;
-    private static final Duration LOCK_TIME = Duration.ofMinutes(5);
+
+    public record SessionDto(UUID id, String clientIp, String userAgent, Instant createdAt,
+                             Instant lastSeenAt, Instant expiresAt, boolean current) {}
+
+    private record SessionCreation(String credentials, String rejectionReason) {}
 
     private final UserRepository users;
     private final ServerSessionRepository sessions;
     private final PasswordEncoder encoder;
     private final AuditService audit;
+    private final LoginThrottleService throttle;
+    private final TransactionTemplate transaction;
     private final SecureRandom random = new SecureRandom();
-    /** 用户名 → 连续失败计数与锁定截止(内存实现;单机 M2,M5 加固时改为持久化 + IP 维度)。 */
-    private final java.util.concurrent.ConcurrentHashMap<String, Attempt> attempts =
-        new java.util.concurrent.ConcurrentHashMap<>();
     /** 用于用户名不存在时也执行一次哈希比对,消除用户名枚举的时序差异。 */
     private final String timingGuardHash;
 
-    private record Attempt(int failures, Instant lockedUntil) {}
-
     public AuthService(UserRepository users, ServerSessionRepository sessions, PasswordEncoder encoder,
-                       AuditService audit) {
+                       AuditService audit, LoginThrottleService throttle, TransactionTemplate transaction) {
         this.users = users;
         this.sessions = sessions;
         this.encoder = encoder;
         this.audit = audit;
+        this.throttle = throttle;
+        this.transaction = transaction;
         this.timingGuardHash = encoder.encode("timing-guard-not-a-real-password");
     }
 
-    @Transactional
-    public String createSession(String username, String rawPassword) {
+    public String createSession(String username, String rawPassword, String userAgent) {
         String name = username == null ? "" : username.trim();
-        Attempt attempt = attempts.get(name);
-        User u = users.findByUsername(name).orElse(null);
-        if (attempt != null && attempt.lockedUntil() != null
-            && attempt.lockedUntil().isAfter(Instant.now())) {
-            auditLoginFailure(u, name, "ACCOUNT_LOCKED");
-            throw new BusinessException(ErrorCode.ACCOUNT_LOCKED, HttpStatus.TOO_MANY_REQUESTS,
-                "登录失败次数过多,请在 " + LOCK_TIME.toMinutes() + " 分钟后重试");
-        }
+        String ip = RequestContext.clientIp();
+        Scope locked = throttle.lockedScope(name, ip);
+        User user = users.findByUsername(name).orElse(null);
+        if (locked != null) throw lockedLogin(user, name, locked == Scope.USER ? "ACCOUNT_LOCKED" : "IP_LOCKED");
+
         boolean ok = encoder.matches(rawPassword == null ? "" : rawPassword,
-            u != null ? u.getPasswordHash() : timingGuardHash);
-        if (u == null || !ok) {
-            registerFailure(name, attempt);
-            auditLoginFailure(u, name, u == null ? "USER_NOT_FOUND" : "INVALID_PASSWORD");
+            user != null ? user.getPasswordHash() : timingGuardHash);
+        if (user == null || !ok) {
+            throttle.recordFailure(name, ip);
+            auditLoginFailure(user, name, user == null ? "USER_NOT_FOUND" : "INVALID_PASSWORD");
             throw new BusinessException(ErrorCode.INVALID_CREDENTIALS,
                 HttpStatus.UNAUTHORIZED, "用户名或密码错误");
         }
-        if (u.getStatus() != User.Status.ACTIVE) {
-            auditLoginFailure(u, name, "ACCOUNT_DISABLED");
+
+        // 签发时再锁定并读取用户状态，与管理员禁用串行。失败登录不占用外层连接。
+        SessionCreation result = transaction.execute(status -> issueSession(user.getId(), name, ip, userAgent));
+        if ("ACCOUNT_DISABLED".equals(result.rejectionReason())) {
+            auditLoginFailure(user, name, "ACCOUNT_DISABLED");
             throw new BusinessException(ErrorCode.FORBIDDEN, HttpStatus.FORBIDDEN, "账号已被禁用");
         }
-        attempts.remove(name);
+        if (result.rejectionReason() != null) throw lockedLogin(user, name, result.rejectionReason());
+        return result.credentials();
+    }
+
+    private SessionCreation issueSession(UUID userId, String username, String ip, String userAgent) {
+        User user = users.findForUpdateByIdAndStatus(userId, User.Status.ACTIVE).orElse(null);
+        if (user == null) return new SessionCreation(null, "ACCOUNT_DISABLED");
+        if (!throttle.clearUserIfUnlocked(username)) return new SessionCreation(null, "ACCOUNT_LOCKED");
+
         String token = randomToken();
         String csrf = randomToken();
-        var session = ServerSession.create(u, sha(token),
-            sha(csrf), Instant.now(), TTL);
+        var session = ServerSession.create(user, sha(token), sha(csrf), Instant.now(), TTL, ip, userAgent);
         sessions.save(session);
-        audit.record(u.getId(), "AUTH_LOGIN_SUCCESS", "SESSION", session.getId().toString(),
-            Map.of("username", u.getUsername()));
-        return token + "|" + csrf;
+        audit.record(userId, "AUTH_LOGIN_SUCCESS", "SESSION", session.getId().toString(),
+            Map.of("username", user.getUsername()));
+        return new SessionCreation(token + "|" + csrf, null);
     }
 
-    private void auditLoginFailure(User user, String name, String reason) {
-        audit.recordAlways(user == null ? null : user.getId(), "AUTH_LOGIN_FAILED", "USER", name,
-            Map.of("username", name, "reason", reason));
+    @Transactional(readOnly = true)
+    public List<SessionDto> listSessions(SessionPrincipal me) {
+        return sessions.findByUserIdAndRevokedAtIsNullAndExpiresAtAfterOrderByCreatedAtDesc(
+            me.userId(), Instant.now()).stream().map(s -> new SessionDto(s.getId(), s.getClientIp(),
+                s.getUserAgent(), s.getCreatedAt(), s.getLastSeenAt(), s.getExpiresAt(),
+                s.getId().equals(me.sessionId()))).toList();
     }
 
-    /** 连续失败计数;达到阈值则锁定一段时间(FR-AUTH-03 失败锁定 + 退避)。 */
-    private void registerFailure(String name, Attempt previous) {
-        int failures = (previous == null ? 0 : previous.failures()) + 1;
-        Instant lockedUntil = failures >= MAX_FAILURES ? Instant.now().plus(LOCK_TIME) : null;
-        attempts.put(name, new Attempt(failures >= MAX_FAILURES ? 0 : failures, lockedUntil));
+    @Transactional
+    public void revokeSession(SessionPrincipal me, UUID id) {
+        if (sessions.revokeOwned(id, me.userId(), Instant.now()) > 0) {
+            audit.record(me.userId(), "SESSION_REVOKE", "SESSION", id.toString(), Map.of());
+        } else if (!sessions.existsByIdAndUserId(id, me.userId())) {
+            throw new BusinessException(ErrorCode.NOT_FOUND, HttpStatus.NOT_FOUND, "会话不存在");
+        }
+    }
+
+    @Transactional
+    public int revokeOtherSessions(SessionPrincipal me) {
+        int revoked = sessions.revokeOthers(me.userId(), me.sessionId(), Instant.now());
+        audit.record(me.userId(), "SESSION_REVOKE_OTHERS", "SESSION", me.sessionId().toString(),
+            Map.of("revoked", revoked));
+        return revoked;
     }
 
     @Transactional
     public void logout(UUID sessionId) {
         sessions.findById(sessionId).ifPresent(s -> {
-            s.revoke(Instant.now());
-            audit.record(s.getUser().getId(), "AUTH_LOGOUT", "SESSION", sessionId.toString(), Map.of());
+            UUID userId = s.getUser().getId();
+            if (sessions.revokeOwned(sessionId, userId, Instant.now()) > 0) {
+                audit.record(userId, "AUTH_LOGOUT", "SESSION", sessionId.toString(), Map.of());
+            }
         });
+    }
+
+    private BusinessException lockedLogin(User user, String name, String reason) {
+        auditLoginFailure(user, name, reason);
+        return new BusinessException(ErrorCode.ACCOUNT_LOCKED, HttpStatus.TOO_MANY_REQUESTS,
+            "登录失败次数过多，请稍后重试");
+    }
+
+    private void auditLoginFailure(User user, String name, String reason) {
+        audit.recordAlways(user == null ? null : user.getId(), "AUTH_LOGIN_FAILED", "USER", name,
+            Map.of("username", name, "reason", reason));
     }
 
     private String randomToken() {

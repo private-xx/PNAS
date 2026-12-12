@@ -2,9 +2,11 @@ package com.pnas.server.media;
 
 import com.jayway.jsonpath.JsonPath;
 import com.pnas.server.AbstractIntegrationTest;
+import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.blobstore.Sha256;
 import com.pnas.server.files.FilesService;
 import com.pnas.server.files.UploadService;
+import com.pnas.server.iam.AclService;
 import com.pnas.server.iam.UserRepository;
 import com.pnas.server.iam.UserService;
 import com.pnas.server.job.JobService;
@@ -45,6 +47,7 @@ class MediaApiIntegrationTest extends AbstractIntegrationTest {
     @Autowired JobService jobs;
     @Autowired UserRepository users;
     @Autowired UserService userService;
+    @Autowired AclService acls;
 
     private record Auth(String cookie, String csrf) {}
 
@@ -62,7 +65,12 @@ class MediaApiIntegrationTest extends AbstractIntegrationTest {
     private String uploadAndIndex(String name, byte[] content) throws Exception {
         var admin = users.findByUsername("admin").orElseThrow();
         var home = files.ensureUserHome(admin);
-        UUID uploadId = uploads.start(admin, home.getId(), name, content.length);
+        return uploadAndIndex(home.getId(), name, content);
+    }
+
+    private String uploadAndIndex(UUID parentId, String name, byte[] content) throws Exception {
+        var admin = users.findByUsername("admin").orElseThrow();
+        UUID uploadId = uploads.start(admin, parentId, name, content.length);
         uploads.acceptChunk(admin.getId(), uploadId, 0, new ByteArrayInputStream(content),
             Sha256.hex(content));
         uploads.complete(admin.getId(), uploadId);
@@ -281,6 +289,54 @@ class MediaApiIntegrationTest extends AbstractIntegrationTest {
             .andExpect(status().isOk())
             .andReturn().getResponse().getContentAsString();
         assertThat(timeline).doesNotContain(assetId);
+    }
+
+    @Test
+    void inheritedDenyFiltersTimelineBeforePaginationAndMatchesCountsAndAssetRead() throws Exception {
+        var admin = users.findByUsername("admin").orElseThrow();
+        var owner = new SessionPrincipal(admin.getId(), admin.getUsername(), admin.getRole(), null);
+        String fixture = UUID.randomUUID().toString().substring(0, 8);
+        var reader = userService.createMember("acl-reader-" + fixture, "Reader", "secret123");
+        var shared = files.createDir(owner, null, "acl-shared-" + fixture);
+        var denied = files.createDir(owner, shared.id(), "denied");
+        var deeper = files.createDir(owner, denied.id(), "deeper");
+
+        var grant = List.of(new AclService.EntryDto("USER", reader.getId(), "r", true));
+        acls.setAcl(owner, shared.id(), grant);
+        acls.setAcl(owner, denied.id(), List.of(new AclService.EntryDto("USER", reader.getId(), "-", true)));
+        acls.setAcl(owner, deeper.id(), grant);
+
+        var adminAuth = login("admin", "admin-secret");
+        String visible = assetIdByName(adminAuth, uploadAndIndex(shared.id(), "visible-" + fixture + ".jpg",
+            TestImages.jpegWithExif(LocalDateTime.parse("2040-05-10T12:00:00"), 1, 2, 1, 32, 24)));
+        String hidden = assetIdByName(adminAuth, uploadAndIndex(deeper.id(), "hidden-" + fixture + ".jpg",
+            TestImages.jpegWithExif(LocalDateTime.parse("2040-05-20T12:00:00"), 1, 2, 1, 32, 24)));
+        String cookie = login(reader.getUsername(), "secret123").cookie();
+
+        var page = mvc.perform(get("/api/v1/media/timeline").param("limit", "1").header("Cookie", cookie))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.length()").value(1))
+            .andExpect(jsonPath("$[0].assetId").value(visible))
+            .andReturn().getResponse().getContentAsString();
+        String takenAt = JsonPath.read(page, "$[0].takenAt");
+        mvc.perform(get("/api/v1/media/timeline").param("cursor", takenAt + "|" + visible).header("Cookie", cookie))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(0));
+        mvc.perform(get("/api/v1/media/timeline/buckets").param("year", "2040").header("Cookie", cookie))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.length()").value(1))
+            .andExpect(jsonPath("$[0].period").value("2040-05"))
+            .andExpect(jsonPath("$[0].count").value(1));
+        mvc.perform(get("/api/v1/media/albums/dates").header("Cookie", cookie))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.length()").value(1))
+            .andExpect(jsonPath("$[0].year").value(2040))
+            .andExpect(jsonPath("$[0].months.length()").value(1))
+            .andExpect(jsonPath("$[0].months[0].period").value("2040-05"))
+            .andExpect(jsonPath("$[0].months[0].count").value(1));
+        mvc.perform(get("/api/v1/media/assets/{id}", visible).header("Cookie", cookie))
+            .andExpect(status().isOk());
+        mvc.perform(get("/api/v1/media/assets/{id}", hidden).header("Cookie", cookie))
+            .andExpect(status().isNotFound());
     }
 
     @Test

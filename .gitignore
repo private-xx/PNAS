@@ -28,6 +28,7 @@ dist/
 *.pem
 *.key
 secrets/
+deploy/certs/
 
 # --- 运行数据 / 日志 ---
 data/

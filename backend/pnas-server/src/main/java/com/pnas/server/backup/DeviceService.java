@@ -8,6 +8,7 @@ import com.pnas.server.backup.domain.DevicePlatform;
 import com.pnas.server.blobstore.Sha256;
 import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.iam.UserRepository;
+import com.pnas.server.iam.domain.User;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -40,8 +41,9 @@ public class DeviceService {
         if (name == null || name.isBlank()) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, HttpStatus.BAD_REQUEST, "设备名不能为空");
         }
-        var user = users.findById(me.userId()).orElseThrow(() -> new BusinessException(
-            ErrorCode.NOT_FOUND, HttpStatus.NOT_FOUND, "用户不存在"));
+        var user = users.findForUpdateByIdAndStatus(me.userId(), User.Status.ACTIVE)
+            .orElseThrow(() -> new BusinessException(
+                ErrorCode.UNAUTHORIZED, HttpStatus.UNAUTHORIZED, "用户不存在或已禁用"));
         String token = randomToken();
         Device device = devices.save(Device.create(user, name.trim(), platform,
             Sha256.hex(token.getBytes(StandardCharsets.UTF_8))));

@@ -33,13 +33,30 @@ public class ServerSession {
     @Column(name = "revoked_at")
     private Instant revokedAt;
 
+    @Column(name = "client_ip", updatable = false)
+    private String clientIp;
+
+    @Column(name = "user_agent", updatable = false)
+    private String userAgent;
+
+    @Column(name = "last_seen_at", updatable = false)
+    private Instant lastSeenAt;
+
     public static ServerSession create(User user, String tokenHash, String csrfHash,
                                        Instant now, Duration ttl) {
+        return create(user, tokenHash, csrfHash, now, ttl, null, null);
+    }
+
+    public static ServerSession create(User user, String tokenHash, String csrfHash,
+                                       Instant now, Duration ttl, String clientIp, String userAgent) {
         var s = new ServerSession();
         s.user = user;
         s.tokenHash = tokenHash;
         s.csrfHash = csrfHash;
         s.expiresAt = now.plus(ttl);
+        s.clientIp = clientIp;
+        s.userAgent = userAgent;
+        s.lastSeenAt = now;
         return s;
     }
 

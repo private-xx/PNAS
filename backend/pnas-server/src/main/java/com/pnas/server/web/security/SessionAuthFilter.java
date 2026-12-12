@@ -88,7 +88,8 @@ public class SessionAuthFilter extends OncePerRequestFilter {
         if (cookieValue != null) {
             String hash = sha256(cookieValue);
             sessions.findByTokenHash(hash).ifPresent(s -> {
-                if (s.isValid(Instant.now())) {
+                Instant now = Instant.now();
+                if (s.isValid(now)) {
                     users.findById(s.getUser().getId()).ifPresent(u -> {
                         if (u.getStatus() == User.Status.ACTIVE) {
                             var principal = new SessionPrincipal(u.getId(), u.getUsername(),
@@ -98,6 +99,10 @@ public class SessionAuthFilter extends OncePerRequestFilter {
                                 new SimpleGrantedAuthority("ROLE_" + u.getRole().name())));
                             SecurityContextHolder.getContext().setAuthentication(auth);
                             req.setAttribute(SessionPrincipal.class.getName(), principal);
+                            Instant cutoff = now.minusSeconds(60);
+                            if (s.getLastSeenAt() == null || s.getLastSeenAt().isBefore(cutoff)) {
+                                sessions.touch(s.getId(), now, cutoff);
+                            }
                         }
                     });
                 }

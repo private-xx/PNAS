@@ -27,6 +27,31 @@ class SchemaMigrationTest extends AbstractIntegrationTest {
     }
 
     @Test
+    void securityAndSettingsMigrationAddsColumnsAndPartialIndexes() {
+        assertThat(jdbc.queryForList("""
+            select column_name from information_schema.columns
+            where table_schema = 'public' and table_name = 'login_attempts'
+            """, String.class)).containsExactlyInAnyOrder(
+                "scope", "key", "failures", "lock_level", "locked_until", "updated_at");
+        assertThat(jdbc.queryForList("""
+            select column_name from information_schema.columns
+            where table_schema = 'public' and table_name = 'http_sessions'
+            """, String.class)).contains("client_ip", "user_agent", "last_seen_at");
+        assertThat(jdbc.queryForList("""
+            select column_name from information_schema.columns
+            where table_schema = 'public' and table_name = 'app_settings'
+            """, String.class)).containsExactlyInAnyOrder("key", "value", "updated_by", "updated_at");
+        assertThat(jdbc.queryForList("""
+            select indexdef from pg_indexes where schemaname = 'public'
+            and indexname in ('ix_login_attempts_locked', 'ix_http_sessions_user_active')
+            """, String.class)).hasSize(2)
+            .anySatisfy(index -> assertThat(index)
+                .contains("ix_login_attempts_locked", "(locked_until)", "WHERE (locked_until IS NOT NULL)"))
+            .anySatisfy(index -> assertThat(index)
+                .contains("ix_http_sessions_user_active", "(user_id, created_at DESC)", "WHERE (revoked_at IS NULL)"));
+    }
+
+    @Test
     void mediaAssetsTableHasExpectedColumns() {
         var columns = jdbc.queryForList(
             "select column_name from information_schema.columns where table_name = 'media_assets'",

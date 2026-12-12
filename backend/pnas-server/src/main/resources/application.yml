@@ -23,7 +23,7 @@ spring:
 
 server:
   port: 8080
-  forward-headers-strategy: framework   # 位于 nginx 之后时保留真实协议/来源
+  forward-headers-strategy: framework   # 内网接收 nginx 转发协议，审计 IP 仍取原始连接
 
 management:
   endpoints:
@@ -61,6 +61,10 @@ pnas:
   jobs:
     scheduler-enabled: ${PNAS_JOBS_SCHEDULER:true}
     interval-ms: ${PNAS_JOBS_INTERVAL_MS:5000}
+  notify:
+    webhook-allow-private-addresses: ${PNAS_NOTIFY_WEBHOOK_ALLOW_PRIVATE_ADDRESSES:false}
+    webhook-timeout-seconds: ${PNAS_NOTIFY_WEBHOOK_TIMEOUT_SECONDS:10}
+    webhook-max-retries: ${PNAS_NOTIFY_WEBHOOK_MAX_RETRIES:2}
 
 logging:
   level:

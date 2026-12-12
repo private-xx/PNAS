@@ -1,6 +1,7 @@
 package com.pnas.server.architecture;
 
 import com.pnas.server.PnasServerApplication;
+import com.pnas.server.audit.AuditService;
 import com.pnas.server.auth.SessionPrincipal;
 import com.tngtech.archunit.core.importer.ImportOption;
 import com.tngtech.archunit.junit.AnalyzeClasses;
@@ -63,7 +64,8 @@ class PackageArchitectureTest {
         .should().dependOnClassesThat(
             resideInAPackage("com.pnas.server..")
                 .and(resideOutsideOfPackages("com.pnas.server.notify..", "com.pnas.server.common.."))
-                .and(not(equivalentTo(SessionPrincipal.class))));
+                .and(not(equivalentTo(SessionPrincipal.class)))
+                .and(not(equivalentTo(AuditService.class))));
 
     @ArchTest
     static final ArchRule storage_and_common_do_not_depend_on_controllers = noClasses()

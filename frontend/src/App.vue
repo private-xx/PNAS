@@ -26,6 +26,7 @@ async function logout() {
         <router-link to="/media/albums">相册</router-link>
         <router-link to="/cinema">影音</router-link>
         <router-link to="/backup">备份</router-link>
+        <router-link to="/security">安全</router-link>
         <router-link v-if="session.isAdmin" to="/admin/jobs">任务</router-link>
         <router-link v-if="session.isAdmin" to="/admin/audit">审计</router-link>
       </nav>

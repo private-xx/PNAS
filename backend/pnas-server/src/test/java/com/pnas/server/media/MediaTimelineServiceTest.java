@@ -21,6 +21,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
 
 import java.io.ByteArrayInputStream;
 import java.time.Instant;
@@ -124,7 +125,7 @@ class MediaTimelineServiceTest extends AbstractIntegrationTest {
 
         assertThat(timeline.timeline(principal(stranger), null, 50, null)).isEmpty();
 
-        // 尚未创建 home 的成员:可读根为空,列表/相册都必须安全返回空
+        // 尚未创建 home、未加入任何组的成员默认没有可见媒体。
         var homeless = newMember();
         assertThat(timeline.timeline(principal(homeless), null, 50, null)).isEmpty();
         assertThat(timeline.albumsDates(principal(homeless))).isEmpty();
@@ -227,7 +228,7 @@ class MediaTimelineServiceTest extends AbstractIntegrationTest {
     }
 
     @Test
-    void aclGrantsExposeSharedMediaAndDenyEntriesAreIgnored() throws Exception {
+    void userAndGroupGrantsExposeSharedMediaAndDenyWinsOverRead() throws Exception {
         var owner = newMember();
         var photo = uploadPhoto(owner, "2026-06-06T08:00:00");
         var home = files.ensureUserHome(owner);
@@ -243,7 +244,7 @@ class MediaTimelineServiceTest extends AbstractIntegrationTest {
         acls.setAcl(principal(owner), home.getId(), List.of(
             new AclService.EntryDto("USER", direct.getId(), "r", true),
             new AclService.EntryDto("GROUP", group.id(), "r", true),
-            // 含 r 但同时含显式拒绝 -,不得成为可见性根
+            // 同一个条目含 r 和 - 时，拒绝优先。
             new AclService.EntryDto("USER", denied.getId(), "r-", true)));
 
         assertThat(timeline.timeline(principal(direct), null, 50, null))
@@ -256,6 +257,129 @@ class MediaTimelineServiceTest extends AbstractIntegrationTest {
             .isEqualTo(photo.assetId());
         assertThat(timeline.requireReadable(principal(grouped), photo.assetId()).getId())
             .isEqualTo(photo.assetId());
+    }
+
+    @Test
+    void inheritedDenyOverridesBothAncestorAndDeeperReadGrants() throws Exception {
+        var owner = newMember();
+        var actor = principal(owner);
+        var reader = principal(newMember());
+        var shared = files.createDir(actor, null, "shared");
+        var blocked = files.createDir(actor, shared.id(), "blocked");
+        var deeper = files.createDir(actor, blocked.id(), "deeper");
+        var hidden = uploadPhoto(owner, deeper.id(), "2026-04-01T08:00:00");
+
+        setUserAcl(actor, shared.id(), reader, "r", true);
+        setUserAcl(actor, blocked.id(), reader, "-", true);
+        setUserAcl(actor, deeper.id(), reader, "r", true);
+
+        assertHidden(reader, hidden);
+        assertThat(timeline.timeline(actor, null, 1, null)).extracting(TimelineItem::assetId)
+            .containsExactly(hidden.assetId());
+    }
+
+    @Test
+    void nonInheritedReadGrantAppliesOnlyToTheTargetNode() throws Exception {
+        var owner = newMember();
+        var reader = principal(newMember());
+        var folder = files.createDir(principal(owner), null, "shared");
+        var hidden = uploadPhoto(owner, folder.id(), "2026-05-01T08:00:00");
+        var visible = uploadPhoto(owner, "2026-06-01T08:00:00");
+
+        setUserAcl(principal(owner), folder.id(), reader, "r", false);
+        assertThat(acls.hasPermission(reader, folder.id(), 'r')).isTrue();
+        assertHidden(reader, hidden);
+
+        setUserAcl(principal(owner), visible.nodeId(), reader, "r", false);
+        assertOnlyVisible(reader, visible, "2026-06");
+    }
+
+    @Test
+    void nearestInheritedWriteOnlyGrantReplacesAncestorRead() throws Exception {
+        var owner = newMember();
+        var reader = principal(newMember());
+        var shared = files.createDir(principal(owner), null, "shared");
+        var writeOnly = files.createDir(principal(owner), shared.id(), "write-only");
+        var hidden = uploadPhoto(owner, writeOnly.id(), "2026-07-01T08:00:00");
+
+        setUserAcl(principal(owner), shared.id(), reader, "rw", true);
+        setUserAcl(principal(owner), writeOnly.id(), reader, "w", true);
+        assertThat(acls.hasPermission(reader, writeOnly.id(), 'r')).isFalse();
+        assertHidden(reader, hidden);
+    }
+
+    @Test
+    void nonInheritedDenyRejectsTheTargetButKeepsReadInheritanceForChildren() throws Exception {
+        var owner = newMember();
+        var reader = principal(newMember());
+        var shared = files.createDir(principal(owner), null, "shared");
+        var denied = files.createDir(principal(owner), shared.id(), "denied-self");
+        var visible = uploadPhoto(owner, denied.id(), "2026-08-01T08:00:00");
+        var hidden = uploadPhoto(owner, denied.id(), "2026-08-02T08:00:00");
+
+        setUserAcl(principal(owner), shared.id(), reader, "r", true);
+        setUserAcl(principal(owner), denied.id(), reader, "-", false);
+        setUserAcl(principal(owner), hidden.nodeId(), reader, "-", false);
+
+        assertThat(acls.hasPermission(reader, denied.id(), 'r')).isFalse();
+        assertOnlyVisible(reader, visible, "2026-08");
+        assertUnreadable(reader, hidden);
+    }
+
+    @Test
+    void userDenyOverridesGroupReadAtTheSameLevel() throws Exception {
+        var owner = newMember();
+        var reader = principal(newMember());
+        var shared = files.createDir(principal(owner), null, "shared");
+        var hidden = uploadPhoto(owner, shared.id(), "2026-09-01T08:00:00");
+        var group = groupService.create("tl-grp-" + UUID.randomUUID().toString().substring(0, 8));
+        groupService.addMember(group.id(), reader.userId());
+
+        acls.setAcl(principal(owner), shared.id(), List.of(
+            new AclService.EntryDto("GROUP", group.id(), "r", true),
+            new AclService.EntryDto("USER", reader.userId(), "-", true)));
+
+        assertHidden(reader, hidden);
+    }
+
+    @Test
+    void ownershipAppliesToOwnMediaEvenUnderAnotherUsersDeniedFolder() throws Exception {
+        var owner = newMember();
+        var contributor = newMember();
+        var reader = principal(contributor);
+        var shared = files.createDir(principal(owner), null, "shared");
+        setUserAcl(principal(owner), shared.id(), reader, "w", true);
+        var visible = uploadPhoto(contributor, shared.id(), "2026-10-01T08:00:00");
+        setUserAcl(principal(owner), files.ensureUserHome(owner).getId(), reader, "-", true);
+
+        assertOnlyVisible(reader, visible, "2026-10");
+    }
+
+    private void setUserAcl(SessionPrincipal owner, UUID nodeId, SessionPrincipal reader,
+                            String perms, boolean inherit) {
+        acls.setAcl(owner, nodeId, List.of(new AclService.EntryDto("USER", reader.userId(), perms, inherit)));
+    }
+
+    private void assertOnlyVisible(SessionPrincipal reader, Photo photo, String period) {
+        var counts = List.of(new PeriodCount(period, 1));
+        assertThat(timeline.timeline(reader, null, 50, null)).extracting(TimelineItem::assetId)
+            .containsExactly(photo.assetId());
+        assertThat(timeline.buckets(reader, 2026, MediaKind.IMAGE)).isEqualTo(counts);
+        assertThat(timeline.albumsDates(reader)).containsExactly(new YearMonths(2026, counts));
+        assertThat(timeline.requireReadable(reader, photo.assetId()).getId()).isEqualTo(photo.assetId());
+    }
+
+    private void assertHidden(SessionPrincipal reader, Photo photo) {
+        assertThat(timeline.timeline(reader, null, 50, null)).isEmpty();
+        assertThat(timeline.buckets(reader, 2026, MediaKind.IMAGE)).isEmpty();
+        assertThat(timeline.albumsDates(reader)).isEmpty();
+        assertUnreadable(reader, photo);
+    }
+
+    private void assertUnreadable(SessionPrincipal reader, Photo photo) {
+        assertThatThrownBy(() -> timeline.requireReadable(reader, photo.assetId()))
+            .isInstanceOfSatisfying(BusinessException.class,
+                e -> assertThat(e.status()).isEqualTo(HttpStatus.NOT_FOUND));
     }
 
     @Test
@@ -277,15 +401,14 @@ class MediaTimelineServiceTest extends AbstractIntegrationTest {
         assertThat(timeline.buckets(principal(grantee), 2026, MediaKind.IMAGE))
             .containsExactly(new PeriodCount("2026-11", 1));
 
-        // 只删父目录(shared 自身 trashed_at 仍为 null):授权根必须沿父链剪掉
+        // 只回收父目录，独立授权的 shared 子树也必须从读取范围剪掉。
         files.trash(principal(owner), parent.id());
 
-        assertThat(timeline.timeline(principal(grantee), null, 50, null)).isEmpty();
-        assertThat(timeline.buckets(principal(grantee), 2026, MediaKind.IMAGE)).isEmpty();
-        assertThat(timeline.albumsDates(principal(grantee))).isEmpty();
-        assertThatThrownBy(() -> timeline.requireReadable(principal(grantee), photo.assetId()))
-            .isInstanceOf(BusinessException.class)
-            .hasMessageContaining("不存在");
+        assertHidden(principal(grantee), photo);
+        var admin = principal(users.findByUsername("admin").orElseThrow());
+        assertThat(timeline.timeline(admin, null, 200, null)).extracting(TimelineItem::assetId)
+            .doesNotContain(photo.assetId());
+        assertUnreadable(admin, photo);
 
         files.restore(principal(owner), parent.id());
         assertThat(timeline.timeline(principal(grantee), null, 50, null))
