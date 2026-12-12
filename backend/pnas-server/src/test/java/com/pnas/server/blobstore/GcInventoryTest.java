@@ -1,6 +1,8 @@
 package com.pnas.server.blobstore;
 
+import com.pnas.server.GcTestSupport;
 import com.pnas.server.common.PnasProperties;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -11,6 +13,7 @@ import java.nio.file.Path;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
 class GcInventoryTest {
     @TempDir Path temp;
@@ -18,6 +21,7 @@ class GcInventoryTest {
     DerivedStore derived;
     BlobStore blobs;
     GcInventory inventory;
+    JdbcTemplate jdbc = mock(JdbcTemplate.class);
     String sha = "a".repeat(64);
 
     @BeforeEach
@@ -26,7 +30,8 @@ class GcInventoryTest {
         var props = new PnasProperties(root, null, null, null, null);
         blobs = new FileBlobStore(root);
         derived = new DerivedStore(props);
-        inventory = new GcInventory(props, blobs, derived);
+        when(jdbc.queryForList(anyString())).thenReturn(List.of(GcTestSupport.marker(root)));
+        inventory = new GcInventory(props, blobs, derived, jdbc);
     }
 
     private void write(Path path, String content) throws IOException {
@@ -87,7 +92,7 @@ class GcInventoryTest {
         try (var scan = inventory.scan()) { observed = scan.findFirst().orElseThrow(); }
         Path pool = Files.move(path.getParent(), temp.resolve("snapshot"));
         Files.createSymbolicLink(path.getParent(), pool);
-        assertThat(inventory.delete(observed)).isFalse();
+        assertThat(inventory.delete(observed, () -> {})).isFalse();
         assertThat(pool.resolve(sha)).hasContent("快照");
     }
 
@@ -98,8 +103,69 @@ class GcInventoryTest {
         try (var scan = inventory.scan()) { observed = scan.findFirst().orElseThrow(); }
         Path pool = Files.move(root, temp.resolve("unmounted"));
         Files.createSymbolicLink(root, pool);
-        assertThatThrownBy(() -> inventory.delete(observed)).isInstanceOf(IOException.class);
+        assertThatThrownBy(() -> inventory.delete(observed, () -> {})).isInstanceOf(IOException.class);
         assertThat(pool.resolve("blobs/aa/" + sha)).hasContent("原卷");
+    }
+
+    @Test
+    void switchingShardAtFinalLeaseCheckCannotRedirectUnlink() throws Exception {
+        Path blob = blobs.blobPath(sha);
+        write(blob, "原卷");
+        Path pool = temp.resolve("pool");
+        write(pool.resolve(sha), "独立快照");
+        var observed = inventory.current(new GcInventory.ObjectKey("BLOB", sha, ""));
+        Path detached = temp.resolve("detached");
+        assertThatThrownBy(() -> inventory.delete(observed, () -> {
+            try {
+                Files.move(blob.getParent(), detached);
+                Files.createSymbolicLink(blob.getParent(), pool);
+            } catch (IOException e) { throw new AssertionError(e); }
+        })).isInstanceOf(IOException.class);
+        assertThat(pool.resolve(sha)).hasContent("独立快照");
+        assertThat(detached.resolve(sha)).hasContent("原卷");
+    }
+
+    @Test
+    void relinkingHigherAncestorToSameDirectoryAtLeaseCheckMustNotDeleteThroughAlias() throws Exception {
+        Path blob = blobs.blobPath(sha);
+        write(blob, "已移走");
+        var observed = inventory.current(new GcInventory.ObjectKey("BLOB", sha, ""));
+        Path detached = temp.resolve("detached");
+        assertThatThrownBy(() -> inventory.delete(observed, () -> {
+            try {
+                Files.move(root, detached);
+                Files.createSymbolicLink(root, detached);
+            } catch (IOException e) { throw new AssertionError(e); }
+        })).isInstanceOf(IOException.class);
+        assertThat(detached.resolve(root.relativize(blob))).hasContent("已移走");
+    }
+
+    @Test
+    void sameSizeWriteDuringFinalLeaseCheckCannotUseOldIdentity() throws Exception {
+        Path blob = blobs.blobPath(sha);
+        write(blob, "原卷");
+        var observed = inventory.current(new GcInventory.ObjectKey("BLOB", sha, ""));
+        assertThatThrownBy(() -> inventory.delete(observed, () -> {
+            try {
+                Files.writeString(blob, "替换");
+                Files.setLastModifiedTime(blob, java.nio.file.attribute.FileTime.fromMillis(123456789));
+            } catch (IOException e) { throw new AssertionError(e); }
+        })).isInstanceOf(IOException.class);
+        assertThat(blob).hasContent("替换");
+    }
+
+    @Test
+    void linkBeforeParentCannotRedirectInventoryToLexicallyNormalizedTree() throws Exception {
+        Path target = Files.createDirectories(temp.resolve("other/subdir"));
+        Path ambiguous = Files.createSymbolicLink(root.resolve("link"), target).resolve("..");
+        var props = new PnasProperties(ambiguous, null, null, null, null);
+        var store = new FileBlobStore(ambiguous);
+        var previews = new DerivedStore(props);
+        write(blobs.blobPath(sha), "不是写入根");
+        assertThat(store.blobPath(sha).getParent().getParent().toRealPath()).isNotEqualTo(root.resolve("blobs"));
+        assertThatThrownBy(() -> {
+            try (var scan = new GcInventory(props, store, previews, jdbc).scan()) { scan.toList(); }
+        }).isInstanceOf(IOException.class);
     }
 
     @Test

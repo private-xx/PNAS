@@ -52,8 +52,8 @@ public class PgDumpDatabaseDumper implements DatabaseDumper {
     }
 
     @Override
-    public DumpResult dump(String snapshotId, Path outputGzipFile) throws IOException {
-        Process process = start(snapshotId);
+    public DumpResult dump(String snapshotId, String sourceSchema, Path outputGzipFile) throws IOException {
+        Process process = start(snapshotId, sourceSchema);
         // 看门狗与调用线程争抢结束标记，覆盖管道读取及进程退出等待。
         var finished = new AtomicBoolean();
         var watchdog = Thread.ofPlatform().daemon().name("pg-dump-watchdog").start(() -> {
@@ -133,7 +133,7 @@ public class PgDumpDatabaseDumper implements DatabaseDumper {
         process.destroyForcibly();
     }
 
-    private Process start(String snapshotId) throws IOException {
+    private Process start(String snapshotId, String sourceSchema) throws IOException {
         var database = DatabaseAddress.parse(url);
         if (command.isEmpty()) throw new DumpFailure("pg_dump 命令未配置");
         var arguments = new ArrayList<>(command);
@@ -143,7 +143,10 @@ public class PgDumpDatabaseDumper implements DatabaseDumper {
             && arguments.get(1).equals("exec")) {
             arguments.addAll(2, List.of("--env", "PGPASSWORD"));
         }
-        arguments.addAll(List.of("--format=plain", "--no-owner", "--no-acl", "--snapshot=" + snapshotId));
+        // 保留表定义但不能恢复源卷授权。按标识符引用实际 schema，不能用通配符排除其它同名表。
+        String schema = "\"" + sourceSchema.replace("\"", "\"\"") + "\"";
+        arguments.addAll(List.of("--format=plain", "--no-owner", "--no-acl",
+            "--exclude-table-data=" + schema + ".gc_source", "--snapshot=" + snapshotId));
         if (!hasOption("-h", "--host")) arguments.addAll(List.of("-h", database.host()));
         if (!hasOption("-p", "--port")) arguments.addAll(List.of("-p", Integer.toString(database.port())));
         arguments.addAll(List.of("-U", username, "-d", database.name()));

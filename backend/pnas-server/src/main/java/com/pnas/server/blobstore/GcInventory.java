@@ -2,6 +2,7 @@ package com.pnas.server.blobstore;
 
 import com.pnas.server.common.PnasProperties;
 import com.pnas.server.stream.HlsFiles;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
@@ -10,11 +11,12 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
 import java.util.Objects;
 import java.util.TreeMap;
+import java.util.UUID;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
@@ -26,7 +28,8 @@ public class GcInventory {
     public record ObjectKey(String kind, String sha, String variant) {}
     public record PhysicalObject(ObjectKey key, Path path, String identity, long bytes) {}
     private record Area(String kind, Path base, Pattern file, boolean required) {}
-    private record Snapshot(PhysicalObject object, List<Path> children) {}
+    private record Snapshot(PhysicalObject object, NavigableMap<Path, Map<String, Object>> entries,
+                            Map<String, Object> parent) {}
     private static final Pattern SHARD = Pattern.compile("[0-9a-f]{2}");
     private static final String SHA = "([0-9a-f]{64})";
     private final Path root;
@@ -34,27 +37,39 @@ public class GcInventory {
     private final DerivedStore derived;
     private final List<Area> areas;
     private final Object device;
-    private final Object rootKey;
-    private final Map<Path, Object> anchors = new TreeMap<>();
+    private final JdbcTemplate jdbc;
 
-    public GcInventory(PnasProperties props, BlobStore blobs, DerivedStore derived) throws IOException {
+    public GcInventory(PnasProperties props, BlobStore blobs, DerivedStore derived, JdbcTemplate jdbc) throws IOException {
         root = absolute(props.dataDir());
         this.blobs = blobs;
         this.derived = derived;
-        var initial = attributes(root);
-        device = initial.get("dev");
-        rootKey = initial.get("fileKey");
-        for (String base : List.of("blobs", "derived", "derived/thumbs")) {
-            Path directory = root.resolve(base);
-            anchors.put(directory, attributes(directory).get("fileKey"));
-        }
+        this.jdbc = jdbc;
+        verifyRoot();
+        device = attributes(root).get("dev");
         areas = List.of(new Area("BLOB", root.resolve("blobs"), Pattern.compile(SHA), true),
             new Area("THUMB", root.resolve("derived/thumbs"), Pattern.compile(SHA + "-(256|512)\\.jpg"), true),
             new Area("POSTER", root.resolve("derived/posters"), Pattern.compile(SHA + "\\.jpg"), false),
             new Area("HLS", root.resolve("derived/transcode"), Pattern.compile(SHA), false));
     }
 
-    private static Path absolute(Path p) { return p.toAbsolutePath().normalize(); }
+    private static Path absolute(Path p) throws IOException {
+        // 不能先折叠 link/..：写入端保留原始路径，内核会先解析 link。
+        Path raw = p.toAbsolutePath();
+        for (Path part : raw) {
+            if (part.toString().equals("..")) throw new IOException("源路径含上级目录");
+        }
+        return raw.normalize(); // 只余无歧义的 .（含默认配置 ./data）
+    }
+
+    private void verifyRoot() throws IOException {
+        if (root.getParent() == null) throw new IOException("源数据根无效");
+        Path path = root.getRoot();
+        for (Path part : root) {
+            path = path.resolve(part);
+            if (!Boolean.TRUE.equals(attributes(path).get("isDirectory"))) throw new IOException("源路径不是独立目录");
+        }
+        if (!root.equals(root.toRealPath())) throw new IOException("源路径不规范");
+    }
 
     private static Map<String, Object> attributes(Path p) throws IOException {
         return Files.readAttributes(p, "unix:*", NOFOLLOW_LINKS);
@@ -68,17 +83,22 @@ public class GcInventory {
         return attr;
     }
 
+    Path sourceRoot() { return root; }
+
     void verifySource() throws IOException {
-        if (root.getParent() == null || !rootKey.equals(checked(root).get("fileKey")) || !root.equals(root.toRealPath())) {
-            throw new IOException("源数据根已变化");
-        }
-        requireDirectory(root.resolve("derived"));
-        for (Area area : areas) {
-            try {
-                requireDirectory(area.base());
-            } catch (NoSuchFileException missing) {
-                if (area.required()) throw missing;
-            }
+        verifyRoot();
+        var rows = jdbc.queryForList("""
+            select source_id,device,root_inode,marker_inode,blobs_inode,derived_inode,thumbs_inode
+            from gc_source where singleton
+            """);
+        if (rows.size() != 1) throw new IOException("源卷未绑定");
+        var binding = rows.getFirst();
+        if (device == null || !device.equals(binding.get("device"))) throw new IOException("源设备已变化");
+        requireDirectory(root, binding.get("root_inode"));
+        Path marker = root.resolve(".pnas-source-" + (UUID) binding.get("source_id"));
+        var attr = checked(marker);
+        if (!regular(attr) || !attr.get("size").equals(0L) || !attr.get("ino").equals(binding.get("marker_inode"))) {
+            throw new IOException("源卷标识异常");
         }
         // Linux 同一设备上的绑定挂载不改变 dev；源根下面不允许再挂载其它树。
         if (System.getProperty("os.name").equals("Linux")) {
@@ -90,12 +110,22 @@ public class GcInventory {
                 }
             }
         }
+        requireDirectory(root.resolve("blobs"), binding.get("blobs_inode"));
+        requireDirectory(root.resolve("derived"), binding.get("derived_inode"));
+        requireDirectory(root.resolve("derived/thumbs"), binding.get("thumbs_inode"));
+        for (Area area : areas) {
+            if (area.required()) continue;
+            try {
+                requireDirectory(area.base(), null);
+            } catch (NoSuchFileException missing) {
+                // 海报、转码目录按需创建。
+            }
+        }
     }
 
-    private void requireDirectory(Path path) throws IOException {
+    private void requireDirectory(Path path, Object inode) throws IOException {
         var attr = checked(path);
-        if (!Boolean.TRUE.equals(attr.get("isDirectory"))
-                || (anchors.containsKey(path) && !attr.get("fileKey").equals(anchors.get(path)))) {
+        if (!Boolean.TRUE.equals(attr.get("isDirectory")) || (inode != null && !inode.equals(attr.get("ino")))) {
             throw new IOException("存储目录异常");
         }
     }
@@ -126,24 +156,26 @@ public class GcInventory {
         var match = area.file().matcher(file.getFileName().toString());
         if (!match.matches()) return null;
         var key = new ObjectKey(area.kind(), match.group(1), match.groupCount() == 2 ? match.group(2) : "");
-        if (!file.equals(path(key))) return null;
         try {
+            if (!file.equals(path(key))) return null;
             return current(key);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
     }
 
-    private Path path(ObjectKey key) {
+    private Path path(ObjectKey key) throws IOException {
         String sha = key.sha();
         if (!sha.matches(SHA)) throw new IllegalArgumentException("非法对象哈希");
-        return absolute(switch (key.kind()) {
+        var file = absolute(switch (key.kind()) {
             case "BLOB" -> blobs.blobPath(sha);
             case "THUMB" -> derived.thumbPath(sha, Integer.parseInt(key.variant()));
             case "POSTER" -> derived.posterPath(sha);
             case "HLS" -> derived.transcodeDir(sha);
             default -> throw new IllegalArgumentException("未知存储类型");
         });
+        if (!file.startsWith(root)) throw new IOException("对象不属于源卷");
+        return file;
     }
 
     PhysicalObject current(ObjectKey key) throws IOException {
@@ -155,11 +187,13 @@ public class GcInventory {
         Path file = path(key);
         try {
             Path parent = root;
+            var directory = checked(root);
             for (Path part : root.relativize(file.getParent())) {
                 parent = parent.resolve(part);
-                if (!Boolean.TRUE.equals(checked(parent).get("isDirectory"))) return null;
+                directory = checked(parent);
+                if (!Boolean.TRUE.equals(directory.get("isDirectory"))) return null;
             }
-            Map<Path, Map<String, Object>> entries = new TreeMap<>();
+            var entries = new TreeMap<Path, Map<String, Object>>();
             var attr = checked(file);
             if (key.kind().equals("HLS")) {
                 if (!Boolean.TRUE.equals(attr.get("isDirectory")) || !bundle(file, entries)) return null;
@@ -176,7 +210,7 @@ public class GcInventory {
             }
             String identity = Sha256.hex(signature.toString().getBytes(StandardCharsets.UTF_8));
             return new Snapshot(new PhysicalObject(key, file, identity, bytes),
-                entries.keySet().stream().sorted(Comparator.reverseOrder()).toList());
+                entries.descendingMap(), directory);
         } catch (NoSuchFileException missing) {
             return null;
         }
@@ -209,11 +243,15 @@ public class GcInventory {
     }
 
     /** 发布锁和维护排他锁仍在。仅删除刚复验过的确切集合，不能递归清空目录。 */
-    boolean delete(PhysicalObject expected) throws IOException {
+    boolean delete(PhysicalObject expected, Runnable verifyLeases) throws IOException {
         verifySource();
         Snapshot latest = inspect(expected.key());
         if (latest == null || !expected.equals(latest.object())) return false;
-        for (Path entry : latest.children()) Files.delete(entry);
+        for (var entry : latest.entries().entrySet()) {
+            Path path = entry.getKey();
+            var parent = path.equals(expected.path()) ? latest.parent() : latest.entries().get(path.getParent());
+            GcUnlink.remove(path, entry.getValue(), parent, verifyLeases);
+        }
         return true;
     }
 }

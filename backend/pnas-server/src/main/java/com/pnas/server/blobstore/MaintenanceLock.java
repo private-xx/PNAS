@@ -39,7 +39,7 @@ public class MaintenanceLock {
     public interface Lease extends AutoCloseable {
         @Override void close();
 
-        default void verifyExclusive() {
+        default int verifyExclusive() {
             throw new IllegalStateException("未持有源数据排他保护");
         }
     }
@@ -72,17 +72,18 @@ public class MaintenanceLock {
     }
 
     /** 不重新申请锁：排他等待者可能正排在旧租约后面。只在原会话上验证持锁事实。 */
-    private static void verifySession(Connection session, String mode) {
+    private static int verifySession(Connection session, String mode) {
         try (var statement = session.createStatement()) {
             statement.setQueryTimeout(3);
             try (var rows = statement.executeQuery("""
-                select exists(select 1 from pg_locks where pid=pg_backend_pid() and locktype='advisory'
+                select pg_backend_pid() where exists(select 1 from pg_locks where pid=pg_backend_pid() and locktype='advisory'
                     and granted and mode='%s' and objsubid=1
                     and (classid::bigint << 32 | objid::bigint) = %s)
                 """.formatted(mode, KEY))) {
-                if (!rows.next() || !rows.getBoolean(1)) {
+                if (!rows.next()) {
                     throw new DataAccessResourceFailureException("源数据维护锁已丢失");
                 }
+                return rows.getInt(1);
             }
         } catch (SQLException e) {
             throw new DataAccessResourceFailureException("无法验证源数据维护锁", e);
@@ -139,7 +140,7 @@ public class MaintenanceLock {
             }
             return Optional.of(new Lease() {
                 private final Lease releaseOnce = once(() -> release(connection, false));
-                @Override public void verifyExclusive() { verifySession(connection, "ExclusiveLock"); }
+                @Override public int verifyExclusive() { return verifySession(connection, "ExclusiveLock"); }
                 @Override public void close() { releaseOnce.close(); }
             });
         });

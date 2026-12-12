@@ -1,5 +1,6 @@
 package com.pnas.server.job.domain;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import jakarta.persistence.*;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
@@ -58,6 +59,10 @@ public class Job {
     private Instant finishedAt;
 
     private String error;
+
+    /** 本次领取使用的独立后端，不能由重试或其它进程继承。 */
+    @Transient @JsonIgnore
+    private int maintenancePid;
 
     @JdbcTypeCode(SqlTypes.JSON)
     private Map<String, Object> result;

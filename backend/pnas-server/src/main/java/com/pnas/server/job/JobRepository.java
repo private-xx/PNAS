@@ -36,13 +36,17 @@ public interface JobRepository extends JpaRepository<Job, UUID> {
     int recoverInterruptedMaintenance();
 
     @Query(value = """
-        select exists(select 1 from jobs j join pg_locks l on
-            (l.classid::bigint << 32 | l.objid::bigint)=hashtextextended('pnas:maintenance-job:' || j.id, 0)
-            where j.id=:id and j.state='RUNNING' and j.attempt=:attempt and l.locktype='advisory'
-              and l.database=(select oid from pg_database where datname=current_database())
-              and l.granted and l.objsubid=1 and l.mode='ExclusiveLock')
+        with held as (
+            select pid, (classid::bigint << 32 | objid::bigint) as key from pg_locks
+            where locktype='advisory' and database=(select oid from pg_database where datname=current_database())
+              and granted and objsubid=1 and mode='ExclusiveLock' and pid in (:jobPid, :sourcePid)
+        )
+        select exists(select 1 from jobs j where j.id=:id and j.state='RUNNING' and j.attempt=:attempt
+            and exists(select 1 from held where pid=:jobPid and key=hashtextextended('pnas:maintenance-job:' || j.id, 0))
+            and exists(select 1 from held where pid=:jobPid and key=hashtextextended('pnas:gc-scan', 0))
+            and exists(select 1 from held where pid=:sourcePid and key=hashtextextended('pnas:source-maintenance', 0)))
         """, nativeQuery = true)
-    boolean holdsMaintenanceJob(UUID id, int attempt);
+    boolean holdsMaintenanceJob(UUID id, int attempt, int jobPid, int sourcePid);
 
     @Modifying
     @Transactional

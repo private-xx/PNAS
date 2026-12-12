@@ -1,6 +1,8 @@
 package com.pnas.server.blobstore;
 
 import com.pnas.server.GcTestSupport;
+import com.pnas.server.audit.AuditService;
+import com.pnas.server.common.PnasProperties;
 import com.pnas.server.auth.SessionPrincipal;
 import com.pnas.server.backup.scrub.ScrubService;
 import com.pnas.server.common.MutationLock;
@@ -20,24 +22,29 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Timestamp;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static java.time.temporal.ChronoUnit.*;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.when;
 
 @SpringBootTest(properties = {"spring.flyway.default-schema=gc_tests", "spring.datasource.hikari.schema=gc_tests"})
@@ -46,6 +53,7 @@ class StorageGcIntegrationTest extends GcTestSupport {
     @Autowired JdbcTemplate jdbc;
     @Autowired TransactionTemplate tx;
     @Autowired MutationLock tree;
+    @SpyBean AuditService audit;
     @SpyBean MaintenanceLock maintenance;
     @SpyBean GcCandidates evidence;
     @SpyBean GcInventory inventory;
@@ -367,17 +375,150 @@ class StorageGcIntegrationTest extends GcTestSupport {
     }
 
     @Test
+    void restartCannotAdoptReplacementSourceEvenWithACompleteLayout() throws Exception {
+        Path root = temp.toRealPath();
+        Path source = root.resolve("restart");
+        var props = new PnasProperties(source, null, null, null, null);
+        var before = new GcInventory(props, new FileBlobStore(source), new DerivedStore(props), jdbc);
+        jdbc.update("delete from app_settings where key='storage.policy'");
+        jdbc.update("delete from gc_source");
+        try {
+            assertThatThrownBy(before::verifySource).isInstanceOf(IOException.class);
+            bindTestSource(source);
+            before.verifySource();
+            Path former = Files.move(source, root.resolve("detached"));
+            var after = new GcInventory(props, new FileBlobStore(source), new DerivedStore(props), jdbc);
+            var marker = ".pnas-source-" + jdbc.queryForObject("select source_id from gc_source", UUID.class);
+            Files.copy(former.resolve(marker), source.resolve(marker));
+            assertThatThrownBy(() -> after.scan().toList()).isInstanceOf(IOException.class);
+            jdbc.update("update gc_source set device=device+1");
+            assertThatThrownBy(after::verifySource).isInstanceOf(IOException.class).hasMessageContaining("设备");
+        } finally {
+            jdbc.update("delete from gc_source");
+            bindTestSource(root);
+        }
+    }
+
+    @Test
+    void missingMarkerAndRestoredBindingCannotInheritTheGracePeriod() throws Exception {
+        Path file = orphan();
+        gc(true);
+        when(clock.instant()).thenReturn(START.plus(24, HOURS));
+        Path marker = temp.resolve(".pnas-source-" + jdbc.queryForObject("select source_id from gc_source", UUID.class));
+        assertThatThrownBy(() -> jdbc.update("delete from gc_source"))
+            .isInstanceOf(org.springframework.dao.DataAccessException.class).hasMessageContaining("关闭两项实删");
+        Path moved = Files.move(marker, temp.resolve(UUID.randomUUID().toString()));
+        try {
+            UUID id = jobs.enqueue("storage.gc", Map.of("dryRun", false));
+            jobs.forceRun(id);
+            assertThat(jobs.get(id).orElseThrow().getState()).isEqualTo("FAILED");
+            assertThat(file).hasBinaryContent(data);
+        } finally {
+            Files.move(moved, marker);
+        }
+        gc(true);
+        when(clock.instant()).thenReturn(START.plus(48, HOURS));
+        jdbc.update("delete from app_settings where key='storage.policy'");
+        jdbc.update("delete from gc_source");
+        bindTestSource(temp.toRealPath());
+        gc(true);
+        enableGc();
+        when(clock.instant()).thenReturn(START.plus(72, HOURS).minus(1, MICROS));
+        gc(false);
+        assertThat(file).hasBinaryContent(data);
+        when(clock.instant()).thenReturn(START.plus(72, HOURS));
+        gc(false);
+        assertThat(file).doesNotExist();
+    }
+
+    @Test
+    void committedExpirySurvivesLaterScanFailureAndRetry() throws Exception {
+        UUID upload = receive(me.userId(), home, data);
+        when(clock.instant()).thenReturn(START.plus(30, DAYS));
+        doThrow(new IOException("模拟扫描中断")).doCallRealMethod().when(inventory).scan();
+        UUID id = jobs.enqueue("storage.gc", Map.of("dryRun", false));
+        jobs.forceRun(id);
+        assertThat(state(upload)).isEqualTo("CANCELLED");
+        var failed = jobs.get(id).orElseThrow();
+        assertThat(failed.getState()).isEqualTo("FAILED");
+        int committed = (int) failed.getResult().get("cancelledUploads");
+        assertThat(committed).isPositive();
+        jobs.forceRun(id);
+        var success = jobs.get(id).orElseThrow();
+        assertThat(success.getState()).isEqualTo("SUCCESS");
+        assertThat(success.getResult()).containsEntry("cancelledUploads", committed);
+        assertThat(success.getResult().get("attemptDelta")).isEqualTo(Map.of("deleted", 0,
+            "deletedBytes", 0, "cancelledUploads", 0));
+    }
+
+    @Test
+    void rolledBackExpiryIsNotReportedAsCommitted() {
+        UUID upload = receive(me.userId(), home, data);
+        when(clock.instant()).thenReturn(START.plus(30, DAYS));
+        doThrow(new IllegalStateException("模拟批次审计失败")).when(audit)
+            .record(any(), eq("STORAGE_GC_BATCH"), any(), any(), any());
+        UUID id = jobs.enqueue("storage.gc", Map.of("dryRun", false));
+        jobs.forceRun(id);
+        assertThat(state(upload)).isEqualTo("OPEN");
+        var failed = jobs.get(id).orElseThrow();
+        assertThat(failed.getState()).isEqualTo("FAILED");
+        assertThat(failed.getResult()).containsEntry("cancelledUploads", 0);
+        assertThat(jdbc.queryForObject("select detail->>'cancelledUploads' from audit_events where action='STORAGE_GC' and resource_id=?",
+            String.class, id.toString())).isEqualTo("0");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"源端", "任务"})
+    void lostLeaseBetweenHlsMembersStopsAtNextUnlink(String kind) throws Exception {
+        Path bundle = GcInventoryTest.hls(derived, hash);
+        Path first = bundle.resolve("source/seg_00000.ts");
+        gc(true);
+        when(clock.instant()).thenReturn(START.plus(1, DAYS));
+        UUID id = jobs.enqueue("storage.gc", Map.of("dryRun", false));
+        String lockName = kind.equals("源端") ? "pnas:source-maintenance" : "pnas:maintenance-job:" + id;
+        var killed = new AtomicBoolean();
+        doAnswer(call -> {
+            @SuppressWarnings("unchecked")
+            var acquired = (Optional<MaintenanceLock.Lease>) call.callRealMethod();
+            return acquired.map(lease -> new MaintenanceLock.Lease() {
+                public void close() { lease.close(); }
+                public int verifyExclusive() {
+                    if (Files.notExists(first) && killed.compareAndSet(false, true)) {
+                        assertThat(jdbc.queryForObject("""
+                            select pg_terminate_backend(pid,5000) from pg_locks where locktype='advisory'
+                              and mode='ExclusiveLock' and granted and objsubid=1
+                              and (classid::bigint << 32 | objid::bigint)=hashtextextended(?,0)
+                            """, Boolean.class, lockName)).isTrue();
+                    }
+                    return lease.verifyExclusive();
+                }
+            });
+        }).when(maintenance).tryExclusive();
+        jobs.forceRun(id);
+        assertThat(first).doesNotExist();
+        assertThat(bundle.resolve("source/index.m3u8")).exists();
+        assertThat(bundle.resolve("master.m3u8")).exists();
+        assertThat(killed).isTrue();
+        assertThat(jobs.get(id).orElseThrow().getState()).isEqualTo("FAILED");
+    }
+
+    @Test
     void committedBatchSurvivesInterruptionAndRetryDoesNotCountMissingBytes() throws Exception {
         for (int i = 0; i < 102; i++) derived.writePosterAtomic(Sha256.hex(("海报" + i).getBytes()), data);
         gc(true);
         when(clock.instant()).thenReturn(START.plus(1, DAYS));
         UUID id = jobs.enqueue("storage.gc", Map.of("dryRun", false));
         var removed = new AtomicInteger();
+        var committedBytes = new AtomicLong();
+        var retryBytes = new AtomicLong();
         doAnswer(call -> {
             Object success = call.callRealMethod();
-            if (removed.incrementAndGet() == 101) throw new AssertionError("模拟断电");
+            assertThat(success).isEqualTo(true);
+            int n = removed.incrementAndGet();
+            if (n == 101) throw new AssertionError("模拟断电");
+            (n < 101 ? committedBytes : retryBytes).addAndGet(call.<GcInventory.PhysicalObject>getArgument(0).bytes());
             return success;
-        }).when(inventory).delete(any());
+        }).when(inventory).delete(any(), any());
         assertThatThrownBy(() -> jobs.forceRun(id)).isInstanceOf(AssertionError.class).hasMessage("模拟断电");
         var interrupted = jobs.get(id).orElseThrow();
         assertThat(interrupted.getState()).isEqualTo("RUNNING");
@@ -388,7 +529,12 @@ class StorageGcIntegrationTest extends GcTestSupport {
         jobs.runDue();
         var retried = jobs.get(id).orElseThrow();
         assertThat(retried.getState()).isEqualTo("SUCCESS");
-        assertThat(retried.getResult()).containsEntry("deleted", removed.get() - 101);
+        assertThat(retried.getResult()).containsEntry("deleted", removed.get() - 1)
+            .containsEntry("deletedBytes", (int) (committedBytes.get() + retryBytes.get()));
+        assertThat(retried.getResult().get("attemptDelta")).isEqualTo(Map.of("deleted", removed.get() - 101,
+            "deletedBytes", (int) retryBytes.get(), "cancelledUploads", 0));
+        assertThat(jdbc.queryForObject("select (detail->>'deleted')::int from audit_events where action='STORAGE_GC' and resource_id=?",
+            Integer.class, id.toString())).isEqualTo(removed.get() - 1);
         assertThat(gc(false)).containsEntry("deletedBytes", 0);
     }
 

@@ -37,6 +37,25 @@ class SchemaMigrationTest extends AbstractIntegrationTest {
     }
 
     @Test
+    void sourceUpgradeRequiresExplicitBindingAndRetiresOldEvidence() {
+        var flyway = Flyway.configure().dataSource(jdbc.getDataSource()).schemas("gc_binding_upgrade");
+        flyway.target("14").load().migrate();
+        jdbc.update("""
+            insert into gc_binding_upgrade.app_settings(key,value) values
+                ('storage.policy', '{"retentionDays":90,"gcEnabled":true,"trashEnabled":true}')
+            """);
+        String epoch = "select epoch from gc_binding_upgrade.gc_epoch";
+        UUID old = jdbc.queryForObject(epoch, UUID.class);
+        flyway.target("15").load().migrate();
+        assertThat(jdbc.queryForList("select * from gc_binding_upgrade.gc_source")).isEmpty();
+        assertThat(jdbc.queryForList("select * from public.gc_source")).isEmpty();
+        assertThat(jdbc.queryForObject(epoch, UUID.class)).isNotEqualTo(old);
+        assertThat(jdbc.queryForObject("""
+            select value->>'gcEnabled' from gc_binding_upgrade.app_settings where key='storage.policy'
+            """, String.class)).isEqualTo("false");
+    }
+
+    @Test
     void expiryUpgradeIndexesOldTrashWithoutEnablingDeletion() {
         var flyway = Flyway.configure().dataSource(jdbc.getDataSource()).schemas("expiry_upgrade");
         flyway.target("12").load().migrate();

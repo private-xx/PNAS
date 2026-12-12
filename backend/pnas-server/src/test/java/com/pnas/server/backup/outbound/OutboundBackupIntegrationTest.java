@@ -274,6 +274,15 @@ class OutboundBackupIntegrationTest {
 
     @Test
     void backsUpRealSqlReusesVerifiedBlobsAndRepairsCorruption() throws Exception {
+        UUID other = UUID.randomUUID();
+        jdbc.execute("create schema unrelated");
+        jdbc.execute("create table unrelated.gc_source (id uuid)");
+        jdbc.update("insert into unrelated.gc_source values (?)", other);
+        UUID binding = UUID.randomUUID();
+        jdbc.update("""
+            insert into gc_source(source_id,device,root_inode,marker_inode,blobs_inode,derived_inode,thumbs_inode)
+            values (?,1,2,3,4,5,6)
+            """, binding);
         String hash = upload("first");
         Path root = canonical(temp.resolve("target"));
         String id = create(root, 7);
@@ -292,8 +301,11 @@ class OutboundBackupIntegrationTest {
         assertThat(manifest.path("blobs").get(0).path("sha256").asText()).isEqualTo(hash);
         assertThat(manifest.path("blobs").get(0).path("sizeBytes").asLong()).isEqualTo(5);
         try (var sql = new GZIPInputStream(Files.newInputStream(dbFile))) {
-            assertThat(new String(sql.readAllBytes(), StandardCharsets.UTF_8))
-                .contains("PostgreSQL database dump", "CREATE TABLE public.version_chunks", hash);
+            String dump = new String(sql.readAllBytes(), StandardCharsets.UTF_8);
+            assertThat(dump.contains(other.toString())).as("不可排除其它 schema 中的同名表数据").isTrue();
+            assertThat(dump).contains("PostgreSQL database dump", "CREATE TABLE public.version_chunks", hash,
+                    "CREATE TABLE public.gc_source")
+                .doesNotContain("COPY public.gc_source ", binding.toString());
         }
 
         JsonNode second = run(id);

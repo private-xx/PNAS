@@ -35,13 +35,14 @@ class PgDumpDatabaseDumperTest {
             printf '%s\n' "$0" "$@"
             """, "jdbc:postgresql://[::1]:5434/nas%20test?sslmode=require");
 
-        var result = dumper.dump("exported-snapshot", output);
+        var result = dumper.dump("exported-snapshot", "nas.app", output);
         assertThat(result.bytes()).isEqualTo(Files.size(output));
         assertThat(result.sha256()).isEqualTo(Sha256.hex(Files.readAllBytes(output)));
         try (var stream = new GZIPInputStream(Files.newInputStream(output))) {
             assertThat(new String(stream.readAllBytes(), StandardCharsets.UTF_8).lines().toList())
                 .containsExactly("configured-argument", "--format=plain", "--no-owner", "--no-acl",
-                    "--snapshot=exported-snapshot", "-h", "::1", "-p", "5434", "-U", "test-user", "-d", "nas test");
+                    "--exclude-table-data=\"nas.app\".gc_source", "--snapshot=exported-snapshot",
+                    "-h", "::1", "-p", "5434", "-U", "test-user", "-d", "nas test");
         }
     }
 
@@ -55,7 +56,7 @@ class PgDumpDatabaseDumperTest {
             exit 17
             """, "jdbc:postgresql://localhost/test");
 
-        assertThatThrownBy(() -> dumper.dump("exported-snapshot", output))
+        assertThatThrownBy(() -> dumper.dump("exported-snapshot", "nas.app", output))
             .isInstanceOf(IOException.class)
             .hasMessageContaining("17")
             .hasMessageNotContaining("test-private-password")
@@ -75,7 +76,7 @@ class PgDumpDatabaseDumperTest {
         var dumper = new PgDumpDatabaseDumper(backup, "jdbc:postgresql://localhost/test", "test-user", "test-private-password");
 
         assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
-            assertThatThrownBy(() -> dumper.dump("exported-snapshot", output))
+            assertThatThrownBy(() -> dumper.dump("exported-snapshot", "nas.app", output))
                 .isInstanceOf(PgDumpDatabaseDumper.DumpFailure.class)
                 .hasMessage("pg_dump 执行超时（超过 1 秒）")
                 .hasNoCause();
@@ -89,7 +90,7 @@ class PgDumpDatabaseDumperTest {
         Path output = temp.resolve("db.sql.gz");
         var dumper = dumper("printf '%s\\n' \"$@\"", "jdbc:postgresql://mapped-host:15432/test", overrides);
 
-        dumper.dump("exported-snapshot", output);
+        dumper.dump("exported-snapshot", "nas.app", output);
         try (var stream = new GZIPInputStream(Files.newInputStream(output))) {
             var args = new String(stream.readAllBytes(), StandardCharsets.UTF_8).lines().toList();
             assertThat(args.subList(0, overrides.size())).isEqualTo(overrides);

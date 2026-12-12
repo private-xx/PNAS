@@ -123,15 +123,21 @@ class OutboundSnapshotStore {
             conn.setAutoCommit(false);
             try {
                 String snapshotId;
+                String sourceSchema;
                 try (var statement = conn.createStatement();
-                     var rows = statement.executeQuery("select pg_export_snapshot()")) {
+                     var rows = statement.executeQuery("""
+                         select pg_export_snapshot(), n.nspname
+                         from pg_class c join pg_namespace n on n.oid=c.relnamespace
+                         where c.oid='gc_source'::regclass
+                         """)) {
                     if (!rows.next()) throw new BackupFailure("PostgreSQL 未返回快照 ID");
                     snapshotId = rows.getString(1);
+                    sourceSchema = rows.getString(2);
                 }
                 List<Blob> blobs = readBlobs(conn);
                 DatabaseDumper.DumpResult dump;
                 try {
-                    dump = dumper.dump(snapshotId, output);
+                    dump = dumper.dump(snapshotId, sourceSchema, output);
                 } catch (PgDumpDatabaseDumper.DumpFailure e) {
                     throw new BackupFailure(e.getMessage());
                 } catch (IOException | RuntimeException e) {

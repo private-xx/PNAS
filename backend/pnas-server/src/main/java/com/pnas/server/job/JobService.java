@@ -86,7 +86,7 @@ public class JobService {
         if (!isMaintenance(job)) return claimAndExecute(job, force);
         // 先锁再提交 RUNNING，终态提交后才物理关闭。长任务不占用业务池，也不把会话锁还给池。
         try (var session = sessions.getConnection(); var lock = session.prepareStatement(
-                "select pg_try_advisory_lock(hashtextextended('pnas:maintenance-job:' || ?::text, 0))")) {
+                "select pg_try_advisory_lock(hashtextextended('pnas:maintenance-job:' || ?::text, 0)), pg_backend_pid()")) {
             // 预览和实删共用候选集，不能交错覆盖 last_scan。竞争者仍保持排队，不消耗尝试次数。
             if ("storage.gc".equals(job.getType())) {
                 try (var scan = session.createStatement(); var rows = scan.executeQuery(
@@ -97,6 +97,7 @@ public class JobService {
             lock.setObject(1, job.getId());
             try (var result = lock.executeQuery()) {
                 if (!result.next() || !result.getBoolean(1)) return false;
+                job.setMaintenancePid(result.getInt(2));
             }
             return claimAndExecute(job, force);
         } catch (SQLException e) {
