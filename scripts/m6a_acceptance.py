@@ -5,10 +5,12 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import subprocess
 import time
 from urllib.parse import urlencode
 from uuid import UUID
+from xml.etree import ElementTree
 
 from m6a_isolation import safe
 
@@ -221,7 +223,13 @@ def workflow(d):
 
 def regression(d):
     d.prepare()
-    d.package('agent')
+    # Agent 没有自定义 finalName；只复制本轮强制重建的版本包，不让旧脚本在 target 中择包。
+    agent = SCRIPTS.parent / 'agent'
+    version = ElementTree.parse(agent / 'pom.xml').findtext('{*}version')
+    safe(version and re.fullmatch(r'[A-Za-z0-9._-]+', version))
+    d.package('agent', '-Dmaven.jar.forceCreation=true')
+    agent_jar = d.work / 'pnas-agent.jar'
+    shutil.copyfile(agent / 'target' / f'pnas-agent-{version}.jar', agent_jar)
     d.admin_password = 'admin-secret'  # 仅旧脚本要求，使用另一新库和数据根
     admin = d.source()
     passed = True
@@ -230,6 +238,8 @@ def regression(d):
         safe(admin.request('GET', '/actuator/health')[0] == 200)
         cmd = ['bash', str(SCRIPTS / f'acceptance-{phase}.sh')]
         env = dict(os.environ, JAVA_HOME=str(d.java.parent.parent))
+        if phase == 'm4':
+            env['AGENT_JAR'] = str(agent_jar)
         if phase == 'm5b':
             env['BASE_URL'] = admin.base
         else:

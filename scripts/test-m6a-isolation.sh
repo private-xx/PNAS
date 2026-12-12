@@ -24,7 +24,7 @@ rejectExternalTargets() {
 }
 entry=scripts/acceptance-m6a.sh
 test -f "$entry" || { echo 'FAIL rejectExternalTargets: 缺少隔离入口'; exit 1; }
-for key in BASE BASE_URL DB_URL DATABASE_URL DB_CONTAINER PGHOST PGPASSWORD PGDATABASE PNAS_DB_USER PNAS_DATA_DIR DATA_DIR BACKUP_DIR SPRING_DATASOURCE_URL PNAS_DRILL_DB_CONTAINER PNAS_DRILL_REPORT_PATH PNAS_RUN_ID SERVER_PORT; do
+for key in BASE BASE_URL AGENT_JAR DB_URL DATABASE_URL DB_CONTAINER PGHOST PGPASSWORD PGDATABASE PNAS_DB_USER PNAS_DATA_DIR DATA_DIR BACKUP_DIR SPRING_DATASOURCE_URL PNAS_DRILL_DB_CONTAINER PNAS_DRILL_REPORT_PATH PNAS_RUN_ID SERVER_PORT; do
   rejectExternalTargets "$key=$sentinel" bash "$entry" --regression
 done
 rejectExternalTargets bash "$entry" http://invalid.invalid
@@ -261,6 +261,34 @@ assert summary(0, '== 结果: PASS=4 FAIL=0 ==') == (4, 0)
 assert summary(0, '无结果')[1] and summary(1, 'PASS=2 FAIL=0')[1]
 assert summary(0, 'PASS=0 FAIL=0')[1] and summary(0, 'PASS=1 FAIL=1')[1]
 print('PASS requireStageSummary')
+PY
+
+python3 -IB - "$work" <<'PY'
+# 模拟旧版、无版本号和本轮 Maven 产物同时存在；不调用真实构建或旧验收脚本。
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from unittest.mock import Mock, patch
+import sys
+sys.path.insert(0, 'scripts')
+import m6a_acceptance as acceptance
+root = Path(sys.argv[1])
+target = root / 'agent/target'
+target.mkdir(parents=True)
+(target.parent / 'pom.xml').write_text('<project><version>9.1-SNAPSHOT</version></project>')
+(target / 'pnas-agent.jar').write_bytes(b'stale')
+(target / 'pnas-agent-0.0.1.jar').write_bytes(b'stale')
+drill = Mock(work=root, java=Path('/jdk/bin/java'))
+drill.package.side_effect = lambda *_: (target / 'pnas-agent-9.1-SNAPSHOT.jar').write_bytes(b'current')
+drill.source.return_value.request.return_value = (200,)
+proc = drill.resources.spawn.return_value
+proc.returncode, proc.communicate.return_value = 0, ('PASS=1 FAIL=0', None)
+with patch.object(acceptance, 'SCRIPTS', root / 'scripts'), redirect_stdout(StringIO()):
+    assert acceptance.regression(drill)
+jar, = [c.kwargs['env'].get('AGENT_JAR') for c in drill.resources.spawn.call_args_list
+        if Path(c.args[0][1]).name == 'acceptance-m4.sh']
+assert jar and Path(jar).read_bytes() == b'current', 'M4 未明确使用本轮 Agent JAR'
+print('PASS useCurrentAgentJar')
 PY
 
 [ "$#" -eq 1 ] || exit 0
