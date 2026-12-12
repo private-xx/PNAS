@@ -18,6 +18,8 @@ import com.pnas.server.iam.UserRepository;
 import com.pnas.server.iam.UserService;
 import com.pnas.server.iam.domain.User;
 import com.pnas.server.job.JobService;
+import com.pnas.server.stream.domain.TranscodeAsset;
+import com.pnas.server.stream.domain.TranscodeStatus;
 import jakarta.servlet.http.Cookie;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -38,8 +40,10 @@ import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilde
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -53,6 +57,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -93,6 +98,13 @@ class StreamApiIntegrationTest extends AbstractIntegrationTest {
     @Autowired StreamService stream;
     @Autowired StreamTicketService tickets;
     @Autowired TransactionTemplate tx;
+
+    private boolean blockedOnLock() {
+        return jdbc.queryForObject("""
+            select exists(select 1 from pg_locks where locktype='advisory' and not granted
+                and pg_backend_pid() = any(pg_blocking_pids(pid)))
+            """, Boolean.class);
+    }
 
     private void assertProtected() {
         var exclusive = maintenance.tryExclusive();
@@ -157,10 +169,7 @@ class StreamApiIntegrationTest extends AbstractIntegrationTest {
         var worker = tx.execute(status -> {
             assets.lock(publication);
             var running = CompletableFuture.supplyAsync(() -> drainDueJobs(jobs));
-            await().pollInSameThread().atMost(Duration.ofSeconds(15)).until(() -> jdbc.queryForObject("""
-                select exists(select 1 from pg_locks where locktype='advisory' and not granted
-                    and pg_backend_pid() = any(pg_blocking_pids(pid)))
-                """, Boolean.class));
+            await().pollInSameThread().atMost(Duration.ofSeconds(15)).until(this::blockedOnLock);
             assertProtected();
             return running;
         });
@@ -205,6 +214,70 @@ class StreamApiIntegrationTest extends AbstractIntegrationTest {
         }
         assertThat(jdbc.queryForObject("select count(*) from stream_tickets where token_hash = ?", Integer.class,
             Sha256.hex(token.getBytes(StandardCharsets.UTF_8)))).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void deferredSegmentRejectsReplacedPublicationEvenAtSameLength(boolean sameLength) throws Exception {
+        Auth admin = login("admin", "admin-secret");
+        UUID node = upload(admin, home(admin), UUID.randomUUID() + ".mkv",
+            UUID.randomUUID().toString().getBytes(StandardCharsets.UTF_8));
+        var version = versions.findTopByNodeIdOrderByVersionNoDesc(node).orElseThrow();
+        var asset = new TranscodeAsset(version.getId(), node, version.getManifestSha256());
+        asset.updateStatus(TranscodeStatus.READY, List.of("source"), null);
+        assets.save(asset);
+        String token = tickets.issue(admin.principal(), node).ticket();
+        Path bundle = derived.transcodeDir(version.getManifestSha256());
+        Path part = bundle.resolve("source/seg_00000.ts");
+        Files.createDirectories(part.getParent());
+        Files.write(part, new byte[]{1, 2, 3});
+        var modified = Files.getLastModifiedTime(part);
+        var response = controller.segment(node, "source", "seg_00000.ts", token);
+        assertThat(response.getHeaders().getContentLength()).isEqualTo(3);
+        maintenance.tryExclusive().orElseThrow().close();
+
+        byte[] replacement = sameLength ? new byte[]{4, 5, 6} : new byte[]{4, 5, 6, 7};
+        var output = new ByteArrayOutputStream();
+        // 同哈希发布锁必须保护首读的核验和打开；发布完成后不能用新文件兑现旧响应。
+        var write = tx.execute(status -> {
+            assets.lock(TranscodeService.publicationLock(version.getManifestSha256()));
+            var pending = CompletableFuture.runAsync(() -> {
+                try {
+                    response.getBody().writeTo(output);
+                } catch (IOException e) {
+                    throw new CompletionException(e);
+                }
+            });
+            await().pollInSameThread().atMost(Duration.ofSeconds(5)).until(() -> pending.isDone() || blockedOnLock());
+            assertThat(pending.isDone()).isFalse();
+            assertProtected();
+            try {
+                Files.move(bundle, bundle.resolveSibling(".hls-old-" + node));
+                Files.createDirectories(part.getParent());
+                Files.write(part, replacement);
+                Files.setLastModifiedTime(part, modified);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            return pending;
+        });
+        assertThatThrownBy(() -> write.get(5, TimeUnit.SECONDS)).cause().isInstanceOf(IOException.class);
+        assertThat(output.size()).isZero();
+        maintenance.tryExclusive().orElseThrow().close();
+        var current = controller.segment(node, "source", "seg_00000.ts", token);
+        current.getBody().writeTo(output);
+        assertThat(output.toByteArray()).containsExactly(replacement);
+        maintenance.tryExclusive().orElseThrow().close();
+
+        // 已经首读则必须继续使用同一文件句柄，不因路径重新发布而拼接两代数据。
+        try (var input = stream.segment(token, node, "source", "seg_00000.ts").stream()) {
+            assertThat(input.read()).isEqualTo(4);
+            Files.move(part, part.resolveSibling("previous.ts"));
+            Files.write(part, new byte[]{7, 8, 9});
+            assertThat(input.readAllBytes()).containsExactly(Arrays.copyOfRange(replacement, 1, replacement.length));
+            assertProtected();
+        }
+        maintenance.tryExclusive().orElseThrow().close();
     }
 
     @Test

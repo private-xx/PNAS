@@ -26,7 +26,8 @@ public class MaintenanceLock {
     private final JdbcTemplate jdbc;
     private final DataSource sessions;
     private Connection readers;
-    private int leases;
+    // 写入由实例监视器串行化；排他探测不能等待正在申请共享锁的线程。
+    private volatile int leases;
 
     public MaintenanceLock(JdbcTemplate jdbc, DataSourceProperties properties) {
         this.jdbc = jdbc;
@@ -54,9 +55,34 @@ public class MaintenanceLock {
 
     /** 同实例的并发读和嵌套读共用一个后端，最后一个使用者释放。租约可以跨线程关闭。 */
     public synchronized Lease shared() {
-        if (leases == 0) readers = acquire(true).orElseThrow();
+        // 先登记本机读者，覆盖首个共享会话已获锁但尚未返回就断开的窗口。
         leases++;
+        try {
+            if (leases == 1) readers = acquire(true).orElseThrow();
+            else verifySharedSession();
+        } catch (RuntimeException | Error e) {
+            leases--;
+            throw e;
+        }
         return once(this::releaseShared);
+    }
+
+    /** 不重新申请锁：排他等待者可能正排在旧租约后面。只在原会话上验证持锁事实。 */
+    private void verifySharedSession() {
+        try (var statement = readers.createStatement()) {
+            statement.setQueryTimeout(3);
+            try (var rows = statement.executeQuery("""
+                select exists(select 1 from pg_locks where pid=pg_backend_pid() and locktype='advisory'
+                    and granted and mode='ShareLock' and objsubid=1
+                    and (classid::bigint << 32 | objid::bigint) = %s)
+                """.formatted(KEY))) {
+                if (!rows.next() || !rows.getBoolean(1)) {
+                    throw new DataAccessResourceFailureException("源数据共享维护锁已丢失");
+                }
+            }
+        } catch (SQLException e) {
+            throw new DataAccessResourceFailureException("无法验证源数据共享维护锁", e);
+        }
     }
 
     private synchronized void releaseShared() {
@@ -100,7 +126,15 @@ public class MaintenanceLock {
 
     /** 排他探测必须使用不同会话，且不能排在共享锁后面等待。 */
     public Optional<Lease> tryExclusive() {
-        return acquire(false).map(connection -> once(() -> release(connection, false)));
+        // 旧读者可能已失去数据库会话。即便 PostgreSQL 允许，也不能在本机回收。
+        if (leases != 0) return Optional.empty();
+        return acquire(false).flatMap(connection -> {
+            if (leases != 0) {
+                release(connection, false);
+                return Optional.empty();
+            }
+            return Optional.of(once(() -> release(connection, false)));
+        });
     }
 
     private static Lease once(Runnable release) {

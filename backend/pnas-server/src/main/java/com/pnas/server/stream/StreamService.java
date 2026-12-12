@@ -28,6 +28,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -161,11 +162,12 @@ public class StreamService {
         tickets.verifyTicket(ticket, nodeId);
         if (!HlsFiles.SEGMENT.matcher(segment).matches()) throw notFound();
         Path file = variantDirectory(nodeId, profile).resolve(segment);
-        if (!HlsFiles.nonEmpty(file)) throw notFound();
         try {
-            long length = Files.size(file);
-            var input = Streams.lazyConcat(List.of(() -> Files.newInputStream(file, NOFOLLOW_LINKS)));
-            return new Segment(maintenance.protect(input), length);
+            // 一次读取身份及响应长度。此处不持有文件句柄，回调未派发时无需清理。
+            var expected = Files.readAttributes(file, BasicFileAttributes.class, NOFOLLOW_LINKS);
+            if (!expected.isRegularFile() || expected.fileKey() == null || expected.size() <= 0) throw notFound();
+            var input = Streams.lazyConcat(List.of(() -> transcode.openSegment(file, expected)));
+            return new Segment(maintenance.protect(input), expected.size());
         } catch (NoSuchFileException e) {
             throw notFound();
         }

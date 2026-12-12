@@ -16,14 +16,20 @@ import org.springframework.util.FileSystemUtils;
 
 import javax.sql.DataSource;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static com.pnas.server.stream.domain.TranscodeStatus.*;
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
@@ -206,6 +212,47 @@ public class TranscodeService {
             });
         } catch (UncheckedIOException e) {
             throw e.getCause();
+        }
+    }
+
+    /** 首读已持维护租约。只在核验和打开时与同哈希发布互斥，写响应时不占数据库连接。 */
+    InputStream openSegment(Path file, BasicFileAttributes expected) throws IOException {
+        Path profile = file.getParent();
+        Path bundle = profile.getParent();
+        String sha = bundle.getFileName().toString();
+        var opened = new AtomicReference<FileChannel>();
+        try {
+            stateTransaction.executeWithoutResult(tx -> {
+                assets.lock(publicationLock(sha));
+                try {
+                    if (!Files.isDirectory(bundle, NOFOLLOW_LINKS) || !Files.isDirectory(profile, NOFOLLOW_LINKS)) {
+                        throw new IOException("HLS 分片目录已变化");
+                    }
+                    verifySegment(file, expected);
+                    var channel = FileChannel.open(file, StandardOpenOption.READ, NOFOLLOW_LINKS);
+                    opened.set(channel);
+                    verifySegment(file, expected);
+                    if (channel.size() != expected.size()) throw new IOException("HLS 分片长度已变化");
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            });
+            return Channels.newInputStream(opened.get());
+        } catch (RuntimeException | Error e) {
+            // 文件已打开但校验或事务提交失败时，所有权尚未交给响应流。
+            try (var failed = opened.get()) {
+                if (e instanceof UncheckedIOException io) throw io.getCause();
+                throw e;
+            }
+        }
+    }
+
+    private static void verifySegment(Path file, BasicFileAttributes expected) throws IOException {
+        var actual = Files.readAttributes(file, BasicFileAttributes.class, NOFOLLOW_LINKS);
+        if (!actual.isRegularFile() || !expected.fileKey().equals(actual.fileKey())
+                || !expected.creationTime().equals(actual.creationTime())
+                || !expected.lastModifiedTime().equals(actual.lastModifiedTime()) || expected.size() != actual.size()) {
+            throw new IOException("HLS 分片已变化");
         }
     }
 

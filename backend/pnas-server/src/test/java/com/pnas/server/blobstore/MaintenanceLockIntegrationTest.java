@@ -25,8 +25,10 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.mock.mockito.SpyBean;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.util.AopTestUtils;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -35,6 +37,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Map;
 import java.util.UUID;
@@ -152,6 +155,44 @@ class MaintenanceLockIntegrationTest extends AbstractIntegrationTest {
                 assertProtected();
             }
         });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void lostSessionBlocksReuseAndLocalGcUntilOldReadersClose(boolean probeFirst) throws Exception {
+        var last = lock.shared();
+        try (var other = lock.shared()) {
+            // 只断开本次测试租约实际使用的 Testcontainers 后端，不按全局锁名批量查杀。
+            var session = (Connection) ReflectionTestUtils.getField(lock, "readers");
+            int pid;
+            try (var statement = session.createStatement(); var rows = statement.executeQuery("select pg_backend_pid()")) {
+                assertThat(rows.next()).isTrue();
+                pid = rows.getInt(1);
+            }
+            assertThat(jdbc.queryForObject("""
+                select pg_terminate_backend(pid, 5000) from pg_locks
+                where pid=? and locktype='advisory' and mode='ShareLock' and granted
+                  and (classid::bigint << 32 | objid::bigint) = hashtextextended('pnas:source-maintenance', 0)
+                """, Boolean.class, pid)).isTrue();
+            if (probeFirst) assertProtected();
+            assertThatThrownBy(() -> {
+                try (var unexpected = lock.shared()) { /* 红灯时也归还误发的租约 */ }
+            }).isInstanceOf(DataAccessResourceFailureException.class);
+            assertProtected();
+            other.close();
+            assertProtected();
+        } finally {
+            // 已断连的最后一个旧租约仍须报告解锁失败，但不能留下计数。
+            assertThatThrownBy(last::close).isInstanceOf(DataAccessResourceFailureException.class);
+        }
+        assertFree();
+        try (var recovered = lock.shared()) {
+            assertProtected();
+            Boolean acquired = tx.execute(status -> jdbc.queryForObject(
+                "select pg_try_advisory_xact_lock(hashtextextended('pnas:source-maintenance', 0))", Boolean.class));
+            assertThat(acquired).isFalse();
+        }
+        assertFree();
     }
 
     @Test
