@@ -3,6 +3,8 @@ package com.pnas.server.job;
 import com.pnas.common.error.ErrorCode;
 import com.pnas.server.common.error.BusinessException;
 import com.pnas.server.job.domain.Job;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.LockModeType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -29,9 +31,11 @@ public class JobService {
     private static final Logger log = LoggerFactory.getLogger(JobService.class);
 
     private final JobRepository jobs;
+    private final EntityManager entityManager;
     private final Map<String, JobHandler> handlers = new LinkedHashMap<>();
 
-    public JobService(JobRepository jobs, List<JobHandler> handlerList) {
+    public JobService(JobRepository jobs, List<JobHandler> handlerList, EntityManager entityManager) {
+        this.entityManager = entityManager;
         this.jobs = jobs;
         for (JobHandler h : handlerList) {
             handlers.put(h.type(), h);
@@ -89,9 +93,23 @@ public class JobService {
         execute(job);
     }
 
+    static boolean isMaintenance(Job job) {
+        return "trash.expire".equals(job.getType()) || "storage.gc".equals(job.getType());
+    }
+
+    private Job requireForControl(UUID id) {
+        Job job = require(id);
+        if (isMaintenance(job)) {
+            // 重试先由 StorageScheduler 取得树锁，取消只取任务行锁。控制器鉴权读取的
+            // 实体可能已落后于并发领取或执行结果，必须在锁行时刷新一级缓存。
+            entityManager.refresh(job, LockModeType.PESSIMISTIC_WRITE);
+        }
+        return job;
+    }
+
     @Transactional
     public void retry(UUID id) {
-        Job job = require(id);
+        Job job = requireForControl(id);
         if (!Job.DEAD.equals(job.getState()) && !Job.FAILED.equals(job.getState())) {
             throw new BusinessException(ErrorCode.CONFLICT, HttpStatus.CONFLICT,
                 "只有 FAILED/DEAD 任务可以重试,当前状态: " + job.getState());
@@ -105,7 +123,10 @@ public class JobService {
 
     @Transactional
     public void cancel(UUID id) {
-        Job job = require(id);
+        Job job = requireForControl(id);
+        if (isMaintenance(job) && Job.RUNNING.equals(job.getState())) {
+            throw new BusinessException(ErrorCode.CONFLICT, HttpStatus.CONFLICT, "运行中的维护任务不能取消");
+        }
         if (Job.SUCCESS.equals(job.getState())) {
             throw new BusinessException(ErrorCode.CONFLICT, HttpStatus.CONFLICT, "已完成的任务不能取消");
         }

@@ -4,13 +4,18 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.pnas.server.AbstractIntegrationTest;
 import com.pnas.server.auth.SessionPrincipal;
+import com.pnas.server.common.MutationLock;
 import com.pnas.server.iam.UserRepository;
 import com.pnas.server.iam.UserService;
 import com.pnas.server.iam.domain.User;
+import com.pnas.server.job.JobRepository;
 import com.pnas.server.job.JobService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -21,6 +26,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.sql.Timestamp;
 import java.time.Clock;
@@ -35,6 +41,7 @@ import java.util.concurrent.TimeUnit;
 
 import static java.time.temporal.ChronoUnit.DAYS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
@@ -128,6 +135,9 @@ abstract class TrashTestBase extends AbstractIntegrationTest {
 }
 
 class StoragePolicyIntegrationTest extends TrashTestBase {
+    @Autowired TransactionTemplate transactions;
+    @Autowired MutationLock lock;
+    @Autowired JobRepository queue;
     @Autowired StorageScheduler scheduler;
     @Autowired ApplicationContext context;
 
@@ -231,6 +241,66 @@ class StoragePolicyIntegrationTest extends TrashTestBase {
         assertThat(jobs.get(old).orElseThrow().getState()).isEqualTo("DEAD");
         run(next);
         as(admin, post("/api/v1/jobs/{id}/retry", old)).andExpect(status().isOk());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"retry,RUNNING", "retry,SUCCESS", "cancel,RUNNING", "cancel,SUCCESS"})
+    void controlsCannotOverwriteConcurrentClaimOrCompletion(String operation, String finalState) throws Exception {
+        UUID id = jdbc.queryForObject("""
+            insert into jobs(type,state,attempt,next_run_at) values ('trash.expire','FAILED',1,now()-interval '1 day')
+            returning id
+            """, UUID.class);
+        try (var pool = Executors.newSingleThreadExecutor()) {
+            var response = transactions.execute(tx -> {
+                // 重试会在树锁前读任务；取消不需要树锁，直接让它等待领取事务的行锁。
+                if (operation.equals("retry")) lock.acquire();
+                assertThat(queue.claimDue(id, 1, Instant.now())).isOne();
+                var request = pool.submit(() -> as(admin, post("/api/v1/jobs/{id}/" + operation, id)));
+                // 用真实阻塞关系作屏障：确认独立的 HTTP 事务已经等到本事务，才允许领取提交。
+                await().pollInSameThread().until(() -> jdbc.queryForObject("""
+                    select exists(select 1 from pg_locks where not granted
+                        and pg_backend_pid() = any(pg_blocking_pids(pid)) and locktype=?)
+                    """, Boolean.class, operation.equals("retry") ? "advisory" : "transactionid"));
+                if (finalState.equals("SUCCESS")) {
+                    jdbc.update("update jobs set state='SUCCESS', finished_at=now(), result='{}' where id=?", id);
+                }
+                return request;
+            });
+            response.get(10, TimeUnit.SECONDS).andExpect(status().isConflict());
+        }
+        var job = jobs.get(id).orElseThrow();
+        assertThat(job.getState()).isEqualTo(finalState);
+        assertThat(job.getAttempt()).isEqualTo(2);
+        assertThat(job.getStartedAt()).isNotNull();
+        assertThat(job.getError()).isNull();
+        if (finalState.equals("SUCCESS")) {
+            assertThat(job.getFinishedAt()).isNotNull();
+            assertThat(job.getResult()).isEmpty();
+        }
+        assertThat(jdbc.queryForList("select id from audit_events where resource_id=? and action in ('JOB_CANCEL','JOB_RETRY')",
+            id.toString())).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"trash.expire", "storage.gc"})
+    void runningMaintenanceCannotBeCancelledOrRequeued(String type) throws Exception {
+        UUID id = jdbc.queryForObject("insert into jobs(type,state) values (?,'RUNNING') returning id", UUID.class, type);
+        as(admin, post("/api/v1/jobs/{id}/cancel", id)).andExpect(status().isConflict());
+        as(admin, post("/api/v1/jobs/{id}/retry", id)).andExpect(status().isConflict());
+        assertThat(jobs.get(id).orElseThrow().getState()).isEqualTo("RUNNING");
+    }
+
+    @Test
+    void ordinaryRunningJobKeepsExistingControls() throws Exception {
+        UUID id = jdbc.queryForObject("insert into jobs(type,state) values ('ordinary','RUNNING') returning id", UUID.class);
+        try {
+            as(admin, post("/api/v1/jobs/{id}/cancel", id)).andExpect(status().isOk());
+            assertThat(jobs.get(id).orElseThrow().getState()).isEqualTo("DEAD");
+            as(admin, post("/api/v1/jobs/{id}/retry", id)).andExpect(status().isOk());
+            assertThat(jobs.get(id).orElseThrow().getState()).isEqualTo("QUEUED");
+        } finally {
+            jdbc.update("delete from jobs where id=?", id);
+        }
     }
 
     @Test

@@ -34,7 +34,7 @@ public class JobController {
     public List<Job> list(@AuthenticationPrincipal SessionPrincipal me,
                           @RequestParam(required = false) String state) {
         requireAdmin(me);
-        return jobs.list(state).stream().filter(j -> !maintenance(j) || me.sessionId() != null).toList();
+        return jobs.list(state).stream().filter(j -> !JobService.isMaintenance(j) || me.sessionId() != null).toList();
     }
 
     @PostMapping("/{id}/retry")
@@ -57,12 +57,8 @@ public class JobController {
         return jobs.get(id).orElseThrow();
     }
 
-    private static boolean maintenance(Job job) {
-        return "trash.expire".equals(job.getType()) || "storage.gc".equals(job.getType());
-    }
-
     private void checkMaintenance(SessionPrincipal me, UUID id, boolean retry) {
-        jobs.get(id).filter(JobController::maintenance).ifPresent(job -> {
+        jobs.get(id).filter(JobService::isMaintenance).ifPresent(job -> {
             if (me.sessionId() == null) {
                 throw new BusinessException(ErrorCode.FORBIDDEN, HttpStatus.FORBIDDEN, "维护任务需要交互式会话");
             }
