@@ -47,6 +47,20 @@ const observer = new ResizeObserver(([entry]) => {
   phone.value = mobile.matches
 })
 
+// 慢速连接下 Chrome 的原生 lazy 会提前取完整页。接近视口时才提供地址，
+// 加载过的图片保留在原位；换规格时由新元素重新测量。
+const nearby = new IntersectionObserver(entries => {
+  for (const { target, isIntersecting } of entries) {
+    if (!isIntersecting || !target.isConnected || !(target instanceof HTMLImageElement)) continue
+    nearby.unobserve(target)
+    if (target.dataset.src) target.src = target.dataset.src
+  }
+}, { rootMargin: '320px 0px' })
+const vNearby = {
+  mounted: (img: HTMLImageElement) => nearby.observe(img),
+  beforeUnmount: (img: HTMLImageElement) => nearby.unobserve(img),
+}
+
 function markBroken(event: Event) {
   const img = event.currentTarget as HTMLImageElement
   const url = img.getAttribute('src')
@@ -68,6 +82,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   resolution?.removeEventListener('change', trackResolution)
   observer.disconnect()
+  nearby.disconnect()
   window.removeEventListener('scroll', onScroll)
 })
 </script>
@@ -108,7 +123,7 @@ onBeforeUnmount(() => {
         <button v-for="item in group.items" :key="item.assetId" class="tile" :title="item.name" :aria-label="item.name"
           :aria-description="item.kind === 'VIDEO' ? '视频' : '照片'" @click="viewerIndex = visible.findIndex(row => row.assetId === item.assetId)">
           <img v-if="width && item.thumbStatus === 'READY' && !broken.has(thumbUrl(item.assetId, thumbSize))"
-            :key="thumbSize" :src="thumbUrl(item.assetId, thumbSize)" loading="lazy" decoding="async" alt=""
+            v-nearby :key="thumbSize" :data-src="thumbUrl(item.assetId, thumbSize)" loading="lazy" decoding="async" alt=""
             @error="markBroken" />
           <span v-else-if="width" class="placeholder">{{ placeholders[item.thumbStatus] }}</span>
           <span v-if="item.kind === 'VIDEO'" class="duration">

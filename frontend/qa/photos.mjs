@@ -94,7 +94,9 @@ await run(async ({ page, width, open, setMock, fit, calls }) => {
   })
   assert.deepEqual(thumbs.find(([id]) => id === 'a0'), ['a0', '256'])
   assert.equal(await main.locator('img:not([loading=lazy])').count(), 0)
-  assert.equal(await main.locator('img:not([src*="/a23/"])').count(), 56)
+  assert.equal(await main.locator('img:not([data-src*="/a23/"])').count(), 56)
+  assert.equal(await main.locator('img[src*="/a59/"]').count(), 0, '未接近视口的末行不得提前请求')
+  assert(!thumbs.some(([id]) => id === 'a59'))
   assert(await main.getByText('1:23').isVisible())
   await shot('photos')
   if (!phone) {
@@ -158,6 +160,8 @@ await run(async ({ page, width, open, setMock, fit, calls }) => {
   const nextPage = page.waitForResponse(r => r.url().includes('timeline?') && r.url().includes('cursor='))
   await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight))
   await nextPage
+  await main.locator('img[src*="/a59/"]').evaluate(img => img.decode())
+  assert(thumbs.some(([id]) => id === 'a59'))
   await main.getByText('48 项').waitFor()
   albums = { status: 403, json: {} }
   await open('/media/albums')
