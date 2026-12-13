@@ -58,6 +58,20 @@ test "$rc" -eq 1 && test "$(cat "$work/actions")" = create && test -f "$sentinel
   echo "FAIL m6bCreatesIsolatedRun: rc=$rc"; exit 1;
 }
 echo 'PASS m6bCreatesIsolatedRun'
+
+# 已确认隔离身份后的业务异常应返回 1，且不能继续启动浏览器。
+python3 -IB - <<'PY'
+import sys
+from unittest.mock import Mock, patch
+sys.path.insert(0, 'scripts')
+import m6b_acceptance as m6b
+drill = Mock(src_port=32001, db_port=32002)
+drill.source.return_value.json.return_value = {'role': 'ADMIN'}
+with patch.object(m6b, 'verify'):
+    assert m6b.acceptance(lambda: drill) == 1
+drill.resources.spawn.assert_not_called()
+PY
+echo 'PASS m6bRejectsUnexpectedRoleAsScenarioFailure'
 abortCleansOnlyOwnResources() {
   python3 -IB - "$sentinel" <<'PY'
 from pathlib import Path

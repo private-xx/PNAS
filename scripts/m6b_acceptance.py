@@ -39,7 +39,8 @@ def acceptance(new_drill):
     api.login('admin', drill.admin_password)
     member = api.json('POST', '/users', dict(username='live-member', displayName='临时成员',
                                              password=drill.member_password))
-    safe(member['role'] == 'MEMBER')
+    if member.get('role') != 'MEMBER':
+        return 1
     verify(drill, api)
 
     # 不传 URL、端口或数据库环境。只继承匿名管道的读端，禁用标准输入。

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { closeSync, fstatSync, readFileSync } from 'node:fs'
-import { readdir, rename, writeFile } from 'node:fs/promises'
+import { open, readdir, rename, rm } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -113,8 +113,14 @@ async function scenarios(page) {
     const path = join(process.env.QA_SHOTS, `t4a-${name}-${page.viewportSize().width}.png`)
     const image = await page.screenshot({ animations: 'disabled' })
     const tmp = `${path}.${process.pid}.tmp`
-    await writeFile(tmp, image, { flag: 'wx' })
-    await rename(tmp, path)
+    const file = await open(tmp, 'wx')
+    try {
+      try { await file.writeFile(image) } finally { await file.close() }
+      await rename(tmp, path)
+    } catch (error) {
+      await rm(tmp, { force: true })
+      throw error
+    }
   }
   async function login(admin) {
     await username.fill(admin ? 'admin' : 'live-member')
