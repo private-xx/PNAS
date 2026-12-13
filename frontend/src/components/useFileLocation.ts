@@ -46,7 +46,10 @@ export function useFileLocation() {
 
   const history = ref<Position[]>([])
   const cursor = ref(-1)
-  const canBack = computed(() => cursor.value > 0)
+  // 当前入口整体失权时，光标停在删除位置之前，错误页自身不计入历史。
+  const between = ref(false)
+  const backIndex = computed(() => between.value ? cursor.value : cursor.value - 1)
+  const canBack = computed(() => backIndex.value >= 0)
   const canForward = computed(() => cursor.value + 1 < history.value.length)
   let retry: { target: Position; index?: number } | undefined
 
@@ -55,6 +58,7 @@ export function useFileLocation() {
   }
 
   function commit(target: Position, index?: number) {
+    between.value = false
     if (index !== undefined) {
       cursor.value = index
       return
@@ -69,9 +73,11 @@ export function useFileLocation() {
   function forget(prefix: Position, index = cursor.value, unavailable = false) {
     const previous = history.value[cursor.value]
     const keep = (item: Position) => !under(item, prefix)
-    if (unavailable && previous && keep(previous)) {
-      history.value = history.value.filter(keep)
-      cursor.value = history.value.indexOf(previous)
+    if (unavailable) {
+      const before = history.value.slice(0, cursor.value + 1).filter(keep)
+      between.value = between.value || !previous || !keep(previous)
+      history.value = [...before, ...history.value.slice(cursor.value + 1).filter(keep)]
+      cursor.value = before.length - 1
       return
     }
     const past = history.value.slice(0, index + 1).filter(keep)
@@ -185,9 +191,9 @@ export function useFileLocation() {
   }
 
   return {
-    area, crumbs, current, nodes, loading, error, shareRootId, currentParentId, canCreate, uploadParentId,
+    area, crumbs, current, nodes, loading, ready, error, shareRootId, currentParentId, canCreate, uploadParentId,
     switchArea, openDir, goCrumb, backToEntry: () => recover(position()),
     reload: () => retry ? load(retry.target, { index: retry.index }) : load(position()),
-    canBack, canForward, back: () => travel(cursor.value - 1), forward: () => travel(cursor.value + 1),
+    canBack, canForward, back: () => travel(backIndex.value), forward: () => travel(cursor.value + 1),
   }
 }

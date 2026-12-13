@@ -689,3 +689,28 @@ test('后退遭拒且回退入口断网，不提前把原位置放进前进栈',
   await l.forward()
   assert.equal(l.area.value, 'trash')
 })
+
+test('当前共享入口失权后，后退到本人根不再能前进到无权入口', async () => {
+  const { location: l, tree } = await directoryTree()
+  await l.switchArea('shared')
+  await l.openDir(root)
+  tree.shared = failure(403)
+  await l.reload()
+  assert.ok(l.canBack.value)
+  await l.back()
+  assert.equal(l.area.value, 'home')
+  assert.equal(l.canForward.value, false)
+})
+
+test('当前区域失权，仍能前进到不相关的位置且不重放失效入口', async () => {
+  const { location: l, tree } = await directoryTree()
+  await l.switchArea('shared')
+  await l.switchArea('trash')
+  await l.back()
+  tree.shared = failure(404)
+  await l.reload()
+  await l.forward()
+  assert.equal(l.area.value, 'trash')
+  await l.back()
+  assert.equal(l.area.value, 'home')
+})

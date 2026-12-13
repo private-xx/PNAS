@@ -17,7 +17,7 @@ import { isAccessLost, useFileLocation, type FileArea } from '@/components/useFi
 
 const areas: Record<FileArea, string> = { home: '我的文件', shared: '共享给我', trash: '回收站' }
 const {
-  area, crumbs, current, nodes, loading, error, currentParentId, canCreate, uploadParentId,
+  area, crumbs, current, nodes, loading, ready, error, currentParentId, canCreate, uploadParentId,
   switchArea, openDir, goCrumb, backToEntry, reload, canBack, canForward, back, forward,
 } = useFileLocation()
 const navigation = useNavigation()
@@ -168,7 +168,7 @@ watch(navigation.entryId, () => { void switchArea(navigation.takeEntry()) }, { i
   </PageTools>
   <div class="files">
     <div class="toolbar">
-      <el-button text :disabled="loading" @click="reload">{{ error ? '重试' : '刷新' }}</el-button>
+      <el-button text :disabled="loading" @click="reload">{{ error && !ready ? '重试' : '刷新' }}</el-button>
     </div>
     <el-alert v-if="error" :title="error" type="warning" :closable="false" />
     <p v-if="area === 'shared' && current" class="owner">
@@ -203,7 +203,7 @@ watch(navigation.entryId, () => { void switchArea(navigation.takeEntry()) }, { i
         @click="begin(op, selected)">批量{{ labels[op] }}</el-button>
       <span v-if="!commonActions.length">所选项没有共同操作</span>
     </div>
-    <el-table v-if="!error || nodes.length" v-loading="loading" :data="nodes" size="small" @selection-change="selected = $event" :empty-text="atSharedEntry ? '暂无共享目录' : '这里什么都没有'">
+    <el-table v-if="!error || ready" v-loading="loading" :data="nodes" size="small" @selection-change="selected = $event" :empty-text="atSharedEntry ? '暂无共享目录' : '这里什么都没有'">
       <el-table-column v-if="nodes.some(selectable)" type="selection" width="36" :selectable="selectable" />
       <el-table-column label="名称" min-width="120">
         <template #default="{ row }">
