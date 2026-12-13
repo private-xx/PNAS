@@ -2,17 +2,106 @@
   box-sizing: border-box;
 }
 
+html {
+  --bg: #fff;
+  --side: #f4f7fc;
+  --ink: #1c1d21;
+  --accent: #097cfa;
+  --active: #dcecff;
+  --active-text: #0064cf;
+  --deep: #384353;
+  --sub: #626873;
+  --faint: #858b95;
+  --line: rgb(35 52 78 / 10%);
+  --divider: #e2e5eb;
+  --soft: #f4f5f7;
+  --hover: rgb(118 130 154 / 9%);
+  --chip: #f0f1f4;
+  --panel: rgb(255 255 255 / 92%);
+  --card: #fff;
+  --glass: rgb(255 255 255 / 85%);
+  --border: rgb(255 255 255 / 60%);
+  --shadow: 0 1px 3px #192e4710, 0 8px 25px #12214306;
+  --pad: clamp(32px, 3.6vw, 76px);
+  --sidewidth: clamp(218px, 17.8vw, 276px);
+  --duration: 160ms;
+}
+
+html[data-theme='dark'] {
+  --bg: #191a1d;
+  --side: #20242d;
+  --ink: #f5f5f7;
+  --accent: #0a82ff;
+  --active: #25466d;
+  --active-text: #81c0ff;
+  --deep: #ccd5e4;
+  --sub: #a8aab1;
+  --faint: #9398a1;
+  --line: rgb(222 229 244 / 12%);
+  --divider: #3c4048;
+  --soft: #282a2f;
+  --hover: rgb(202 220 255 / 11%);
+  --chip: #2e3036;
+  --panel: rgb(43 45 51 / 95%);
+  --card: #242528;
+  --glass: rgb(25 26 29 / 87%);
+  --border: rgb(255 255 255 / 18%);
+  --shadow: 0 2px 8px #0002;
+}
+
+/* 在 html 上覆盖明暗色板，包含传送到 body 的菜单、对话框与消息。 */
+html[data-theme] {
+  --el-color-primary: var(--accent);
+  --el-color-primary-light-3: color-mix(in srgb, var(--accent) 70%, var(--bg));
+  --el-color-primary-light-5: color-mix(in srgb, var(--accent) 50%, var(--bg));
+  --el-color-primary-light-7: color-mix(in srgb, var(--accent) 30%, var(--bg));
+  --el-color-primary-light-8: var(--active);
+  --el-color-primary-light-9: color-mix(in srgb, var(--accent) 10%, var(--bg));
+  --el-color-primary-dark-2: var(--active-text);
+  --el-bg-color: var(--bg);
+  --el-bg-color-page: var(--side);
+  --el-bg-color-overlay: var(--card);
+  --el-text-color-primary: var(--ink);
+  --el-text-color-regular: var(--deep);
+  --el-text-color-secondary: var(--sub);
+  --el-text-color-placeholder: var(--faint);
+  --el-border-color: var(--divider);
+  --el-border-color-light: var(--line);
+  --el-border-color-lighter: var(--line);
+  --el-fill-color-light: var(--soft);
+  --el-fill-color-blank: var(--card);
+  --el-border-radius-base: 10px;
+  --el-transition-duration: var(--duration);
+}
+
 html,
 body {
   margin: 0;
   padding: 0;
   height: 100%;
   font-family:
-    -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
+    -apple-system, BlinkMacSystemFont, 'Helvetica Neue', 'PingFang SC',
     'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
-  background: #f5f7fa;
+  font-size: 14px;
+  color: var(--ink);
+  background: var(--bg);
+  -webkit-font-smoothing: antialiased;
 }
 
 #app {
   height: 100%;
+}
+
+:focus-visible {
+  outline: 2px solid var(--active-text);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

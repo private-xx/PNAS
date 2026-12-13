@@ -2,7 +2,22 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+    <script>
+      // 在样式表和应用模块加载前决定首帧，禁用存储时跟随系统。
+      const root = document.documentElement
+      let appearance = 'system'
+      try {
+        const stored = window.localStorage.getItem('pnas.appearance')
+        if (stored === 'light' || stored === 'dark') appearance = stored
+      } catch {}
+      const dark = appearance === 'dark' || (appearance === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+      root.dataset.appearance = appearance
+      root.dataset.theme = root.style.colorScheme = dark ? 'dark' : 'light'
+      root.classList.toggle('dark', dark)
+    </script>
+    <style>html[data-theme="dark"] { background: #191a1d }</style>
+    <link rel="license" href="/src/ui/icons-LICENSE.txt" />
     <title>PNAS</title>
   </head>
   <body>
