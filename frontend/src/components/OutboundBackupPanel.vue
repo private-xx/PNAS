@@ -84,9 +84,48 @@ function observed(key: string, latest?: string) {
   const pending = waiting.value.get(key)
   if (pending && latest && latest !== pending.previous) waiting.value.delete(key)
 }
-watch(() => scrub.rows, rows => observed('scrub', rows[0]?.id))
+watch(() => scrub.rows, rows => {
+  observed('scrub', rows[0]?.id)
+  if (!waiting.value.has('scrub') && !scrubbing.value) scrubNotice.value = ''
+})
+
+// 目标摘要和历史首条都取最近开始的运行。按目标暂存先到的历史，避免切换历史或迟到的
+// 目标列表让已知运行消失。同一运行的终态优先，目标列表追平后即移除暂存。
+const historyAhead = ref(new Map<string, api.OutboundRunDto>())
+function isNewerRun(run: api.OutboundRunDto, last: api.OutboundRunDto | null) {
+  if (!last) return true
+  if (run.id === last.id) return run.status !== 'RUNNING' && last.status === 'RUNNING'
+  return Date.parse(run.startedAt) >= Date.parse(last.startedAt)
+}
+const displayedTargets = computed(() => targets.rows.map(target => {
+  const lastRun = historyAhead.value.get(target.id)
+  return lastRun ? { ...target, lastRun } : target
+}))
+const activeHistoryRun = computed(() => history.rows.find(r => r.targetId === historyId.value && r.status === 'RUNNING'))
+function isTargetPending(target: api.OutboundTargetDto) {
+  return waiting.value.has(target.id) || target.lastRun?.status === 'RUNNING' || activeHistoryRun.value?.targetId === target.id
+}
+watch(() => history.rows, rows => {
+  const run = rows[0]
+  if (!run || run.targetId !== historyId.value) return
+  const target = displayedTargets.value.find(t => t.id === run.targetId)
+  if (!target) return
+  if (historyAhead.value.get(target.id)?.id === run.id && target.lastRun?.status === run.status) {
+    historyAhead.value.set(target.id, run) // 同一次运行的进度更新，不再额外拉取目标
+    return
+  }
+  if (!isNewerRun(run, target.lastRun)) return
+  historyAhead.value.set(target.id, run)
+  observed(target.id, run.id)
+  void targets.load()
+})
 watch(() => targets.rows, (rows, old) => {
+  for (const [id, run] of historyAhead.value) {
+    const target = rows.find(t => t.id === id)
+    if (!target || !isNewerRun(run, target.lastRun)) historyAhead.value.delete(id)
+  }
   for (const target of rows) {
+    if (historyAhead.value.has(target.id)) continue
     const current = target.lastRun
     observed(target.id, current?.id)
     if (historyId.value !== target.id) continue
@@ -132,7 +171,7 @@ function closeDialog() {
 
 async function submitTarget(run?: api.OutboundTargetDto) {
   if (!active() || targetBusy.value || (!run && !mode.value)) return
-  if (run && (waiting.value.has(run.id) || run.lastRun?.status === 'RUNNING')) return
+  if (run && isTargetPending(run)) return
   const action = run ? 'run' : mode.value
   const id = run?.id ?? editingId
   const input = { ...form.value, name: form.value.name.trim(), kind: 'LOCAL_DIR' as const }
@@ -192,6 +231,7 @@ async function runScrub() {
     if (!active()) return
     if (isAxiosError(e) && e.response?.status === 403) deny()
     else if (isAxiosError(e) && e.response?.status === 409) {
+      follow('scrub', scrub.rows[0]?.id)
       scrubNotice.value = '已有完整性巡检任务正在排队或执行中'
       await scrub.load(true)
     } else scrubNotice.value = errorMessage(e, '触发完整性巡检失败')
@@ -206,11 +246,12 @@ onMounted(() => {
   timer = window.setInterval(() => {
     if (!active()) return
     for (const [key, job] of waiting.value) {
-      if (job.until <= Date.now()) waiting.value.delete(key)
+      if (job.until > Date.now()) continue
+      waiting.value.delete(key)
+      if (key === 'scrub') scrubNotice.value = '暂未发现新的巡检记录，请手动刷新确认结果。'
     }
-    const running = (t: api.OutboundTargetDto) => t.lastRun?.status === 'RUNNING'
-    if (!targetBusy.value && targets.rows.some(t => running(t) || waiting.value.has(t.id))) void targets.load()
-    if (history.rows.some(r => r.status === 'RUNNING') && !targets.rows.some(t => t.id === historyId.value && running(t))) {
+    if (!targetBusy.value && displayedTargets.value.some(isTargetPending)) void targets.load()
+    if (activeHistoryRun.value && !targets.rows.some(t => t.id === historyId.value && t.lastRun?.status === 'RUNNING')) {
       void history.load()
     }
     if (!scrubBusy.value && (scrubbing.value || waiting.value.has('scrub'))) void scrub.load()
@@ -233,11 +274,11 @@ onBeforeUnmount(stop)
       <p v-if="targets.error" class="issue" role="alert">{{ targets.error }}</p>
       <p v-if="!targets.rows.length && !targets.error" class="group empty">{{ targets.loading ? '正在加载备份目标…' : '暂无出站备份目标' }}</p>
       <div v-else-if="targets.rows.length" class="group">
-        <article v-for="target in targets.rows" :key="target.id">
+        <article v-for="target in displayedTargets" :key="target.id">
           <div class="bar">
             <div class="line"><Icon name="HardDrive" /><h3>{{ target.name }}</h3><span class="badge">{{ target.enabled ? '启用' : '停用' }}</span></div>
             <div class="line actions">
-              <button :disabled="targetBusy || waiting.has(target.id) || target.lastRun?.status === 'RUNNING'" @click="submitTarget(target)">立即备份</button>
+              <button :disabled="targetBusy || isTargetPending(target)" @click="submitTarget(target)">立即备份</button>
               <button :aria-expanded="historyId === target.id" @click="toggleHistory(target.id)">运行历史</button>
               <button :disabled="targetBusy" @click="openDialog('edit', target)">编辑</button>
               <button class="danger" :disabled="targetBusy" @click="openDialog('delete', target)">删除</button>

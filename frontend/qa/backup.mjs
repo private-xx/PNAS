@@ -98,6 +98,7 @@ function deferred(page, suffix) {
   }
 }
 await run(async ({ page, width, open, setMock, calls }) => {
+  await page.clock.install()
   await page.emulateMedia({ colorScheme: 'dark' })
   let targets = [target, { ...target, id: 'b', name: '每周副本', enabled: false, path: '/data/' + 'folder'.repeat(38), intervalHours: 168 }]
   const scrubs = [scrub, { ...scrub, id: 's2', status: 'FAILED', detail: {}, error: '读取失败' }]
@@ -146,18 +147,43 @@ await run(async ({ page, width, open, setMock, calls }) => {
   await button(row('本地归档'), '运行历史').click()
   await late.wait()
   await button(row('每周副本'), '运行历史').click()
-  await text(admin, history.error).waitFor()
+  await text(admin.locator('.history'), history.error).waitFor()
   await late.release({ json: [{ ...history, error: '过期历史' }] })
   assert.equal(await text(page, '过期历史').count(), 0)
-  await text(admin, history.error).waitFor()
+  await text(admin.locator('.history'), history.error).waitFor()
   await layout(page, width)
   await button(row('本地归档'), '立即备份').click()
   await page.getByText(/备份任务已入队/).waitFor()
   conflict = true
   await button(page, '立即巡检').click()
   await page.getByText(/已有完整性巡检任务/).waitFor()
+  const check = button(page, '立即巡检')
+  const records = page.getByRole('list', { name: '巡检记录' })
+  const refreshed = () => page.getByRole('button', { name: '刷新巡检记录', disabled: false }).waitFor()
+  await refreshed()
+  assert(await check.isDisabled(), '409 后仍是原终态记录时不能再次巡检')
+  scrubs.unshift({ ...scrub, id: 's3', status: 'RUNNING', finishedAt: null, detail: {} })
+  await page.clock.fastForward(5100)
+  await text(records, '进行中').waitFor()
+  assert(await check.isDisabled())
+  scrubs[0] = { ...scrubs[0], status: 'FAILED', finishedAt: stamp, error: '巡检中断' }
+  await page.clock.fastForward(5100)
+  await text(records, '巡检中断').waitFor()
+  assert(await check.isEnabled())
+  assert.equal(calls.filter(c => c.path.endsWith('/scrub/run')).length, 1)
+
+  // 第二次冲突始终没有新记录，等待到期后不再轮询或锁住按钮。
+  await check.click()
+  await refreshed()
+  assert(await check.isDisabled())
+  await page.clock.fastForward(65000)
+  await refreshed()
+  assert(await check.isEnabled())
+  const afterTimeout = calls.length
+  await page.clock.fastForward(5100)
+  assert(!calls.slice(afterTimeout).some(c => c.path.endsWith('/scrub/runs')))
   conflict = false
-  await button(page, '立即巡检').click()
+  await check.click()
   await page.getByText(/巡检任务已入队/).waitFor()
   assert.doesNotMatch(await page.locator('body').innerText(), /成功/)
   const dialog = page.getByRole('dialog')
@@ -333,3 +359,79 @@ await run(async ({ page, open, calls, setMock }) => {
   await refresh()
   assert(!calls.slice(n).some(c => /outbound|scrub/.test(c.path)))
 }, [1440])
+
+// 目标首屏后才启动定时任务。历史先得知运行，目标接口仍可能短暂滞后。
+async function scheduledBackup({ page, open, calls, setMock }) {
+  await page.clock.install()
+  const other = { ...target, id: 'b', name: '异地副本' }
+  const scheduled = { ...history, id: 'h2', triggerMode: 'SCHEDULED', status: 'RUNNING',
+    startedAt: '2026-12-12T09:00:00Z', finishedAt: null, error: null }
+  let latest = history, entry = scheduled
+  mock(setMock, 'ADMIN', api => {
+    if (api === '/devices' || api === '/backup/runs' || api === '/backup/scrub/runs') return { json: [] }
+    if (api === outbound) return { json: [{ ...target, lastRun: latest }, other] }
+    if (api === outbound + '/a/runs') return { json: [entry, history] }
+    if (api === outbound + '/b/runs') return { json: [] }
+  })
+  await open('/backup')
+  const row = name => page.locator('.outbound-backup article').filter({ has: text(page, name) })
+  const a = row(target.name), b = row(other.name)
+  const start = button(a, '立即备份')
+  const summary = a.locator('p.line')
+  await text(summary, '执行失败').waitFor()
+  await button(a, '运行历史').click()
+  await text(a.locator('.history'), '进行中').waitFor()
+  assert(await start.isDisabled(), '历史已经在运行，不能再次备份')
+  await text(summary, '进行中').waitFor()
+  assert(await button(b, '立即备份').isEnabled())
+  await button(b, '运行历史').click()
+  await text(b, '暂无出站备份运行记录').waitFor()
+  assert(await start.isDisabled(), '切换历史不能解除原目标的防重')
+  assert(await button(b, '立即备份').isEnabled())
+  latest = scheduled
+  const nextList = page.waitForResponse(r => r.url().endsWith(outbound))
+  await page.clock.fastForward(5100)
+  await (await nextList).finished()
+  await text(summary, '进行中').waitFor()
+  assert.equal(await b.getByText('进行中').count(), 0)
+  await button(a, '运行历史').click()
+  await text(a.locator('.history'), '进行中').waitFor()
+  // 本轮目标接口仍返回进行中，但同一运行在历史中已结束，不得退回旧状态。
+  entry = { ...scheduled, status: 'SUCCESS', finishedAt: '2026-12-12T09:04:00Z' }
+  await page.clock.fastForward(5100)
+  await text(a.locator('.history'), '成功').waitFor()
+  await page.getByRole('button', { name: '刷新备份目标', disabled: false }).waitFor()
+  assert(await start.isEnabled(), '历史终态不能残留防重标记')
+  await text(summary, '成功').waitFor()
+  latest = entry
+  const done = calls.length
+  await page.clock.fastForward(5100)
+  assert(!calls.slice(done).some(c => c.path.includes('/outbound/')))
+}
+await run(scheduledBackup, [1440, 360])
+
+async function quietRefresh({ page, open, setMock }) {
+  await page.clock.install()
+  const initial = Promise.withResolvers(), gate = Promise.withResolvers()
+  let delay = false
+  mock(setMock, 'USER', async api => {
+    if (api !== '/devices' && api !== '/backup/runs') return
+    await (delay ? gate : initial).promise
+    return { json: [] }
+  })
+  await open('/backup')
+  try {
+    await text(page, '正在加载设备…').waitFor()
+    await text(page, '正在加载运行记录…').waitFor()
+  } finally { initial.resolve() }
+  await text(page, '暂无备份设备').waitFor()
+  await text(page, '暂无运行记录').waitFor()
+  delay = true
+  try {
+    const requests = ['/devices', '/backup/runs'].map(path => page.waitForRequest(r => new URL(r.url()).pathname.endsWith(path)))
+    await page.clock.fastForward(5100)
+    await Promise.all(requests)
+    assert.deepEqual(await page.locator('.backup .empty').allTextContents(), ['暂无备份设备', '暂无运行记录'], '静默刷新不应切回加载文案')
+  } finally { gate.resolve() }
+}
+await run(quietRefresh, [1440, 360])

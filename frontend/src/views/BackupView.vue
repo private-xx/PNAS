@@ -174,7 +174,7 @@ onBeforeUnmount(() => {
           <button aria-label="刷新设备" :disabled="devices.loading || saving" @click="devices.load()"><Icon name="RotateCcw" />刷新</button>
         </div>
         <p v-if="devices.error" class="issue" role="alert">{{ devices.error }}</p>
-        <p v-if="!devices.rows.length && !devices.error" class="group empty">{{ devices.loading ? '正在加载设备…' : '暂无备份设备' }}</p>
+        <p v-if="!devices.rows.length && !devices.error" class="group empty">{{ devices.loaded ? '暂无备份设备' : '正在加载设备…' }}</p>
         <div v-else-if="devices.rows.length" class="group">
           <article v-for="device in devices.rows" :key="device.id" class="device">
             <span class="symbol"><Icon :name="device.platform === 'MAC' ? 'Laptop' : 'Monitor'" /></span>
@@ -196,7 +196,7 @@ onBeforeUnmount(() => {
           <button aria-label="刷新运行记录" :disabled="runs.loading" @click="runs.load()"><Icon name="RotateCcw" />刷新</button>
         </div>
         <p v-if="runs.error" class="issue" role="alert">{{ runs.error }}</p>
-        <p v-if="!timeline.length && !runs.error" class="group empty">{{ runs.loading ? '正在加载运行记录…' : '暂无运行记录' }}</p>
+        <p v-if="!timeline.length && !runs.error" class="group empty">{{ runs.loaded ? '暂无运行记录' : '正在加载运行记录…' }}</p>
         <ol v-else-if="timeline.length" class="group timeline" aria-label="运行时间线">
           <li v-for="run in timeline" :key="run.id" :data-status="run.status">
             <div class="bar"><div class="line"><h3>{{ names.get(run.deviceId) ?? run.deviceId.slice(0, 8) }}</h3><span class="meta">{{ modes[run.mode] }}</span></div>
