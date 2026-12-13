@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onMounted, onUnmounted, ref } from 'vue'
+import { computed, h, onMounted, onBeforeUnmount, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import * as backupApi from '@/api/backup'
 import { errorMessage } from '@/api/http'
@@ -26,6 +26,9 @@ const createForm = ref<{ name: string; platform: backupApi.DevicePlatform }>({
 
 let timer: number | undefined
 let disposed = false
+let showingToken = false
+const generation = session.generation
+const active = () => !disposed && session.generation === generation
 
 const platformOptions: { label: string; value: backupApi.DevicePlatform }[] = [
   { label: 'macOS', value: 'MAC' },
@@ -103,12 +106,15 @@ function deviceName(deviceId: string): string {
 }
 
 async function loadDevices(silent = false): Promise<void> {
-  if (disposed) return
+  if (!active()) return
   if (!silent) devicesLoading.value = true
   try {
-    devices.value = await backupApi.listDevices()
+    const rows = await backupApi.listDevices()
+    if (!active()) return
+    devices.value = rows
     devicesError.value = ''
   } catch (e) {
+    if (!active()) return
     devicesError.value = errorMessage(e, '加载设备失败')
     if (!silent) ElMessage.error(devicesError.value)
   } finally {
@@ -117,12 +123,15 @@ async function loadDevices(silent = false): Promise<void> {
 }
 
 async function loadRuns(silent = false): Promise<void> {
-  if (disposed) return
+  if (!active()) return
   if (!silent) runsLoading.value = true
   try {
-    runs.value = await backupApi.listRuns(50)
+    const rows = await backupApi.listRuns(50)
+    if (!active()) return
+    runs.value = rows
     runsError.value = ''
   } catch (e) {
+    if (!active()) return
     runsError.value = errorMessage(e, '加载运行记录失败')
     if (!silent) ElMessage.error(runsError.value)
   } finally {
@@ -144,6 +153,7 @@ function openCreate(): void {
 }
 
 async function copyToken(token: string): Promise<void> {
+  if (!active()) return
   let ok = false
   try {
     if (navigator.clipboard?.writeText) {
@@ -153,6 +163,7 @@ async function copyToken(token: string): Promise<void> {
   } catch {
     ok = false
   }
+  if (!active()) return
   if (!ok) {
     // 非安全上下文时回退到隐藏 textarea + execCommand。
     try {
@@ -177,6 +188,7 @@ async function copyToken(token: string): Promise<void> {
 }
 
 async function submitCreate(): Promise<void> {
+  if (!active() || creating.value) return
   const name = createForm.value.name.trim()
   if (!name) {
     ElMessage.error('请输入设备名称')
@@ -185,11 +197,13 @@ async function submitCreate(): Promise<void> {
   creating.value = true
   try {
     const created = await backupApi.createDevice(name, createForm.value.platform)
+    if (!active()) return
     showCreate.value = false
     await loadDevices(true)
-    await showToken(created.token)
+    // 刷新失败也会正常返回，此时页面或会话可能已经切换。
+    if (active()) await showToken(created.token)
   } catch (e) {
-    ElMessage.error(errorMessage(e, '新建设备失败'))
+    if (active()) ElMessage.error(errorMessage(e, '新建设备失败'))
   } finally {
     creating.value = false
   }
@@ -229,6 +243,7 @@ async function showToken(token: string): Promise<void> {
     ]),
   ])
   try {
+    showingToken = true
     await ElMessageBox.alert(message, '设备创建成功', {
       confirmButtonText: '我已保存令牌',
       type: 'success',
@@ -236,6 +251,8 @@ async function showToken(token: string): Promise<void> {
     })
   } catch {
     // 用户直接关闭对话框:设备已创建成功,不应误报创建失败。
+  } finally {
+    showingToken = false
   }
 }
 
@@ -250,11 +267,13 @@ async function revoke(device: backupApi.DeviceDto): Promise<void> {
     return
   }
   try {
+    if (!active()) return
     await backupApi.revokeDevice(device.id)
+    if (!active()) return
     ElMessage.success('设备已吊销')
     await loadDevices(true)
   } catch (e) {
-    ElMessage.error(errorMessage(e, '吊销设备失败'))
+    if (active()) ElMessage.error(errorMessage(e, '吊销设备失败'))
   }
 }
 
@@ -263,8 +282,9 @@ onMounted(() => {
   timer = window.setInterval(() => void refreshSilently(), AUTO_REFRESH_MS)
 })
 
-onUnmounted(() => {
+onBeforeUnmount(() => {
   disposed = true
+  if (showingToken) ElMessageBox.close()
   window.clearInterval(timer)
 })
 </script>

@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRoute } from 'vue-router'
+import PageTools from '@/ui/PageTools.vue'
+import Icon from '@/ui/Icon.vue'
 import { useSessionStore } from '@/stores/session'
 import { maintenance, maintenanceSummary, maintenanceType } from '@/components/adminWorkflows'
 import * as jobsApi from '@/api/jobs'
@@ -25,6 +27,8 @@ let timer: number | undefined
 let reloadInFlight = false
 let pendingReload: { silent: boolean } | null = null
 let disposed = false
+const generation = session.generation
+const active = () => !disposed && session.generation === generation && session.isAdmin
 
 const stateOptions: { label: string; value: jobsApi.JobState }[] = [
   { label: '排队中', value: 'QUEUED' },
@@ -68,7 +72,7 @@ function formatTime(iso: string | null): string {
 }
 
 async function reload(silent = false): Promise<void> {
-  if (disposed || !session.isAdmin) return
+  if (!active()) return
   // 已有请求在飞:排队一次(非静默优先),等它结束后立即补拉,避免刷新被丢弃。
   if (reloadInFlight) {
     pendingReload = { silent: (pendingReload?.silent ?? true) && silent }
@@ -81,18 +85,19 @@ async function reload(silent = false): Promise<void> {
   try {
     const result = await jobsApi.listJobs(requestedState || undefined)
     // 筛选在请求期间被切换时丢弃旧结果,由排队的 reload 按新筛选拉取。
-    if (!disposed && session.isAdmin && requestedState === state.value) {
+    if (active() && requestedState === state.value) {
       loadError.value = ''
       jobs.value = result
     }
   } catch (e) {
+    if (!active()) return
     loadError.value = errorMessage(e, '加载任务失败')
   } finally {
     reloadInFlight = false
     if (!silent) loading.value = false
     const pending = pendingReload
     pendingReload = null
-    if (pending && !disposed) {
+    if (pending && active()) {
       void reload(pending.silent)
     }
   }
@@ -115,7 +120,7 @@ function canCancel(job: jobsApi.JobDto) {
 }
 
 async function control(job: jobsApi.JobDto, retry: boolean) {
-  if (action.value || !session.isAdmin) return
+  if (action.value || !active()) return
   action.value = job.id
   const type = maintenanceType(job)
   try {
@@ -130,17 +135,19 @@ async function control(job: jobsApi.JobDto, retry: boolean) {
       confirming = false
       if (!confirmed) return
     }
-    if (disposed || !session.isAdmin) return
+    if (!active()) return
     const current = jobs.value.find(row => row.id === job.id)
     if (!current || !(retry ? canRetry(current) : canCancel(current))) {
       ElMessage.warning('任务状态已变化，请刷新后核对')
       return
     }
     const updated = await (retry ? jobsApi.retryJob(job.id) : jobsApi.cancelJob(job.id))
+    if (!active()) return
     patchJob(updated)
     ElMessage.success(retry ? '已重新排队' : '已取消')
     await reload()
   } catch (e) {
+    if (!active()) return
     ElMessage.error(errorMessage(e, retry ? '重试失败' : '取消失败'))
   } finally {
     action.value = ''
@@ -148,12 +155,15 @@ async function control(job: jobsApi.JobDto, retry: boolean) {
 }
 
 async function reindex(): Promise<void> {
+  if (!active() || reindexing.value) return
   reindexing.value = true
   try {
     const { jobId } = await mediaApi.reindexMedia()
+    if (!active()) return
     ElMessage.success(`已触发重建媒体索引(${jobId.slice(0, 8)}…)`)
     await reload()
   } catch (e) {
+    if (!active()) return
     // 非管理员会收到 403,优先展示后端返回的消息。
     ElMessage.error(errorMessage(e, '重建媒体索引失败(需要管理员权限)'))
   } finally {
@@ -166,7 +176,7 @@ onMounted(() => {
   timer = window.setInterval(() => void reload(true), AUTO_REFRESH_MS)
 })
 
-onUnmounted(() => {
+onBeforeUnmount(() => {
   disposed = true
   if (confirming) ElMessageBox.close()
   window.clearInterval(timer)
@@ -175,6 +185,11 @@ onUnmounted(() => {
 
 <template>
   <div v-if="session.isAdmin" class="jobs">
+    <PageTools>
+      <template #path>
+        <div class="job-path"><span>管理</span><Icon name="ChevronRight" />任务</div>
+      </template>
+    </PageTools>
     <div class="toolbar">
       <el-select v-if="!target" v-model="state" placeholder="全部状态" style="width: 160px" @change="reload()">
         <el-option label="全部" value="" />
@@ -217,6 +232,9 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.job-path { display: flex; align-items: center; gap: 9px; font-size: 13px; font-weight: 500; }
+.job-path span { color: var(--sub); }
+.job-path svg { width: 14px; color: var(--faint); }
 .jobs {
   padding: 1rem;
   max-width: 100%;

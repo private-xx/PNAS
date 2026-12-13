@@ -87,7 +87,7 @@ function close() {
   panel.value?.close()
   reset()
   unreadOnly.value = false
-  countId++
+  // 铃铛属于常驻顶栏，关闭面板不应废弃已读操作触发的计数刷新。
 }
 function filter() {
   unreadOnly.value = !unreadOnly.value
@@ -129,6 +129,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   disposed = true
+  countId++
   window.clearInterval(timer)
   close()
 })

@@ -3,8 +3,8 @@ import Icon from './Icon.vue'
 </script>
 
 <template>
-  <Teleport v-if="$slots.path" to="#page-path"><slot name="path" /></Teleport>
-  <Teleport v-if="$slots.search" to="#page-search">
+  <Teleport defer v-if="$slots.path" to="#page-path"><slot name="path" /></Teleport>
+  <Teleport defer v-if="$slots.search" to="#page-search">
     <div class="search">
       <Icon name="Search" />
       <slot name="search" />

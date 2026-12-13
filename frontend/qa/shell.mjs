@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { run } from './harness.mjs'
 
-await run(async ({ page, width, open, setMock, calls, fit }) => {
+if (!process.argv.includes('--review')) await run(async ({ page, width, open, setMock, calls, fit }) => {
   const desktop = width >= 990
   const phone = width <= 740
   const button = name => page.getByRole('button', { name, exact: true })
@@ -215,3 +215,88 @@ await run(async ({ page, width, open, setMock, calls, fit }) => {
   await page.getByText('tester', { exact: true }).waitFor()
   await shot('admin')
 }, [1440, 1024, 820, 390, 360])
+
+// node qa/shell.mjs --review：只跑首次挂载与三个延迟响应交互，不依赖截图或页面注入。
+await run(async ({ page, open, setMock }) => {
+  const button = name => page.getByRole('button', { name, exact: true })
+  const observed = {}
+  let username = 'operator'
+  let read = false
+  let created = false
+  function deferred(path) {
+    const gate = Promise.withResolvers()
+    const started = Promise.withResolvers()
+    return {
+      async hold(response) {
+        started.resolve()
+        await gate.promise
+        return response
+      },
+      started: started.promise,
+      async release() {
+        const received = page.waitForResponse(res => new URL(res.url()).pathname === path)
+        gate.resolve()
+        await (await received).finished()
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      },
+    }
+  }
+  const count = deferred('/api/v1/notifications/unread-count')
+  const job = deferred('/api/v1/media/reindex')
+  const devices = deferred('/api/v1/devices')
+  setMock(({ method, path, request }) => {
+    switch (`${method} ${path}`) {
+      case 'GET /api/v1/auth/session':
+        return { json: { username, displayName: '', role: username === 'operator' ? 'ADMIN' : 'USER' } }
+      case 'POST /api/v1/auth/logout': return { status: 204 }
+      case 'POST /api/v1/auth/login': username = request.postDataJSON().username; return { status: 204 }
+      case 'GET /api/v1/nodes/home': return { json: { id: 'root' } }
+      case 'GET /api/v1/nodes':
+      case 'GET /api/v1/jobs':
+      case 'GET /api/v1/backup/runs': return { json: [] }
+      case 'POST /api/v1/media/reindex': return job.hold({ json: { jobId: 'test-job' } })
+      case 'GET /api/v1/devices': return created ? devices.hold({ status: 503 }) : { json: [] }
+      case 'POST /api/v1/devices': created = true; return { json: { token: 'fixture-only' } }
+      case 'GET /api/v1/notifications/unread-count':
+        if (username !== 'operator') return { json: { unreadCount: 0 } }
+        return read ? count.hold({ json: { unreadCount: 0 } }) : { json: { unreadCount: 1 } }
+      case 'GET /api/v1/notifications': return { json: { nextCursor: null, items: [
+        { id: 'note', title: '测试', category: '测试', level: 'INFO', readAt: null, createdAt: '2026-12-12T08:00:00Z' },
+      ] } }
+      case 'POST /api/v1/notifications/note/read':
+        read = true
+        return { json: { id: 'note', readAt: '2026-12-12T09:00:00Z' } }
+    }
+  })
+  async function switchTo(name) {
+    await button('退出登录').click()
+    await page.locator('[autocomplete=username]').fill(name)
+    await page.locator('[autocomplete=current-password]').fill('test-only')
+    await button('登录').click()
+    await page.waitForURL('/')
+    await page.getByText(name, { exact: true }).waitFor()
+  }
+  await open('/admin/jobs')
+  await button('重建媒体索引').waitFor()
+  observed.path = (await page.locator('#page-path').textContent()).replace(/\s/g, '')
+  await button('通知，1 条未读').click()
+  await button('标为已读').click()
+  await count.started
+  await button('关闭通知').click()
+  await count.release()
+  observed.bell = await page.locator('.bell').getAttribute('aria-label')
+  await button('重建媒体索引').click()
+  await job.started
+  await switchTo('member-one')
+  await job.release()
+  observed.jobMessages = await page.locator('.el-message').count()
+  await page.getByRole('navigation', { name: '主导航' }).getByText('备份').click()
+  await button('新建设备').click()
+  await page.getByPlaceholder('例如 MacBook Pro').fill('测试设备')
+  await button('创建').click()
+  await devices.started
+  await switchTo('member-two')
+  await devices.release()
+  observed.tokenDialogs = await page.locator('.backup-token-dialog').count()
+  assert.deepEqual(observed, { path: '管理任务', bell: '通知', jobMessages: 0, tokenDialogs: 0 })
+}, [1440])
