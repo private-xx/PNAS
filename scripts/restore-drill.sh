@@ -632,7 +632,11 @@ class Gen {
 
 
 def isolated(args):
-    safe(args in ([], ["--m6a"], ["--m6a", "--regression"]))
+    live = args == ["--m6b"]
+    safe(live or args in ([], ["--m6a"], ["--m6a", "--regression"]))
+    if live:
+        from m6b_acceptance import acceptance, check_environment
+        shots = check_environment()
     clean_environment()
     signal.signal(signal.SIGINT, interrupt)
     signal.signal(signal.SIGTERM, interrupt)
@@ -644,6 +648,10 @@ def isolated(args):
                               PNAS_DRILL_DST_PORT=str(port()))
             return Drill(run)
 
+        if live:
+            if shots:
+                os.environ["QA_SHOTS"] = shots
+            return acceptance(new_drill)
         if args:
             from m6a_acceptance import acceptance
             return acceptance(new_drill, len(args) == 2)

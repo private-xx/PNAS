@@ -30,7 +30,34 @@ done
 rejectExternalTargets bash "$entry" http://invalid.invalid
 rejectExternalTargets bash "$entry" --regression --data-dir "$work"
 rejectExternalTargets PNAS_DRILL_DB_CONTAINER=unmarked bash scripts/restore-drill.sh
+live=scripts/restore-drill.sh
+rejectExternalTargets bash "$live" --m6b http://invalid.invalid
+rejectExternalTargets bash "$live" --m6b --regression
+rejectExternalTargets bash "$live" --m6b --m6b
+for key in BASE BASE_URL DB_URL DOCKER_HOST PNAS_DRILL_SRC_PORT PNAS_DRILL_DB_CONTAINER SERVER_PORT \
+           M6B_URL M6B_PORT M6B_FD QA_BASE_URL QA_SHOTS VITE_API_URL PLAYWRIGHT_WS_ENDPOINT NODE_OPTIONS; do
+  rejectExternalTargets "$key=$sentinel" bash "$live" --m6b
+done
+rejectExternalTargets node frontend/qa/live.mjs http://invalid.invalid
+rejectExternalTargets node frontend/qa/live.mjs <<<'{"port":18080}'
+rejectExternalTargets M6B_FD=3 node frontend/qa/live.mjs 3<"$sentinel"
 echo 'PASS rejectExternalTargets'
+# 假 Docker 只记动作，不输出环境和参数。单独的 --m6b 必须走到新建且不可回退。
+cat >"$work/docker" <<'SH'
+#!/bin/bash
+action=unexpected
+if [[ $1 == create && $2 == --pull=never && $3 == --name && $4 =~ ^pnas-[0-9a-f]{32}$ &&
+      $5 == --label && $6 == "pnas.m6a.run=${4#pnas-}" && $7 == -p && $8 == 127.0.0.1::5432 &&
+      ${!#} == postgres:16-alpine ]]; then action=create; fi
+echo "$action" >>"${0%/*}/actions"
+exit 90
+SH
+rc=0
+PATH="$work:$PATH" bash "$live" --m6b >"$work/result" 2>&1 || rc=$?
+test "$rc" -eq 1 && test "$(cat "$work/actions")" = create && test -f "$sentinel" || {
+  echo "FAIL m6bCreatesIsolatedRun: rc=$rc"; exit 1;
+}
+echo 'PASS m6bCreatesIsolatedRun'
 abortCleansOnlyOwnResources() {
   python3 -IB - "$sentinel" <<'PY'
 from pathlib import Path
