@@ -22,6 +22,7 @@ const detail = ref<AssetDetail>()
 const original = ref('')
 const ready = ref(false)
 const failed = ref(false)
+const rangeVerified = ref(false)
 const rotation = ref(0)
 
 // 续页可能在前面插入同日项目。只有调用方换下标才换 ID，重排仅同步新下标。
@@ -83,7 +84,7 @@ watch(() => current.value?.assetId, (id, _, cleanup) => {
   start = undefined
   rotation.value = 0
   detail.value = undefined
-  ready.value = failed.value = false
+  ready.value = failed.value = rangeVerified.value = false
   original.value = ''
   if (!id) return
   const controller = new AbortController()
@@ -122,7 +123,11 @@ watch(() => current.value?.assetId, (id, _, cleanup) => {
     checkVideo = () => {
       if (!active()) return
       http.get(url, { baseURL: '', signal, headers: { Range: 'bytes=0-0' }, responseType: 'blob' })
-        .then(() => { if (active()) failed.value = true }).catch(reject)
+        .then(() => {
+          if (!active()) return
+          rangeVerified.value = true
+          failed.value = true
+        }).catch(reject)
     }
   } else {
     http.get<Blob>(url, { baseURL: '', signal, responseType: 'blob' }).then(({ data }) => {
@@ -176,7 +181,7 @@ watch([strip, () => props.items], ([root], _, cleanup) => {
           <small>{{ metaText }}</small>
         </div>
         <button v-if="current.kind === 'IMAGE'" aria-label="旋转" title="向左旋转" @click="rotation -= 90"><Icon name="RotateCcw" /></button>
-        <a v-if="detail || ready || original" :href="mediaContentUrl(current.assetId)" :download="current.name"
+        <a v-if="detail || ready || original || rangeVerified" :href="mediaContentUrl(current.assetId)" :download="current.name"
           aria-label="下载原件" title="下载原件"><Icon name="Download" /></a>
         <button autofocus aria-label="关闭预览" title="关闭预览 (Esc)" @click="close"><Icon name="X" /></button>
       </header>
@@ -248,7 +253,7 @@ button:disabled { opacity: .35; cursor: default; }
 @media (max-width: 740px) {
   header { height: 66px; padding: 0 10px 0 16px; gap: 0; }
   strong { font-size: 13px; }
-  small { font-size: 11px; line-height: 14px; }
+  small { font-size: 12px; line-height: 16px; }
   button, a { width: 44px; height: 44px; background-clip: content-box; padding: 5px; }
   .stage { inset: calc(69px + var(--top)) 8px calc(114px + var(--bottom)); }
   .prev, .next { top: auto; bottom: calc(68px + var(--bottom)); transform: none; padding: 4px; }

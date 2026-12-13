@@ -21,7 +21,8 @@ await run(async ({ page, ctx, width, open, setMock, calls, fit }) => {
   const asset = id => `/api/v1/media/assets/a${id}`
   const listing = '/api/v1/media/timeline'
   const contents = () => calls.filter(c => c.path.endsWith('/content')).map(c => c.path)
-  setMock(({ path, url }) => {
+  let decodeFailure = false
+  setMock(({ path, url, request }) => {
     if (path === '/api/v1/auth/session') return { json: { username: 'tester', role: 'USER' } }
     if (path === '/api/v1/notifications/unread-count') return { json: { unreadCount: 0 } }
     if (path === listing) return url.searchParams.has('cursor') ? more.promise : { json: data }
@@ -32,12 +33,16 @@ await run(async ({ page, ctx, width, open, setMock, calls, fit }) => {
     const i = Number(match[1])
     if (match[2] === 'thumb') return badThumb && i === 1 ? { status: 500 } : picture(i)
     if (match[2] === 'content') {
+      if (i === 7 && decodeFailure && request.headers().range === 'bytes=0-0') {
+        return { status: 206, headers: { 'Content-Range': 'bytes 0-0/3' }, body: 'a' }
+      }
       if (i === 7) return video.promise
       if (i === broken) return { contentType: 'image/jpeg', body: 'invalid' }
       if (i === 3 && original) return original.promise
       if (i === 11) return { status: 404 }
       return picture(i)
     }
+    if (i === 7 && decodeFailure) return { status: 500, json: {} }
     if (i === 5 && stale) return stale.promise
     return i === denied ? { status: 403, json: {} } : { json: { ...rows[i], width: 2400, height: 1600 } }
   })
@@ -152,6 +157,16 @@ await run(async ({ page, ctx, width, open, setMock, calls, fit }) => {
   assert.equal(await download.getAttribute('href'), `${asset(9)}/content`)
   await button('关闭预览').click()
   await viewer.waitFor({ state: 'hidden' })
+
+  // 无元数据也能凭成功的 Range 复核保留授权下载。
+  decodeFailure = true
+  video = { promise: Promise.resolve({ contentType: 'video/mp4', body: 'bad' }) }
+  await tile(7).click()
+  await viewer.getByText(/无法播放/).waitFor()
+  assert.equal(await download.count(), 1)
+  assert.equal(await download.getAttribute('href'), `${asset(7)}/content`)
+  await close()
+  decodeFailure = false
 
   // 详情 403 和原件 404 分别清旧内容、重读；同 ID 曾失败的缩略图可以恢复。
   badThumb = false
