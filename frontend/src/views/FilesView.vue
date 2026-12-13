@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { onBeforeRouteLeave } from 'vue-router'
+import { onBeforeRouteLeave, useRouter, type RouteLocationNormalized } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import * as nodesApi from '@/api/nodes'
 import { errorMessage } from '@/api/http'
@@ -105,42 +105,66 @@ function batchLost(results: BatchResult[]) {
   lostResults.value = results.map((row, i) => `第 ${i + 1} 项：${statuses[row.status]}`).join('；')
 }
 
-// 守卫确认后到组件卸载前，仍可能收到提交回执；只结算队列，不再触发目录请求。
-let leaving = false
-const canRefresh = (parentId: string) => !leaving && active() && parentId === currentParentId.value
-const { tasks, hasPending, interrupt, enqueue, retryTask, cancelTask, clearFinished } = useUploader(
-  () => uploadParentId.value,
-  parentId => { if (canRefresh(parentId)) void reload() },
-  (parentId, reason) => {
-    if (canRefresh(parentId) && isAccessLost(reason)) void backToEntry()
-  },
-  // 导航会替换路径数组；同一视图的刷新只更新数组内的目录能力。
-  crumbs,
-)
-
+// 确认时立即封住旧队列；导航未成功时创建新队列，绝不重新启动旧 worker。
+const router = useRouter()
+type Departure = RouteLocationNormalized | 'logout'
+const leaving = shallowRef<Departure>()
+function createUploader() {
+  const canRefresh = (parentId: string) => active() && !leaving.value && parentId === currentParentId.value
+  return useUploader(
+    () => uploadParentId.value,
+    parentId => { if (canRefresh(parentId)) void reload() },
+    (parentId, reason) => {
+      if (canRefresh(parentId) && isAccessLost(reason)) void backToEntry()
+    },
+    crumbs,
+  )
+}
+const uploader = shallowRef(createUploader())
+const tasks = computed(() => uploader.value.tasks.value)
+const hasPending = computed(() => uploader.value.hasPending.value)
 const picker = ref<HTMLDialogElement>()
 const leaveDialog = ref<HTMLDialogElement>()
-let decide: ((leave: boolean) => void) | undefined
+const pendingLeave = shallowRef<{ target: Departure; resolve: (leave: boolean) => void }>()
 
 function answer(leave: boolean) {
-  leaveDialog.value?.close()
-  leaving = leave && active()
-  if (leaving) void interrupt()
-  decide?.(leaving)
-  decide = undefined
+  const pending = pendingLeave.value
+  if (!pending) return
+  pendingLeave.value = undefined
+  if (leave && active() && !busy.value) {
+    leaving.value = pending.target
+    void uploader.value.interrupt()
+  } else leaveDialog.value?.close()
+  pending.resolve(!!leaving.value)
 }
 
-onBeforeRouteLeave(() => {
+function confirmLeave(target: Departure) {
   if (!active()) return true
   if (busy.value) return false
+  if (leaving.value) {
+    // 守卫重定向仍属于同一次已同意的离页。
+    return target !== 'logout' && target.redirectedFrom === leaving.value
+  }
   if (!hasPending.value) return true
   return new Promise<boolean>(resolve => {
     // 连续后退只保留最后一次导航，不叠加弹窗。
-    decide?.(false)
-    decide = resolve
+    pendingLeave.value?.resolve(false)
+    pendingLeave.value = { target, resolve }
     leaveDialog.value?.showModal()
   })
-})
+}
+
+function restore(to: RouteLocationNormalized, cancelled = false) {
+  if (!active() || !leaving.value || (leaving.value !== to && leaving.value !== to.redirectedFrom)) return
+  leaving.value = undefined
+  uploader.value = createUploader()
+  leaveDialog.value?.close()
+  if (cancelled) ElMessage.warning('导航已取消，上传已中断，请重新选择文件')
+}
+onBeforeRouteLeave(to => confirmLeave(to))
+navigation.beforeLogout = () => confirmLeave('logout')
+const removeError = router.onError((_, to) => restore(to))
+const removeAfter = router.afterEach((to, _, failure) => { if (failure) restore(to, true) })
 
 const preventLeave = computed(() => active() && (busy.value || hasPending.value))
 function beforeUnload(event: BeforeUnloadEvent) {
@@ -155,8 +179,11 @@ watch(preventLeave, (pending, _, cleanup) => {
 }, { flush: 'sync' })
 onBeforeUnmount(() => {
   disposed = true
+  navigation.beforeLogout = undefined
+  removeError()
+  removeAfter()
   answer(false)
-  void interrupt()
+  void uploader.value.interrupt()
 })
 
 function clearOperations() {
@@ -194,7 +221,7 @@ watch([loading, nodes], () => {
   }
   if (pending?.started) {
     if (loadFailed.value) return // 网络错误不等于撤权，核实成功前禁止重试。
-    // 刷新可能先于冲突回执。保留本批失效的源 ID，由弹窗与实际可重试项取交集。
+    // 刷新可能先于操作回执。由弹窗结合最终结果排除已成功移出的源。
     for (const row of pending.rows) {
       if (!valid(row, pending.op)) pending.invalidSources.add(row.id)
     }
@@ -284,7 +311,7 @@ async function saveName() {
 function addFiles(files?: FileList | null) {
   if (!active() || !uploadParentId.value || !files?.length) return
   picker.value?.close()
-  void enqueue(files)
+  void uploader.value.enqueue(files)
 }
 
 function onFilesPicked(event: Event) {
@@ -366,11 +393,12 @@ watch(navigation.entryId, () => {
     </div>
     <dialog ref="leaveDialog" class="upload-dialog" aria-labelledby="leave-title" aria-describedby="leave-note"
       @cancel.prevent="answer(false)">
-      <h2 id="leave-title">中断上传并离开？</h2>
-      <p id="leave-note">离开后会停止上传。回到原目录重新选择相同文件，可以从已上传的分块继续。已提交的文件仍可能完成上传。</p>
-      <footer>
+      <h2 id="leave-title">{{ (leaving ?? pendingLeave?.target) === 'logout' ? '中断上传并退出？' : '中断上传并离开？' }}</h2>
+      <p v-if="leaving" id="leave-note" role="status">上传已中断，正在离开…</p>
+      <p v-else id="leave-note">离开后会停止上传。回到原目录重新选择相同文件，可以从已上传的分块继续。已提交的文件仍可能完成上传。</p>
+      <footer v-if="!leaving">
         <button autofocus @click="answer(false)">留在此页</button>
-        <button class="interrupt" @click="answer(true)">中断并离开</button>
+        <button class="interrupt" @click="answer(true)">{{ pendingLeave?.target === 'logout' ? '中断并退出' : '中断并离开' }}</button>
       </footer>
     </dialog>
     <div v-if="error" class="notice" role="alert">
@@ -413,7 +441,7 @@ watch(navigation.entryId, () => {
     <ShareDialog v-if="sharing" :node="sharing" :source-ready="ready"
       @busy-change="dialogBusy = $event" @close="sharing = null" @lost="backToEntry" />
 
-    <UploadQueue v-if="tasks.length" :tasks="tasks" @retry="retryTask" @cancel="cancelTask" @clear="clearFinished" />
+    <UploadQueue v-if="tasks.length" :tasks="tasks" @retry="uploader.retryTask" @cancel="uploader.cancelTask" @clear="uploader.clearFinished" />
   </div>
 </template>
 

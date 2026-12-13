@@ -150,7 +150,7 @@ export function useUploader(
   // 每批入队共享一份在途快照，处理指纹晚于旧回执、甚至尚未领取的情况。
   const overlaps = new WeakMap<UploadTask, ReadonlyMap<string, Submission>>()
   let viewGeneration = 0
-  if (view) watch(view, () => { viewGeneration++ }, { flush: 'sync' })
+  const stopView = view && watch(view, () => { viewGeneration++ }, { flush: 'sync' })
 
   function finishTask(task: UploadTask, fp: string): void {
     completedThrough.set(fp, queueNo)
@@ -267,6 +267,7 @@ export function useUploader(
       }
     }
     await Promise.all(workers)
+    stopView?.()
   }
 
   async function work() {

@@ -151,6 +151,19 @@ await run(async ({ page, width, open, setMock, calls, fit }) => {
     await page.locator('article').filter({ hasText: '夜行列车' }).locator('.placeholder').waitFor()
     await text('已看完').waitFor()
     await shot('wall')
+    const player = /\/assets\/VideoPlayerDialog-[^/]+\.js$/
+    await page.route(player, route => route.abort())
+    await button('播放 海上来信').click()
+    const retry = page.getByRole('alert').filter({ hasText: '播放器加载失败' }).getByRole('button', { name: '重新加载' })
+    await retry.waitFor()
+    assert(await retry.evaluate(b => b === document.activeElement), '屏幕下方选片失败也应能找到重试按钮')
+    assert.equal(count('/stream/ticket'), 0)
+    const attempts = chunks.filter(name => player.test(name)).length
+    assert(attempts > 0)
+    await page.unroute(player)
+    await retry.click()
+    await text('已观看 26%').waitFor()
+    assert.equal(chunks.filter(name => player.test(name)).length, attempts, '刷新后仍应按需加载')
     await page.keyboard.press('Control+k')
     assert(await search.evaluate(el => el === document.activeElement))
     const query = async q => { await search.fill(q); await search.press('Enter') }

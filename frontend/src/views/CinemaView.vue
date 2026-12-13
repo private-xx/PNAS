@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { errorMessage } from '@/api/http'
 import * as nodesApi from '@/api/nodes'
@@ -15,7 +15,6 @@ import { durationText } from '@/utils/format'
 
 const session = useSessionStore()
 const libraryLabels: Record<LibraryType, string> = { MOVIE: '电影', TV: '剧集', PHOTO: '照片' }
-const VideoPlayerDialog = defineAsyncComponent(() => import('@/components/VideoPlayerDialog.vue'))
 const statusLabels: Record<TranscodeStatus, string> = {
   PENDING: '排队中', RUNNING: '转码中', READY: 'HLS 就绪', DIRECT: '可直放', FAILED: '转码失败',
 }
@@ -43,7 +42,9 @@ let librariesRequest = 0
 let itemsRequest = 0
 
 // 首次播放才加载；单个节点失权时保留空控制器，继续接收其他节点的在途回执。
-const playerLoaded = ref(false)
+const VideoPlayerDialog = shallowRef<typeof import('@/components/VideoPlayerDialog.vue').default>()
+const playerFailed = ref(false)
+const retryPlayer = ref<HTMLButtonElement>()
 const playerOpen = ref(false)
 const playingItem = shallowRef<LibraryItemDto | null>(null)
 const playingPhotoLibrary = ref(false)
@@ -72,7 +73,8 @@ function loseAccess() {
   closePanel()
   playerOpen.value = false
   playingItem.value = null
-  playerLoaded.value = false
+  VideoPlayerDialog.value = undefined
+  playerFailed.value = false
   libraries.value = []
   libraryId.value = ''
   failure.value = '媒体已移除或访问权限已变更'
@@ -212,15 +214,33 @@ function isPhoto(item: LibraryItemDto) {
   return library.value?.type === 'PHOTO' && item.durationMs == null && item.transcodeStatus == null
 }
 
-function openPlayer(item: LibraryItemDto, event: MouseEvent) {
+function reloadPlayer() {
+  // 同一文档可能缓存失败的动态模块，刷新后仍由用户主动选择播放。
+  window.location.reload()
+}
+
+async function openPlayer(item: LibraryItemDto, event: MouseEvent) {
   // Safari 点击按钮不一定聚焦；让模态框关闭时能原位归还焦点。
-  if (playerOpen.value) return
+  if (!active() || playerOpen.value) return
   const button = event.currentTarget as HTMLElement
   button.focus({ preventScroll: true })
-  playerLoaded.value = true
   playingItem.value = item
   playingPhotoLibrary.value = library.value?.type === 'PHOTO'
   playerOpen.value = true
+  if (VideoPlayerDialog.value) return
+  try {
+    const player = await import('@/components/VideoPlayerDialog.vue')
+    if (!active() || !playerOpen.value || playingItem.value !== item) return
+    playerFailed.value = false
+    VideoPlayerDialog.value = player.default
+  } catch {
+    if (!active() || !playerOpen.value || playingItem.value !== item) return
+    playerOpen.value = false
+    playingItem.value = null
+    playerFailed.value = true
+    await nextTick()
+    if (active()) retryPlayer.value?.focus()
+  }
 }
 
 function updateNode(nodeId: string, change: Partial<LibraryItemDto>) {
@@ -471,6 +491,10 @@ onBeforeUnmount(() => {
         </button>
       </template>
     </div>
+    <div v-if="playerFailed" class="state" role="alert">
+      播放器加载失败，请检查网络后重新加载页面。
+      <button ref="retryPlayer" @click="reloadPlayer">重新加载</button>
+    </div>
     <div v-if="failure" class="state" role="alert">
       {{ failure }}{{ items.length || library ? '，当前内容可能已过期' : '' }}
       <button @click="loadLibraries()">重试</button>
@@ -506,7 +530,7 @@ onBeforeUnmount(() => {
       </article>
     </div>
 
-    <VideoPlayerDialog v-if="playerLoaded" v-model="playerOpen" :item="playingItem" :photo-library="playingPhotoLibrary"
+    <VideoPlayerDialog v-if="VideoPlayerDialog" v-model="playerOpen" :item="playingItem" :photo-library="playingPhotoLibrary"
       @progress-update="onProgress" @status-update="onStatus" @lost="onPlaybackLost" />
 
     <dialog v-if="session.isAdmin && panelOpen" ref="panel" aria-labelledby="operation" @cancel.prevent="!saving && closePanel()">

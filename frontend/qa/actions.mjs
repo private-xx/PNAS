@@ -310,11 +310,23 @@ await run(async ({ page, width, open, setMock, calls, fit }) => {
   await more(docs)
   assert.deepEqual(await labels(), ['选择', '恢复', '永久删除'])
   await button('永久删除', menu).click()
-  await button('继续永久删除', modal).click()
+  await button('继续永久删除', modal).dblclick()
+  await button('确认永久删除', modal).or(button('完成', modal)).waitFor()
+  assert.deepEqual(deletes, [], '双击不能跳过第二阶段确认')
   await modal.getByText(/再次确认/).waitFor()
+  assert(await button('取消', modal).evaluate(b => b === document.activeElement))
   assert.deepEqual(deletes, [])
   assert(!await button('确认永久删除', modal).evaluate(b => b === document.activeElement))
   await shot('purge')
+  await button('取消', modal).click()
+  await choose(docs, '永久删除')
+  await button('继续永久删除', modal).focus()
+  await page.keyboard.down('Enter')
+  await button('确认永久删除', modal).click({ trial: true })
+  await page.keyboard.down('Enter')
+  await page.keyboard.up('Enter')
+  assert(await button('取消', modal).evaluate(b => b === document.activeElement))
+  assert.deepEqual(deletes, [])
   await button('确认永久删除', modal).click()
   await button('完成', modal).click()
   assert.deepEqual(deletes, [trashedAt])
@@ -352,7 +364,9 @@ await run(async ({ page, width, open, setMock, calls, fit }) => {
   await behind('照片')
   assert.equal(await page.getByRole('dialog', { name: '中断上传并离开？' }).count(), 0)
   await behind('回收站')
+  await page.locator('button.exit').evaluate(b => b.click())
   assert(await modal.isVisible())
+  assert.equal(calls.filter(c => c.path.endsWith('/auth/logout')).length, 0)
   assert(await prompt())
   await button('取消未开始项').click()
   trash.resolve({ status: 409, json: { message: '本项未删除' } })
@@ -373,3 +387,30 @@ await run(async ({ page, width, open, setMock, calls, fit }) => {
   assert.equal(calls.filter(c => c.method === 'DELETE' && c.path.endsWith('/nodes/docs')).length, 2)
   assert(!calls.some(c => c.path.endsWith('/nodes/note')))
 }, [1440, 1024, 820, 390, 360])
+
+// 普通错误不是同名冲突，但刷新确认源已被撤回后也不能保留详情。
+await run(async ({ page, width, open, setMock, calls }) => {
+  const { button, modal, choose, navigate } = controls(page, width)
+  const first = { ...shared, id: 'first', name: '已撤回资料' }
+  let roots = [first, shared]
+  setMock(({ path }) => {
+    switch (path) {
+      case '/api/v1/auth/session': return { json: { username: 'tester', role: 'USER' } }
+      case '/api/v1/notifications/unread-count': return { json: { unreadCount: 0 } }
+      case '/api/v1/nodes/home': return { json: { id: 'home' } }
+      case '/api/v1/nodes': return { json: [] }
+      case '/api/v1/nodes/shared-with-me': return { json: roots }
+      case '/api/v1/nodes/first/copy': return { status: 500, json: { message: '旧错误详情' } }
+      case '/api/v1/nodes/team/copy': roots = [shared]; return { json: {} }
+    }
+  })
+  await open('/')
+  await navigate('共享给我')
+  await choose(first, '选择')
+  await choose(shared, '选择')
+  await button('批量复制').click()
+  await button('确认复制', modal).click()
+  await page.getByText('第 1 项：失败；第 2 项：成功').waitFor()
+  assert.doesNotMatch(await page.locator('body').innerText(), /已撤回资料|旧错误详情/)
+  assert.equal(calls.filter(c => c.path.endsWith('/copy')).length, 2)
+})

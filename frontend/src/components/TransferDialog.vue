@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, watch, watchEffect } from 'vue'
+import { computed, onMounted, onScopeDispose, ref, watch, watchEffect } from 'vue'
 import Icon from '@/ui/Icon.vue'
 import { labels, statuses, useFileBatch, useTransferTarget, type BatchResult, type TransferProps } from './fileBatch'
 
@@ -16,17 +16,22 @@ const { start, cancel, retry, canRetry, results, conflicts, busy, cancelled, pro
 const choosing = props.op === 'move' || props.op === 'copy'
 const permanent = props.op === 'permanent'
 const confirmed = ref(false)
+const armed = ref(false)
+let armTimer: number | undefined
+onScopeDispose(() => window.clearTimeout(armTimer))
 const cancelButton = ref<{ $el: HTMLButtonElement }>()
 const names = ref<Record<string, string>>({})
 const { sources, area, crumbs, current, directories, destination, loading, error, browse } =
   useTransferTarget(props, () => emit('sourceLost'))
 watch(busy, value => emit('busy-change', value), { flush: 'sync' })
 
-// 成功移出的项不再需要源权限。若冲突项失权，先隐藏详情，等控制器写回当前项再上报。
+// 只有成功移动会使源正常消失。重试中的移动可能先从目录消失、后收到成功回执。
+const invalidResult = computed(() => results.value.some(row => props.invalidSources?.has(row.id)
+  && !(props.op === 'move' && row.status === 'success')))
 watchEffect(() => {
   if (!redacted.value) {
-    const invalidRetry = Array.from(conflicts.value.keys()).some(id => props.invalidSources?.has(id))
-    if (!props.sourceRevoked && !invalidRetry) return
+    const revoked = props.op === 'copy' ? props.invalidSources?.size : !busy.value && invalidResult.value
+    if (!props.sourceRevoked && !revoked) return
     redacted.value = true
     if (busy.value) cancel()
   }
@@ -37,13 +42,19 @@ function close() {
   if (!busy.value) emit('close')
 }
 
-function confirm() {
+function preventRepeat(event: KeyboardEvent) {
+  if (permanent && event.repeat && ['Enter', ' '].includes(event.key)) event.preventDefault()
+}
+
+function confirm(event: MouseEvent) {
   if (!props.sourceReady || (choosing && !destination.value) || busy.value) return
   if (permanent && !confirmed.value) {
     confirmed.value = true
+    armTimer = window.setTimeout(() => { armed.value = true }, 450)
     cancelButton.value?.$el.focus()
     return
   }
+  if (permanent && (!armed.value || event.detail > 1)) return
   void start(destination.value)
 }
 
@@ -55,7 +66,7 @@ onMounted(() => {
 <template>
   <el-dialog :model-value="true" :title="`${labels[op]} · ${rows.length} 项`" class="file-operation" align-center append-to-body width="min(500px, 92vw)"
     :show-close="!busy" :before-close="close" :close-on-click-modal="false" :close-on-press-escape="!busy">
-    <div v-if="redacted" class="body" role="status">权限已变更，正在等待当前项完成…</div>
+    <div v-if="redacted || invalidResult" class="body" role="status">权限已变更，正在等待当前项完成…</div>
     <div v-else-if="results.length" class="body" aria-live="polite">
       <div v-if="sourceFailed && conflicts.size" role="status">
         目录刷新失败，核实权限后才能改名重试。
@@ -128,8 +139,10 @@ onMounted(() => {
       <el-button v-else-if="busy" loading>处理中</el-button>
       <el-button v-else-if="results.length" @click="close">完成</el-button>
       <template v-else>
-        <el-button ref="cancelButton" @click="close">取消</el-button>
-        <el-button :key="String(confirmed)" :type="permanent || op === 'trash' ? 'danger' : 'primary'" :disabled="!sourceReady || (choosing && !destination)" @click="confirm">
+        <el-button ref="cancelButton" @keydown="preventRepeat" @click="close">取消</el-button>
+        <el-button :key="String(confirmed)" :type="permanent || op === 'trash' ? 'danger' : 'primary'"
+          :disabled="!sourceReady || (choosing && !destination) || (confirmed && !armed)"
+          @pointerdown="confirmed && !armed && $event.preventDefault()" @keydown="preventRepeat" @click="confirm">
           {{ permanent && !confirmed ? '继续永久删除' : `确认${labels[op]}` }}
         </el-button>
       </template>

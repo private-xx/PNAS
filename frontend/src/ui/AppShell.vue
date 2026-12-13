@@ -13,7 +13,9 @@ import { useAppearance } from './theme'
 const session = useSessionStore()
 const route = useRoute()
 const router = useRouter()
-const { area, enter, immersive } = provideNavigation()
+const navigation = provideNavigation()
+const { area, enter, immersive } = navigation
+const generation = session.generation
 const { mode, dark, set } = useAppearance()
 const name = computed(() => session.displayName?.trim() || session.username)
 const initial = computed(() => Array.from(name.value)[0]?.toUpperCase())
@@ -108,15 +110,28 @@ async function toggleOptions() {
   account.value?.focus()
   account.value?.scrollIntoView({ block: 'nearest' })
 }
-function navigate(item: Entry) {
+// 同时覆盖侧栏、RouterLink 和浏览器历史；旧页面的分块错误不打扰新会话。
+const removeErrorHandler = router.onError((_, __, from) => {
+  if (session.generation === generation && router.currentRoute.value === from) {
+    ElMessage.error('页面加载失败，请检查网络后刷新重试')
+  }
+})
+async function navigate(item: Entry) {
   closeSide()
-  if (item.route === 'files') void enter(item.area ?? 'home')
-  else void router.push({ name: item.route })
+  try {
+    if (item.route === 'files') await enter(item.area ?? 'home')
+    else await router.push({ name: item.route })
+  } catch { /* router.onError 统一提示 */ }
 }
 async function logout() {
   if (exiting.value) return
   exiting.value = true
-  const generation = session.generation
+  closeSide()
+  if (navigation.beforeLogout && !await navigation.beforeLogout()) {
+    exiting.value = false
+    return
+  }
+  if (generation !== session.generation) return
   let failed = false
   try {
     await session.logout()
@@ -124,8 +139,13 @@ async function logout() {
     failed = true
   }
   if (session.generation !== generation + 1 || session.isLoggedIn) return
-  await router.replace({ name: 'login' })
-  if (failed) ElMessage.warning('未能确认服务器已退出，请检查网络后重试')
+  try {
+    await router.replace({ name: 'login' })
+  } catch { return } // 会话已清空，App 提供不依赖分块的登录入口。
+  // logout 和 App 进入登录页各清一次会话，不将旧请求的警告带入下一次登录。
+  if (failed && !session.isLoggedIn && session.generation === generation + 2) {
+    ElMessage.warning('未能确认服务器已退出，请检查网络后重试')
+  }
 }
 function shortcut(event: KeyboardEvent) {
   if (event.defaultPrevented || event.isComposing || immersive.value) return
@@ -151,6 +171,7 @@ onMounted(() => {
   window.addEventListener('keydown', shortcut)
 })
 onBeforeUnmount(() => {
+  removeErrorHandler()
   closeSide()
   breakpoint.removeEventListener('change', resize)
   window.visualViewport?.removeEventListener('resize', checkKeyboard)

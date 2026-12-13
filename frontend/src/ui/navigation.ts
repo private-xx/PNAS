@@ -8,6 +8,7 @@ interface Navigation {
   enter(area: FileArea): Promise<void>
   takeEntry(): FileArea
   immersive: Ref<boolean>
+  beforeLogout?: () => boolean | Promise<boolean>
 }
 
 const navigationKey: InjectionKey<Navigation> = Symbol('navigation')
