@@ -1,431 +1,327 @@
-<script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+<script lang="ts">
+import { shallowReactive } from 'vue'
 import { isAxiosError } from 'axios'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import * as backupApi from '@/api/backup'
 import { errorMessage } from '@/api/http'
+
+export function formatTime(iso: string | null) {
+  if (!iso) return '—'
+  const date = new Date(iso)
+  return Number.isNaN(date.getTime()) ? iso : date.toLocaleString()
+}
+
+// 设备、运行与管理列表共用同一刷新规则。切换目标或完成写入时废弃旧请求。
+export function useBackupList<T>(fetchRows: () => Promise<T[]>, active: () => boolean, deny: () => void) {
+  let request = 0
+  const list = shallowReactive({ rows: [] as T[], loaded: false, loading: false, error: '', load, reset })
+  function reset() {
+    request++
+    list.rows = []
+    list.loading = list.loaded = false
+    list.error = ''
+  }
+  async function load(replace = false) {
+    if (!active() || (list.loading && !replace)) return
+    const id = ++request
+    const current = () => active() && id === request
+    list.loading = true
+    try {
+      const rows = await fetchRows()
+      if (!current()) return
+      list.rows = rows
+      list.loaded = true
+      list.error = ''
+    } catch (e) {
+      if (!current()) return
+      if (isAxiosError(e) && e.response?.status === 403) deny()
+      else list.error = (list.loaded ? '刷新失败，数据可能已过期。' : '加载失败，请刷新重试。') + errorMessage(e, '')
+    } finally {
+      if (current()) list.loading = false
+    }
+  }
+  return list
+}
+</script>
+
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import * as api from '@/api/backup'
+import { useSessionStore } from '@/stores/session'
+import Icon from '@/ui/Icon.vue'
 import { sizeText } from '@/utils/format'
 
-const MAX_TARGET_SETTING = 2_147_483_647
-const targetDefaults = { name: '', path: '', retentionCount: 7, intervalHours: 24, enabled: true }
-const runStatuses = {
-  RUNNING: { label: '进行中', type: 'info' },
-  SUCCESS: { label: '成功', type: 'success' },
-  FAILED: { label: '失败', type: 'danger' },
-  CORRUPTED: { label: '发现异常', type: 'danger' },
-} as const satisfies Record<backupApi.ScrubRunStatus, { label: string; type: string }>
-
-const targets = ref<backupApi.OutboundTargetDto[]>([])
-const targetsLoading = ref(false)
-const targetAction = ref<{ id: string; kind: 'run' | 'delete' } | null>(null)
-const editorOpen = ref(false)
-const editingId = ref<string | null>(null)
-const savingTarget = ref(false)
-const targetBusy = computed(() => savingTarget.value || targetAction.value !== null)
-const form = ref<{
-  name: string
-  path: string
-  retentionCount: number | undefined
-  intervalHours: number | undefined
-  enabled: boolean
-}>({ ...targetDefaults })
-
-const historyOpen = ref(false)
-const historyTarget = ref<backupApi.OutboundTargetDto | null>(null)
-const historyRuns = ref<backupApi.OutboundRunDto[]>([])
-const historyLoading = ref(false)
-
-const scrubRuns = ref<backupApi.ScrubRunDto[]>([])
-const scrubLoading = ref(false)
-const scrubTriggering = ref(false)
-
-let targetsRequestId = 0
-let historyRequestId = 0
-let scrubRequestId = 0
+const emit = defineEmits<{ denied: [] }>()
+const session = useSessionStore()
+const generation = session.generation
 let disposed = false
+let timer: number | undefined
+const active = () => !disposed && session.isAdmin && generation === session.generation
+const statuses = { RUNNING: '进行中', SUCCESS: '成功', FAILED: '执行失败', CORRUPTED: '发现损坏' }
+const targets = useBackupList(api.listOutboundTargets, active, deny)
+const scrub = useBackupList(api.listScrubRuns, active, deny)
+const historyId = ref('')
+const history = useBackupList(() => api.listOutboundRuns(historyId.value), () => active() && !!historyId.value, deny)
+const targetBusy = ref(false)
+const scrubBusy = ref(false)
+const notice = ref('')
+const scrubNotice = ref('')
+const dialog = ref<HTMLDialogElement>()
+const newButton = ref<HTMLButtonElement>()
+const mode = ref<'new' | 'edit' | 'delete'>()
+const problem = ref('')
+const defaults = { name: '', path: '', retentionCount: 7, intervalHours: 24, enabled: true }
+const form = ref({ ...defaults })
+let editingId = ''
+let opener: HTMLElement | null = null
+const scrubbing = computed(() => scrub.rows.some(r => r.status === 'RUNNING'))
 
-function formatTime(iso: string | null): string {
-  return iso ? new Date(iso).toLocaleString() : '—'
+// 入队回执没有运行 ID。只短暂追踪列表是否出现新记录，不将它判作该任务的结果。
+// 如果队列长时间没有变化，一分钟后恢复手动刷新，避免无界轮询或永久禁用。
+const waiting = ref(new Map<string, { previous?: string; until: number }>())
+function follow(key: string, previous?: string) {
+  waiting.value.set(key, { previous, until: Date.now() + 60_000 })
 }
-
-function runStatus(status: backupApi.ScrubRunStatus) {
-  return runStatuses[status]
+function observed(key: string, latest?: string) {
+  const pending = waiting.value.get(key)
+  if (pending && latest && latest !== pending.previous) waiting.value.delete(key)
 }
-
-async function loadTargets(): Promise<void> {
-  const id = ++targetsRequestId
-  targetsLoading.value = true
-  try {
-    const rows = await backupApi.listOutboundTargets()
-    if (id === targetsRequestId) targets.value = rows
-  } catch (e) {
-    if (id === targetsRequestId) ElMessage.error(errorMessage(e, '加载备份目标失败'))
-  } finally {
-    if (id === targetsRequestId) targetsLoading.value = false
+watch(() => scrub.rows, rows => observed('scrub', rows[0]?.id))
+watch(() => targets.rows, (rows, old) => {
+  for (const target of rows) {
+    const current = target.lastRun
+    observed(target.id, current?.id)
+    if (historyId.value !== target.id) continue
+    const previous = old.find(t => t.id === target.id)?.lastRun
+    if (previous?.id !== current?.id || previous?.status !== current?.status) void history.load(true)
+    else if (current?.status === 'RUNNING') void history.load()
   }
+  if (historyId.value && !rows.some(t => t.id === historyId.value)) toggleHistory(historyId.value)
+})
+
+function stop() {
+  disposed = true
+  window.clearInterval(timer)
+  closeDialog()
+}
+function deny() {
+  stop()
+  emit('denied')
+}
+function toggleHistory(id: string) {
+  history.reset()
+  historyId.value = id === historyId.value ? '' : id
+  if (historyId.value) void history.load()
 }
 
-async function loadHistory(): Promise<void> {
-  if (!historyTarget.value) return
-  const id = ++historyRequestId
-  historyLoading.value = true
-  try {
-    const rows = await backupApi.listOutboundRuns(historyTarget.value.id)
-    if (id === historyRequestId && historyOpen.value) historyRuns.value = rows
-  } catch (e) {
-    if (id === historyRequestId && historyOpen.value) ElMessage.error(errorMessage(e, '加载出站备份运行历史失败'))
-  } finally {
-    if (id === historyRequestId) historyLoading.value = false
-  }
-}
-
-function openHistory(target: backupApi.OutboundTargetDto): void {
-  historyTarget.value = target
-  historyRuns.value = []
-  historyOpen.value = true
-  void loadHistory()
-}
-
-async function loadScrubRuns(): Promise<void> {
-  const id = ++scrubRequestId
-  scrubLoading.value = true
-  try {
-    const rows = await backupApi.listScrubRuns()
-    if (id === scrubRequestId) scrubRuns.value = rows
-  } catch (e) {
-    if (id === scrubRequestId) ElMessage.error(errorMessage(e, '加载巡检记录失败'))
-  } finally {
-    if (id === scrubRequestId) scrubLoading.value = false
-  }
-}
-
-function openEditor(target?: backupApi.OutboundTargetDto): void {
-  editingId.value = target?.id ?? null
+async function openDialog(next: NonNullable<typeof mode.value>, target?: api.OutboundTargetDto) {
+  if (!active() || targetBusy.value || mode.value) return
+  opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  mode.value = next
+  editingId = target?.id ?? ''
   form.value = target ? {
-    name: target.name,
-    path: target.path,
-    retentionCount: target.retentionCount,
-    intervalHours: target.intervalHours,
-    enabled: target.enabled,
-  } : { ...targetDefaults }
-  editorOpen.value = true
+    name: target.name, path: target.path, retentionCount: target.retentionCount,
+    intervalHours: target.intervalHours, enabled: target.enabled,
+  } : { ...defaults }
+  await nextTick()
+  if (active()) dialog.value?.showModal()
+}
+function closeDialog() {
+  dialog.value?.close()
+  mode.value = undefined
+  problem.value = ''
 }
 
-async function saveTarget(): Promise<void> {
-  if (targetBusy.value) return
-  const { name, path, retentionCount, intervalHours, enabled } = form.value
-  if (!name.trim() || !path.trim()) {
-    ElMessage.warning('请输入目标名称和路径')
+async function submitTarget(run?: api.OutboundTargetDto) {
+  if (!active() || targetBusy.value || (!run && !mode.value)) return
+  if (run && (waiting.value.has(run.id) || run.lastRun?.status === 'RUNNING')) return
+  const action = run ? 'run' : mode.value
+  const id = run?.id ?? editingId
+  const input = { ...form.value, name: form.value.name.trim(), kind: 'LOCAL_DIR' as const }
+  if ((action === 'edit' || action === 'new') && (!input.name || !input.path.trim())) {
+    problem.value = '请输入目标名称和路径'
     return
   }
-  if (!retentionCount || !intervalHours) {
-    ElMessage.warning('请输入保留份数和备份间隔')
-    return
-  }
-  const input: backupApi.OutboundTargetInput = {
-    name: name.trim(), kind: 'LOCAL_DIR', path, retentionCount, intervalHours, enabled,
-  }
-  const id = editingId.value
-  savingTarget.value = true
+  targetBusy.value = true
+  notice.value = problem.value = ''
   try {
-    if (id) {
-      await backupApi.updateOutboundTarget(id, input)
-    } else {
-      await backupApi.createOutboundTarget(input)
+    if (action === 'run') await api.triggerOutboundRun(id)
+    else if (action === 'delete') await api.deleteOutboundTarget(id)
+    else if (action === 'edit') await api.updateOutboundTarget(id, input)
+    else await api.createOutboundTarget(input)
+    if (!active()) return
+    if (action === 'delete') {
+      waiting.value.delete(id)
+      if (historyId.value === id) toggleHistory(id)
+      targets.rows = targets.rows.filter(t => t.id !== id)
     }
-    if (disposed) return
-    editorOpen.value = false
-    ElMessage.success(id ? '已更新备份目标' : '已创建备份目标')
-    await loadTargets()
+    closeDialog()
+    if (run) {
+      follow(id, run.lastRun?.id)
+      notice.value = `「${run.name}」出站备份任务已入队，请查看运行历史确认结果。`
+    } else notice.value = action === 'delete' ? '已删除备份目标' : action === 'edit' ? '已更新备份目标' : '已创建备份目标'
+    await targets.load(true)
   } catch (e) {
-    if (!disposed) ElMessage.error(errorMessage(e, id ? '更新备份目标失败' : '创建备份目标失败'))
+    if (!active()) return
+    if (isAxiosError(e) && e.response?.status === 403) deny()
+    else if (run) notice.value = errorMessage(e, '触发出站备份失败')
+    else problem.value = errorMessage(e, '操作失败，请重试')
   } finally {
-    savingTarget.value = false
-  }
-}
-
-async function deleteTarget(target: backupApi.OutboundTargetDto): Promise<void> {
-  if (targetBusy.value) return
-  targetAction.value = { id: target.id, kind: 'delete' }
-  try {
-    const confirmed = await ElMessageBox.confirm(
-      `确定删除备份目标「${target.name}」吗？此操作仅删除配置，目标目录中已有的备份文件会保留。`,
-      '删除备份目标',
-      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
-    ).then(() => true, () => false)
-    if (!confirmed || disposed) return
-    await backupApi.deleteOutboundTarget(target.id)
-    if (disposed) return
-    targets.value = targets.value.filter((row) => row.id !== target.id)
-    ElMessage.success('已删除备份目标')
-    await loadTargets()
-  } catch (e) {
-    if (!disposed) ElMessage.error(errorMessage(e, '删除备份目标失败'))
-  } finally {
-    targetAction.value = null
-  }
-}
-
-async function runBackup(target: backupApi.OutboundTargetDto): Promise<void> {
-  if (targetBusy.value) return
-  targetAction.value = { id: target.id, kind: 'run' }
-  try {
-    await backupApi.triggerOutboundRun(target.id)
-    if (disposed) return
-    ElMessage.success('出站备份任务已入队')
-    await loadTargets()
-  } catch (e) {
-    if (!disposed) ElMessage.error(errorMessage(e, '触发出站备份失败'))
-  } finally {
-    targetAction.value = null
-  }
-}
-
-async function runScrub(): Promise<void> {
-  if (scrubTriggering.value) return
-  scrubTriggering.value = true
-  try {
-    await backupApi.triggerScrubRun()
-    if (disposed) return
-    ElMessage.success('完整性巡检任务已入队')
-    await loadScrubRuns()
-  } catch (e) {
-    if (disposed) return
-    if (isAxiosError(e) && e.response?.status === 409) {
-      ElMessage.warning('已有完整性巡检任务正在排队或执行中')
-      await loadScrubRuns()
-    } else {
-      ElMessage.error(errorMessage(e, '触发完整性巡检失败'))
+    if (active()) {
+      targetBusy.value = false
+      if (!run && !mode.value) {
+        await nextTick()
+        if (active() && document.activeElement === document.body) {
+          const restore = opener?.isConnected ? opener : newButton.value
+          restore?.focus({ preventScroll: true })
+        }
+      }
     }
+  }
+}
+
+async function runScrub() {
+  if (!active() || scrubBusy.value || scrubbing.value || waiting.value.has('scrub')) return
+  scrubBusy.value = true
+  scrubNotice.value = ''
+  try {
+    await api.triggerScrubRun()
+    if (!active()) return
+    follow('scrub', scrub.rows[0]?.id)
+    scrubNotice.value = '完整性巡检任务已入队，请刷新记录确认结果。'
+    await scrub.load(true)
+  } catch (e) {
+    if (!active()) return
+    if (isAxiosError(e) && e.response?.status === 403) deny()
+    else if (isAxiosError(e) && e.response?.status === 409) {
+      scrubNotice.value = '已有完整性巡检任务正在排队或执行中'
+      await scrub.load(true)
+    } else scrubNotice.value = errorMessage(e, '触发完整性巡检失败')
   } finally {
-    scrubTriggering.value = false
+    if (active()) scrubBusy.value = false
   }
 }
 
 onMounted(() => {
-  void loadTargets()
-  void loadScrubRuns()
+  void targets.load()
+  void scrub.load()
+  timer = window.setInterval(() => {
+    if (!active()) return
+    for (const [key, job] of waiting.value) {
+      if (job.until <= Date.now()) waiting.value.delete(key)
+    }
+    const running = (t: api.OutboundTargetDto) => t.lastRun?.status === 'RUNNING'
+    if (!targetBusy.value && targets.rows.some(t => running(t) || waiting.value.has(t.id))) void targets.load()
+    if (history.rows.some(r => r.status === 'RUNNING') && !targets.rows.some(t => t.id === historyId.value && running(t))) {
+      void history.load()
+    }
+    if (!scrubBusy.value && (scrubbing.value || waiting.value.has('scrub'))) void scrub.load()
+  }, 5000)
 })
-
-onUnmounted(() => {
-  disposed = true
-  targetsRequestId++
-  historyRequestId++
-  scrubRequestId++
-})
+onBeforeUnmount(stop)
 </script>
 
 <template>
   <div class="outbound-backup">
-    <el-card shadow="never">
-      <template #header>
-        <div class="toolbar">
-          <h2>NAS 出站备份</h2>
-          <el-button type="primary" :disabled="targetBusy" @click="openEditor()">新建目标</el-button>
-          <el-button :loading="targetsLoading" @click="loadTargets">刷新</el-button>
+    <section aria-labelledby="target-heading">
+      <div class="bar">
+        <h2 id="target-heading">NAS 出站备份</h2>
+        <div class="line">
+          <button aria-label="刷新备份目标" :disabled="targets.loading || targetBusy" @click="targets.load()"><Icon name="RotateCcw" /></button>
+          <button ref="newButton" class="primary" :disabled="targetBusy" @click="openDialog('new')"><Icon name="Plus" />新建目标</button>
         </div>
-      </template>
-
-      <el-table v-loading="targetsLoading" :data="targets" row-key="id" size="small" empty-text="暂无出站备份目标">
-        <el-table-column prop="name" label="名称" min-width="130" show-overflow-tooltip />
-        <el-table-column prop="path" label="路径" min-width="160" show-overflow-tooltip />
-        <el-table-column prop="retentionCount" label="保留份数" width="90" align="right" />
-        <el-table-column prop="intervalHours" label="备份间隔（小时）" width="130" align="right" />
-        <el-table-column label="状态" width="80">
-          <template #default="{ row }">
-            <el-tag :type="row.enabled ? 'success' : 'info'" size="small">{{ row.enabled ? '启用' : '停用' }}</el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column label="上次成功时间" width="176">
-          <template #default="{ row }">{{ formatTime(row.lastRunAt) }}</template>
-        </el-table-column>
-        <el-table-column label="最近运行" min-width="175">
-          <template #default="{ row }">
-            <template v-if="row.lastRun">
-              <el-tag :type="runStatus(row.lastRun.status).type" size="small">
-                {{ runStatus(row.lastRun.status).label }}
-              </el-tag>
-              <div>复制 {{ row.lastRun.blobsCopied }} 块，跳过 {{ row.lastRun.blobsSkipped }} 块</div>
-              <div v-if="row.lastRun.error" class="error-summary" :title="row.lastRun.error">{{ row.lastRun.error }}</div>
-            </template>
-            <span v-else>—</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="操作" width="220">
-          <template #default="{ row }">
-            <div class="target-actions">
-              <el-button
-                size="small"
-                type="primary"
-                text
-                :loading="targetAction?.kind === 'run' && targetAction.id === row.id"
-                :disabled="targetBusy"
-                @click="runBackup(row)"
-              >立即备份</el-button>
-              <el-button size="small" text @click="openHistory(row)">运行历史</el-button>
-              <el-button size="small" text :disabled="targetBusy" @click="openEditor(row)">编辑</el-button>
-              <el-button
-                size="small"
-                text
-                type="danger"
-                :loading="targetAction?.kind === 'delete' && targetAction.id === row.id"
-                :disabled="targetBusy"
-                @click="deleteTarget(row)"
-              >删除</el-button>
+      </div>
+      <p v-if="notice" role="status">{{ notice }}</p>
+      <p v-if="targets.error" class="issue" role="alert">{{ targets.error }}</p>
+      <p v-if="!targets.rows.length && !targets.error" class="group empty">{{ targets.loading ? '正在加载备份目标…' : '暂无出站备份目标' }}</p>
+      <div v-else-if="targets.rows.length" class="group">
+        <article v-for="target in targets.rows" :key="target.id">
+          <div class="bar">
+            <div class="line"><Icon name="HardDrive" /><h3>{{ target.name }}</h3><span class="badge">{{ target.enabled ? '启用' : '停用' }}</span></div>
+            <div class="line actions">
+              <button :disabled="targetBusy || waiting.has(target.id) || target.lastRun?.status === 'RUNNING'" @click="submitTarget(target)">立即备份</button>
+              <button :aria-expanded="historyId === target.id" @click="toggleHistory(target.id)">运行历史</button>
+              <button :disabled="targetBusy" @click="openDialog('edit', target)">编辑</button>
+              <button class="danger" :disabled="targetBusy" @click="openDialog('delete', target)">删除</button>
             </div>
+          </div>
+          <p>{{ target.path }}</p>
+          <p class="meta">每 {{ target.intervalHours }} 小时 · 保留 {{ target.retentionCount }} 份 <span v-if="target.lastRunAt"> · 上次成功 {{ formatTime(target.lastRunAt) }}</span></p>
+          <template v-if="target.lastRun">
+            <p class="line">最近运行 <span class="badge" :data-status="target.lastRun.status">{{ statuses[target.lastRun.status] }}</span>
+              {{ formatTime(target.lastRun.startedAt) }} · 复制 {{ target.lastRun.blobsCopied }} 块，跳过 {{ target.lastRun.blobsSkipped }} 块</p>
+            <p v-if="target.lastRun.error" class="issue">{{ target.lastRun.error }}</p>
           </template>
-        </el-table-column>
-      </el-table>
-    </el-card>
-
-    <el-card shadow="never">
-      <template #header>
-        <div class="toolbar">
-          <h2>数据完整性巡检</h2>
-          <el-button type="primary" :loading="scrubTriggering" @click="runScrub">立即巡检</el-button>
-          <el-button :loading="scrubLoading" @click="loadScrubRuns">刷新</el-button>
+          <div v-if="historyId === target.id" class="history">
+            <div class="bar"><h3>运行历史 · {{ target.name }}</h3><button aria-label="刷新运行历史" :disabled="history.loading" @click="history.load()">刷新</button></div>
+            <p v-if="history.error" class="issue" role="alert">{{ history.error }}</p>
+            <p v-if="!history.rows.length && !history.error" class="meta">{{ history.loading ? '正在加载运行历史…' : '暂无出站备份运行记录' }}</p>
+            <ol class="timeline" aria-label="出站备份历史">
+              <li v-for="run in history.rows" :key="run.id" :data-status="run.status">
+                <div class="line">
+                  <span class="badge">{{ statuses[run.status] }}</span>
+                  {{ run.triggerMode === 'MANUAL' ? '手动' : '定时' }} · {{ formatTime(run.startedAt) }}
+                  <span v-if="run.finishedAt">结束 {{ formatTime(run.finishedAt) }}</span>
+                </div>
+                <p>快照 ID：{{ run.snapshotId ?? '—' }}</p>
+                <div class="counts">
+                  <span>数据库 {{ sizeText(run.dbBytes) }}</span><span>共 {{ run.blobsTotal }} 块</span>
+                  <span>复制 {{ run.blobsCopied }} 块（{{ sizeText(run.bytesCopied) }}）</span>
+                  <span>跳过 {{ run.blobsSkipped }} 块</span><span>清理 {{ run.prunedSnapshots }} 份快照</span>
+                </div>
+                <p v-if="run.error" class="issue">{{ run.error }}</p>
+              </li>
+            </ol>
+          </div>
+        </article>
+      </div>
+    </section>
+    <section aria-labelledby="scrub-heading">
+      <div class="bar">
+        <h2 id="scrub-heading">数据完整性巡检</h2>
+        <div class="line">
+          <button aria-label="刷新巡检记录" :disabled="scrub.loading || scrubBusy" @click="scrub.load()"><Icon name="RotateCcw" /></button>
+          <button class="primary" :disabled="scrubBusy || scrubbing || waiting.has('scrub')" @click="runScrub"><Icon name="ShieldCheck" />立即巡检</button>
         </div>
-      </template>
-
-      <el-table v-loading="scrubLoading" :data="scrubRuns" row-key="id" size="small" empty-text="暂无巡检记录">
-        <el-table-column label="开始时间" width="176">
-          <template #default="{ row }">{{ formatTime(row.startedAt) }}</template>
-        </el-table-column>
-        <el-table-column label="结束时间" width="176">
-          <template #default="{ row }">{{ formatTime(row.finishedAt) }}</template>
-        </el-table-column>
-        <el-table-column label="状态" width="100">
-          <template #default="{ row }">
-            <el-tag :type="runStatus(row.status).type" size="small">{{ runStatus(row.status).label }}</el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="blobsChecked" label="已检块数" width="90" align="right" />
-        <el-table-column prop="blobsMissing" label="缺失块数" width="90" align="right" />
-        <el-table-column prop="blobsCorrupted" label="损坏块数" width="90" align="right" />
-        <el-table-column label="异常详情" min-width="180">
-          <template #default="{ row }">
-            <div v-if="row.error" class="error-summary" :title="row.error">{{ row.error }}</div>
-            <el-popover v-if="Object.keys(row.detail).length" trigger="click" width="min(420px, 90vw)">
-              <pre class="scrub-detail">{{ JSON.stringify(row.detail, null, 2) }}</pre>
-              <template #reference>
-                <el-button type="primary" text size="small">查看详情</el-button>
-              </template>
-            </el-popover>
-            <span v-else-if="!row.error">—</span>
-          </template>
-        </el-table-column>
-      </el-table>
-    </el-card>
-
-    <el-dialog
-      v-model="editorOpen"
-      :title="editingId ? '编辑备份目标' : '新建备份目标'"
-      width="min(480px, 95vw)"
-      :close-on-click-modal="false"
-      :close-on-press-escape="!savingTarget"
-      :show-close="!savingTarget"
-    >
-      <el-form label-width="130px" :disabled="savingTarget" @submit.prevent="saveTarget">
-        <el-form-item label="名称" required>
-          <el-input v-model="form.name" />
-        </el-form-item>
-        <el-form-item label="路径" required>
-          <el-input v-model="form.path" placeholder="服务器上的绝对路径" />
-        </el-form-item>
-        <el-form-item label="保留份数" required>
-          <el-input-number v-model="form.retentionCount" :min="1" :max="MAX_TARGET_SETTING" :precision="0" />
-        </el-form-item>
-        <el-form-item label="备份间隔（小时）" required>
-          <el-input-number v-model="form.intervalHours" :min="1" :max="MAX_TARGET_SETTING" :precision="0" />
-        </el-form-item>
-        <el-form-item label="启用">
-          <el-switch v-model="form.enabled" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button :disabled="savingTarget" @click="editorOpen = false">取消</el-button>
-        <el-button type="primary" :loading="savingTarget" @click="saveTarget">保存</el-button>
-      </template>
-    </el-dialog>
-
-    <el-drawer v-model="historyOpen" :title="`运行历史 · ${historyTarget?.name ?? ''}`" size="min(960px, 100%)" append-to-body>
-      <el-button class="history-refresh" :loading="historyLoading" @click="loadHistory">刷新</el-button>
-      <el-table v-loading="historyLoading" :data="historyRuns" row-key="id" size="small" empty-text="暂无出站备份运行记录">
-        <el-table-column label="开始时间" width="176">
-          <template #default="{ row }">{{ formatTime(row.startedAt) }}</template>
-        </el-table-column>
-        <el-table-column label="状态" width="90">
-          <template #default="{ row }">
-            <el-tag :type="runStatus(row.status).type" size="small">{{ runStatus(row.status).label }}</el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column label="快照 ID" min-width="156" show-overflow-tooltip>
-          <template #default="{ row }">{{ row.snapshotId ?? '—' }}</template>
-        </el-table-column>
-        <el-table-column label="数据库大小" width="100" align="right">
-          <template #default="{ row }">{{ sizeText(row.dbBytes) }}</template>
-        </el-table-column>
-        <el-table-column prop="blobsCopied" label="复制块数" width="80" align="right" />
-        <el-table-column prop="blobsSkipped" label="跳过块数" width="80" align="right" />
-        <el-table-column prop="prunedSnapshots" label="清理快照数" width="94" align="right" />
-        <el-table-column label="错误" min-width="148" show-overflow-tooltip>
-          <template #default="{ row }">{{ row.error || '—' }}</template>
-        </el-table-column>
-      </el-table>
-    </el-drawer>
+      </div>
+      <p v-if="scrubNotice" role="status">{{ scrubNotice }}</p>
+      <p v-if="scrub.error" class="issue" role="alert">{{ scrub.error }}</p>
+      <p v-if="!scrub.rows.length && !scrub.error" class="group empty">{{ scrub.loading ? '正在加载巡检记录…' : '暂无巡检记录' }}</p>
+      <ol v-else-if="scrub.rows.length" class="group timeline" aria-label="巡检记录">
+        <li v-for="run in scrub.rows" :key="run.id" :data-status="run.status">
+          <div class="line">
+            <span class="badge">{{ statuses[run.status] }}</span>
+            <span>开始 {{ formatTime(run.startedAt) }}</span>
+            <span v-if="run.finishedAt">结束 {{ formatTime(run.finishedAt) }}</span>
+          </div>
+          <div class="counts"><span>已检 {{ run.blobsChecked }} 块</span><span>缺失 {{ run.blobsMissing }} 块</span><span>损坏 {{ run.blobsCorrupted }} 块</span></div>
+          <p v-if="run.error" class="issue">{{ run.error }}</p>
+          <details v-if="Object.keys(run.detail).length"><summary>查看详情</summary><pre>{{ JSON.stringify(run.detail, null, 2) }}</pre></details>
+        </li>
+      </ol>
+    </section>
+    <dialog v-if="mode" ref="dialog" aria-labelledby="target-title" @cancel.prevent="!targetBusy && closeDialog()">
+      <h2 id="target-title">{{ mode === 'new' ? '新建备份目标' : mode === 'edit' ? '编辑备份目标' : '删除备份目标' }}</h2>
+      <p v-if="mode === 'delete'">确定删除备份目标「{{ form.name }}」吗？仅删除配置，目标目录中已有的备份文件会保留。</p>
+      <form v-else id="target-form" @submit.prevent="submitTarget()">
+        <label>名称<input v-model="form.name" required autofocus :disabled="targetBusy"></label>
+        <label>路径<input v-model="form.path" required placeholder="服务器上的绝对路径" :disabled="targetBusy"></label>
+        <label>保留份数<input v-model.number="form.retentionCount" type="number" min="1" max="2147483647" required :disabled="targetBusy"></label>
+        <label>备份间隔（小时）<input v-model.number="form.intervalHours" type="number" min="1" max="2147483647" required :disabled="targetBusy"></label>
+        <label class="line"><input v-model="form.enabled" type="checkbox" :disabled="targetBusy">启用</label>
+      </form>
+      <p v-if="problem" class="issue" role="alert">{{ problem }}</p>
+      <footer>
+        <button :autofocus="mode === 'delete'" :disabled="targetBusy" @click="closeDialog">取消</button>
+        <button v-if="mode === 'delete'" class="danger" :disabled="targetBusy" @click="submitTarget()">删除</button>
+        <button v-else class="primary" form="target-form" type="submit" :disabled="targetBusy">保存</button>
+      </footer>
+    </dialog>
   </div>
 </template>
 
 <style scoped>
-.outbound-backup {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 1.5rem;
-}
-
-.toolbar {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 0.5rem;
-}
-
-.toolbar h2 {
-  margin: 0 0.5rem 0 0;
-  font-size: 1rem;
-  font-weight: 600;
-}
-
-.toolbar :deep(.el-button + .el-button) {
-  margin-left: 0;
-}
-
-.target-actions {
-  display: flex;
-  gap: 0.25rem;
-}
-
-.target-actions .el-button {
-  margin-left: 0;
-  padding-inline: 0.25rem;
-}
-
-.error-summary {
-  overflow: hidden;
-  color: var(--el-color-danger);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.scrub-detail {
-  max-height: 40vh;
-  margin: 0;
-  overflow: auto;
-  overflow-wrap: anywhere;
-  white-space: pre-wrap;
-}
-
-.history-refresh {
-  margin-bottom: 0.75rem;
+.history { border-top: 1px solid var(--line); padding-top: 14px; margin-top: 15px; }
+@media (max-width: 740px) {
+  .backup .actions { order: 2; gap: 4px; }
+  .backup .actions button { padding-inline: 7px; }
 }
 </style>
