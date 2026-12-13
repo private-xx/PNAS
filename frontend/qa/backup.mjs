@@ -105,8 +105,11 @@ await run(async ({ page, width, open, setMock, calls }) => {
   let deny = false, conflict = false, delayed = false
   const late = deferred(page, '/a/runs')
   const pending = deferred(page, '/scrub/run')
+  const initial = deferred(page, '/scrub/runs')
+  let first = true
   mock(setMock, 'ADMIN', (api, method, request) => {
     if (api === '/devices' || api === '/backup/runs') return { json: [] }
+    if (api === '/backup/scrub/runs' && first) { first = false; return initial.hold() }
     if (api === '/backup/scrub/runs') return deny ? { status: 403 } : { json: scrubs }
     if (api === '/backup/scrub/run' && method === 'POST') return delayed ? pending.hold() : conflict ? { status: 409 } : { json: { jobId: 'check' } }
     if (api === outbound && method === 'GET') return { json: targets }
@@ -129,6 +132,10 @@ await run(async ({ page, width, open, setMock, calls }) => {
     if (api === outbound + '/b/runs') return { json: [{ ...history, targetId: 'b' }] }
   })
   await open('/backup')
+  await initial.wait()
+  const disabledBeforeLoad = await button(page, '立即巡检').isDisabled()
+  await initial.release({ json: scrubs })
+  assert(disabledBeforeLoad, '首次巡检列表未返回时不允许提交')
   const admin = page.locator('.outbound-backup')
   const row = name => admin.locator('article').filter({ has: text(page, name) })
   await text(admin, '发现损坏').waitFor()

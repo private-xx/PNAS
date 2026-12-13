@@ -217,8 +217,10 @@ async function submitTarget(run?: api.OutboundTargetDto) {
   }
 }
 
+const scrubBlocked = computed(() => !scrub.loaded || scrub.loading || scrubBusy.value || scrubbing.value || waiting.value.has('scrub'))
+
 async function runScrub() {
-  if (!active() || scrubBusy.value || scrubbing.value || waiting.value.has('scrub')) return
+  if (!active() || scrubBlocked.value) return
   scrubBusy.value = true
   scrubNotice.value = ''
   try {
@@ -320,7 +322,7 @@ onBeforeUnmount(stop)
         <h2 id="scrub-heading">数据完整性巡检</h2>
         <div class="line">
           <button aria-label="刷新巡检记录" :disabled="scrub.loading || scrubBusy" @click="scrub.load()"><Icon name="RotateCcw" /></button>
-          <button class="primary" :disabled="scrubBusy || scrubbing || waiting.has('scrub')" @click="runScrub"><Icon name="ShieldCheck" />立即巡检</button>
+          <button class="primary" :disabled="scrubBlocked" @click="runScrub"><Icon name="ShieldCheck" />立即巡检</button>
         </div>
       </div>
       <p v-if="scrubNotice" role="status">{{ scrubNotice }}</p>
