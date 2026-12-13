@@ -6,6 +6,7 @@ interface Navigation {
   area: Ref<FileArea>
   entryId: Ref<number>
   enter(area: FileArea): Promise<void>
+  takeEntry(): FileArea
   immersive: Ref<boolean>
 }
 
@@ -17,20 +18,41 @@ export function provideNavigation(): Navigation {
   const area = ref<FileArea>('home')
   const entryId = ref(0)
   const immersive = ref(false)
+  let pending: FileArea | undefined
 
   watch(() => route.name, name => {
     immersive.value = false
-    if (name !== 'files') area.value = 'home'
+    if (name !== 'files') {
+      pending = undefined
+      area.value = 'home'
+    }
   })
 
   async function enter(next: FileArea) {
     // 先发布目标，让跨页时首次挂载和页内重复进入读取同一个命令。
+    pending = next
     area.value = next
-    entryId.value++
-    if (route.name !== 'files') await router.push({ name: 'files' })
+    const id = ++entryId.value
+    if (route.name !== 'files') {
+      try {
+        await router.push({ name: 'files' })
+      } finally {
+        if (id === entryId.value && route.name !== 'files') {
+          pending = undefined
+          area.value = 'home'
+        }
+      }
+    }
   }
 
-  const navigation = { area, entryId, enter, immersive }
+  // area 同时用于侧栏高亮，历史回放更新高亮不应生成下一次进入命令。
+  function takeEntry(): FileArea {
+    const target = pending ?? 'home'
+    pending = undefined
+    return target
+  }
+
+  const navigation = { area, entryId, enter, takeEntry, immersive }
   provide(navigationKey, navigation)
   return navigation
 }

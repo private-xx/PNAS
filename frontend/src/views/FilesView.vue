@@ -1,8 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import * as nodesApi from '@/api/nodes'
 import { errorMessage } from '@/api/http'
+import { useSessionStore } from '@/stores/session'
+import Icon from '@/ui/Icon.vue'
+import PageTools from '@/ui/PageTools.vue'
+import { useNavigation } from '@/ui/navigation'
 import { sizeText } from '@/utils/format'
 import { useUploader } from '@/components/ChunkUploader'
 import TransferDialog from '@/components/TransferDialog.vue'
@@ -14,8 +18,14 @@ import { isAccessLost, useFileLocation, type FileArea } from '@/components/useFi
 const areas: Record<FileArea, string> = { home: '我的文件', shared: '共享给我', trash: '回收站' }
 const {
   area, crumbs, current, nodes, loading, error, currentParentId, canCreate, uploadParentId,
-  switchArea, openDir, goCrumb, backToEntry, reload,
+  switchArea, openDir, goCrumb, backToEntry, reload, canBack, canForward, back, forward,
 } = useFileLocation()
+const navigation = useNavigation()
+const session = useSessionStore()
+const generation = session.generation
+let disposed = false
+onBeforeUnmount(() => { disposed = true })
+const active = () => !disposed && session.generation === generation
 const atSharedEntry = computed(() => area.value === 'shared' && !current.value)
 const sharing = ref<nodesApi.NodeDto | null>(null)
 const newDirName = ref('')
@@ -43,6 +53,7 @@ function begin(op: BatchAction, rows: nodesApi.NodeDto[]) {
 }
 
 function batchLost(results: BatchResult[]) {
+  if (!active()) return
   void backToEntry()
   // 失权后仅按原顺序保留结果，不再显示名称、错误详情或重试入口。
   lostResults.value = results.map((row, i) => `第 ${i + 1} 项：${statuses[row.status]}`).join('；')
@@ -50,9 +61,9 @@ function batchLost(results: BatchResult[]) {
 
 const { tasks, enqueue, retryTask, cancelTask, clearFinished } = useUploader(
   () => uploadParentId.value,
-  parentId => { if (parentId === currentParentId.value) void reload() },
+  parentId => { if (active() && parentId === currentParentId.value) void reload() },
   (parentId, reason) => {
-    if (parentId === currentParentId.value && isAccessLost(reason)) void backToEntry()
+    if (active() && parentId === currentParentId.value && isAccessLost(reason)) void backToEntry()
   },
   // 导航会替换路径数组；同一视图的刷新只更新数组内的目录能力。
   crumbs,
@@ -83,11 +94,11 @@ async function createDir() {
   const path = crumbs.value
   try {
     await nodesApi.createDir(parentId, newDirName.value.trim())
-    if (path !== crumbs.value) return
+    if (!active() || path !== crumbs.value) return
     newDirName.value = ''
     await reload()
   } catch (reason) {
-    if (path === crumbs.value) actionError(reason, '新建目录失败')
+    if (active() && path === crumbs.value) actionError(reason, '新建目录失败')
   }
 }
 
@@ -98,12 +109,12 @@ async function rename(node: nodesApi.NodeDto) {
       inputValue: node.name,
       inputValidator: (v) => (v && v.trim() ? true : '名称不能为空'),
     })
-    if (path !== crumbs.value) return
+    if (!active() || path !== crumbs.value) return
     await nodesApi.renameNode(node.id, value.trim())
-    if (path === crumbs.value) await reload()
+    if (active() && path === crumbs.value) await reload()
   } catch (error) {
     if (error !== 'cancel' && error !== 'close') {
-      if (path === crumbs.value) actionError(error, '重命名失败')
+      if (active() && path === crumbs.value) actionError(error, '重命名失败')
     }
   }
 }
@@ -128,36 +139,43 @@ async function onDrop(event: DragEvent) {
   }
 }
 
-onMounted(reload)
+watch(area, next => { navigation.area.value = next }, { flush: 'sync' })
+watch(navigation.entryId, () => { void switchArea(navigation.takeEntry()) }, { immediate: true })
 </script>
 
 <template>
+  <PageTools>
+    <template #path>
+      <nav class="location" aria-label="文件路径">
+        <div class="arrows">
+          <button aria-label="后退" :disabled="!canBack || loading" @click="back"><Icon name="ChevronLeft" /></button>
+          <button aria-label="前进" :disabled="!canForward || loading" @click="forward"><Icon name="ChevronRight" /></button>
+        </div>
+        <button class="up" aria-label="返回上级" :disabled="!current || loading" @click="goCrumb(crumbs.length - 2)">
+          <Icon name="ChevronLeft" />
+        </button>
+        <div v-if="current" class="ancestors">
+          <button @click="goCrumb(-1)">{{ areas[area] }}</button>
+          <template v-for="(c, i) in crumbs.slice(0, -1)" :key="c.id">
+            <Icon name="ChevronRight" />
+            <button :title="c.name" @click="goCrumb(i)">{{ c.name }}</button>
+          </template>
+          <Icon name="ChevronRight" />
+        </div>
+        <span aria-current="page" :title="current?.name">{{ current?.name ?? areas[area] }}</span>
+      </nav>
+    </template>
+  </PageTools>
   <div class="files">
     <div class="toolbar">
-      <el-button-group>
-        <el-button
-          v-for="(label, key) in areas" :key="key" :type="area === key ? 'primary' : 'default'"
-          :aria-pressed="area === key" @click="switchArea(key)"
-        >{{ label }}</el-button>
-      </el-button-group>
-      <el-button text @click="reload">刷新</el-button>
+      <el-button text :disabled="loading" @click="reload">{{ error ? '重试' : '刷新' }}</el-button>
     </div>
-    <el-breadcrumb v-if="crumbs.length" separator="/">
-      <el-breadcrumb-item>
-        <button class="path" @click="goCrumb(-1)">{{ areas[area] }}</button>
-      </el-breadcrumb-item>
-      <el-breadcrumb-item v-for="(c, i) in crumbs" :key="c.id">
-        <button class="path" @click="goCrumb(i)">
-          {{ c.name }}<span v-if="area === 'shared' && i === 0">（来自{{ c.ownerDisplayName }}）</span>
-        </button>
-      </el-breadcrumb-item>
-    </el-breadcrumb>
     <el-alert v-if="error" :title="error" type="warning" :closable="false" />
     <p v-if="area === 'shared' && current" class="owner">
       <template v-if="canCreate || uploadParentId">
         新增内容归{{ current.ownerDisplayName }}所有，覆盖已有文件不改变所有权。
       </template>
-      <template v-else-if="!loading">只读目录 · 所有者：{{ current.ownerDisplayName }}</template>
+      <template v-else-if="!loading && !error">只读目录 · 所有者：{{ current.ownerDisplayName }}</template>
     </p>
     <div v-if="canCreate || uploadParentId" class="actions">
       <template v-if="canCreate">
@@ -185,7 +203,7 @@ onMounted(reload)
         @click="begin(op, selected)">批量{{ labels[op] }}</el-button>
       <span v-if="!commonActions.length">所选项没有共同操作</span>
     </div>
-    <el-table v-loading="loading" :data="nodes" size="small" @selection-change="selected = $event" :empty-text="atSharedEntry ? '暂无共享目录' : '这里什么都没有'">
+    <el-table v-if="!error || nodes.length" v-loading="loading" :data="nodes" size="small" @selection-change="selected = $event" :empty-text="atSharedEntry ? '暂无共享目录' : '这里什么都没有'">
       <el-table-column v-if="nodes.some(selectable)" type="selection" width="36" :selectable="selectable" />
       <el-table-column label="名称" min-width="120">
         <template #default="{ row }">
@@ -275,6 +293,46 @@ onMounted(reload)
 </template>
 
 <style scoped>
+.location, .arrows, .ancestors {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.location { gap: 9px; font-size: 13px; font-weight: 500; color: var(--deep); }
+.location button {
+  display: grid;
+  place-items: center;
+  border: none;
+  background: none;
+  color: var(--sub);
+  padding: 0;
+  font: inherit;
+  cursor: pointer;
+  transition: background var(--duration), color var(--duration);
+}
+.location button:disabled { opacity: .4; cursor: default; }
+.location button:enabled:hover { color: var(--active-text); }
+.arrows { flex: none; gap: 3px; margin: 0 3px 0 -9px; }
+.arrows button { width: 36px; height: 36px; border-radius: 10px; }
+.arrows button:enabled:hover { background: var(--soft); }
+.arrows svg, .up svg { width: 19px; height: 19px; stroke-width: 2.1; }
+.ancestors { gap: 9px; overflow-x: auto; scrollbar-width: thin; }
+.ancestors svg { flex: none; width: 14px; height: 14px; color: var(--faint); }
+.ancestors button, .location span {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ancestors button { flex: none; max-width: 14em; height: 36px; outline-offset: -2px; }
+.ancestors + span { flex: none; max-width: 50%; }
+.location .up { display: none; }
+@media (max-width: 740px) {
+  .arrows, .ancestors { display: none; }
+  .location { gap: 0; }
+  .location .up { display: grid; flex: none; width: 44px; height: 44px; }
+  .ancestors + span { flex: 0 1 auto; max-width: none; }
+}
 .files {
   padding: 1rem;
   max-width: 100%;
@@ -296,8 +354,7 @@ onMounted(reload)
   margin-bottom: 0.75rem;
 }
 .actions .el-button { margin-left: 0; }
-.el-breadcrumb, .el-alert { margin-bottom: 0.75rem; }
-.el-breadcrumb__item { max-width: 100%; }
+.el-alert { margin-bottom: 0.75rem; }
 .path {
   cursor: pointer;
   border: none;

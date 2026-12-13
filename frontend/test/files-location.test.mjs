@@ -472,3 +472,220 @@ test('队列满时重选在途文件只提交一次；清理已完成项不丢�
   await upload.enqueue([file('a')])
   assert.deepEqual(commits, ['a', 'b', 'c', 'a'])
 })
+
+async function directoryTree() {
+  const { useFileLocation } = await vite.ssrLoadModule('/src/components/useFileLocation.ts')
+  const location = useFileLocation()
+  const visits = []
+  const tree = {
+    home, [home.id]: [{ ...root, parentId: home.id }], shared: [root],
+    [root.id]: [child], [child.id]: [{ id: 'leaf', name: '目录内容' }], trash: [{ id: 'deleted' }],
+  }
+  http.defaults.adapter = async ({ url, params }) => {
+    const key = url === '/nodes/home' ? 'home' : url === '/nodes/shared-with-me' ? 'shared'
+      : params.trash ? 'trash' : params.parentId
+    visits.push([key, params?.shareRootId])
+    const data = tree[key]
+    if (data instanceof Error) throw data
+    return { data: await data }
+  }
+  await location.reload()
+  return { location, tree, visits }
+}
+
+test('前进后退从对应入口逐层读取 ID，重新取得每级名称和授权', async () => {
+  const { location: l, visits, tree } = await directoryTree()
+  await l.openDir(root)
+  await l.openDir(child)
+  await l.switchArea('shared')
+  await l.openDir(root)
+  await l.openDir(child)
+  await l.switchArea('trash')
+  visits.length = 0
+  tree.shared = [{ ...root, name: '入口新名' }]
+  tree.album = [{ ...child, name: '子级新名', capabilities: ['READ', 'UPLOAD'] }]
+  await l.back()
+  assert.deepEqual(visits, [['shared', undefined], ['album', 'album'], ['trip', 'album']])
+  assert.deepEqual(l.crumbs.value.map(c => c.name), ['入口新名', '子级新名'])
+  assert.equal(l.uploadParentId.value, child.id)
+  await l.forward()
+  assert.equal(l.nodes.value[0].id, 'deleted')
+  assert.equal(l.canForward.value, false)
+  for (let i = 0; i < 3; i++) await l.back()
+  visits.length = 0
+  await l.back()
+  assert.deepEqual(visits, [['home', undefined], [home.id, undefined], ['album', undefined], ['trip', undefined]])
+  assert.equal(l.shareRootId.value, undefined)
+  assert.equal(l.area.value, 'home')
+})
+
+for (const [reason, replacement] of [
+  ['同名替换', [{ ...root, id: 'other' }]], ['失去 READ', [{ ...root, capabilities: ['CREATE'] }]],
+  ['变为文件', [{ ...root, kind: 'FILE' }]], ['403', failure(403)], ['404', failure(404)],
+]) {
+  test(`共享根${reason}：不能直达后代，退回入口并删除关联历史`, async () => {
+    const { location: l, visits, tree } = await directoryTree()
+    await l.switchArea('shared')
+    await l.openDir(root)
+    await l.openDir(child)
+    await l.switchArea('trash')
+    tree.shared = replacement
+    visits.length = 0
+    await l.back()
+    assert.equal(l.area.value, 'shared')
+    assert.ok(l.error.value)
+    assert.deepEqual(l.crumbs.value, [])
+    assert.equal(l.uploadParentId.value, null)
+    assert.ok(!l.nodes.value.some(n => n.id === 'leaf'))
+    assert.ok(visits.every(([key]) => key === 'shared'))
+    tree.shared = [root]
+    await l.back()
+    assert.equal(l.area.value, 'home', '不再重放失效的根及其后代，保留无关历史')
+    assert.equal(l.canBack.value, false)
+  })
+}
+
+test('重载时祖先失权立即销毁旧视图；批处理回调同步换路径且不再二次清空结果', async () => {
+  const { location: l, tree } = await directoryTree()
+  await l.switchArea('shared')
+  await l.openDir(root)
+  await l.openDir(child)
+  const view = l.crumbs.value
+  await l.reload()
+  assert.equal(l.crumbs.value, view)
+  tree.shared = []
+  await l.reload()
+  assert.notEqual(l.crumbs.value, view)
+  assert.deepEqual(l.crumbs.value, [])
+  assert.deepEqual(l.nodes.value, [])
+  tree.shared = [root]
+  await l.switchArea('shared')
+  await l.openDir(root)
+  const returning = l.backToEntry()
+  const entry = l.crumbs.value
+  assert.deepEqual(entry, [])
+  await returning
+  assert.equal(l.crumbs.value, entry)
+  await l.back()
+  assert.equal(l.area.value, 'home')
+})
+
+test('网络错误不移动历史游标，重试后可前进；后退后另开分支截断前进', async () => {
+  const { location: l, tree } = await directoryTree()
+  await l.openDir(root)
+  await l.switchArea('trash')
+  tree.album = failure(503, '暂不可用')
+  await l.back()
+  assert.match(l.error.value, /暂不可用/)
+  assert.equal(l.canForward.value, false)
+  assert.equal(l.canBack.value, true)
+  tree.album = [child]
+  await l.back()
+  assert.equal(l.current.value.id, root.id)
+  assert.equal(l.canForward.value, true)
+  await l.openDir(child)
+  assert.equal(l.canForward.value, false)
+  await l.forward()
+  assert.equal(l.current.value.id, child.id)
+})
+
+test('慢历史请求被区域命令取代后，不继续读取下一级，也不覆盖历史', async () => {
+  const { location: l, tree, visits } = await directoryTree()
+  await l.openDir(root)
+  await l.switchArea('trash')
+  const slow = Promise.withResolvers()
+  tree[home.id] = slow.promise
+  const pending = l.back()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(visits.at(-1)[0], home.id)
+  await l.switchArea('shared')
+  slow.resolve([root])
+  await pending
+  assert.equal(visits.at(-1)[0], 'shared')
+  assert.equal(l.area.value, 'shared')
+  await l.back()
+  assert.equal(l.area.value, 'trash')
+})
+
+test('重复区域命令回根不堆叠，手机上级沿路径而非上次访问位置', async () => {
+  const { location: l } = await directoryTree()
+  await l.switchArea('shared')
+  await l.openDir(root)
+  await l.openDir(child)
+  await l.switchArea('shared')
+  await l.switchArea('shared')
+  assert.deepEqual(l.crumbs.value, [])
+  await l.back()
+  assert.equal(l.current.value.id, child.id)
+  await l.goCrumb(l.crumbs.value.length - 2)
+  assert.equal(l.current.value.id, root.id)
+  await l.goCrumb(-1)
+  assert.equal(l.currentParentId.value, null)
+  assert.equal(l.area.value, 'shared')
+})
+
+test('子目录失权不影响另一共享根的同 ID 目录；入口重试成功前不切换历史游标', async () => {
+  const { location: l, tree } = await directoryTree()
+  const direct = { ...child, parentId: null, name: '独立共享' }
+  tree.shared = [root, direct]
+  await l.switchArea('shared')
+  await l.openDir(root)
+  await l.openDir(child)
+  await l.switchArea('shared')
+  await l.openDir(direct)
+  await l.back()
+  tree.album = [{ ...child, capabilities: [] }]
+  await l.back()
+  assert.ok(l.error.value)
+  assert.equal(l.current.value, undefined)
+  assert.equal(l.uploadParentId.value, null)
+  await l.forward()
+  assert.equal(l.shareRootId.value, child.id)
+  assert.equal(l.current.value.name, '独立共享')
+  tree.shared = failure(503, '服务繁忙')
+  await l.back()
+  assert.equal(l.canForward.value, false)
+  assert.equal(l.area.value, 'shared')
+  assert.equal(l.current.value.name, '独立共享')
+  tree.shared = [direct]
+  await l.reload()
+  assert.equal(l.current.value, undefined)
+  assert.equal(l.canForward.value, true)
+  assert.equal(l.error.value, '')
+})
+
+test('历史重验途中切换会话，不继续发送下一层请求', async () => {
+  const { location: l, tree, visits } = await directoryTree()
+  await l.openDir(root)
+  await l.switchArea('trash')
+  const slow = Promise.withResolvers()
+  tree[home.id] = slow.promise
+  const pending = l.back()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(visits.at(-1)[0], home.id)
+  session.generation++
+  slow.resolve([root])
+  await pending
+  assert.equal(visits.at(-1)[0], home.id)
+  assert.equal(l.area.value, 'trash')
+  assert.equal(l.canForward.value, false)
+})
+
+test('后退遭拒且回退入口断网，不提前把原位置放进前进栈', async () => {
+  const { location: l, tree } = await directoryTree()
+  await l.switchArea('shared')
+  await l.openDir(root)
+  await l.switchArea('trash')
+  let reads = 0
+  Object.defineProperty(tree, 'shared', { get: () => ++reads === 2 ? failure(503) : [root] })
+  tree.album = failure(403)
+  await l.back()
+  assert.deepEqual(l.crumbs.value, [])
+  assert.equal(l.canForward.value, false)
+  await l.reload()
+  assert.equal(l.area.value, 'shared')
+  assert.equal(l.canForward.value, true)
+  assert.equal(l.error.value, '')
+  await l.forward()
+  assert.equal(l.area.value, 'trash')
+})
