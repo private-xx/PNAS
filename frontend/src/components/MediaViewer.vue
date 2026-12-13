@@ -1,265 +1,261 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import * as mediaApi from '@/api/media'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { ElMessage } from 'element-plus'
+import { http } from '@/api/http'
+import { getAsset, mediaContentUrl, thumbUrl, type AssetDetail, type TimelineItem } from '@/api/media'
+import { isAccessLost } from '@/components/useFileLocation'
+import { useSessionStore } from '@/stores/session'
+import Icon from '@/ui/Icon.vue'
+import { useNavigation } from '@/ui/navigation'
 import { durationText, sizeText } from '@/utils/format'
 
-const props = defineProps<{ items: mediaApi.TimelineItem[] }>()
+const props = defineProps<{ items: TimelineItem[] }>()
 const index = defineModel<number>('index', { default: -1 })
-
+const emit = defineEmits<{ lost: [] }>()
+const { immersive } = useNavigation()
+const session = useSessionStore()
+const generation = session.generation
+const panel = ref<HTMLDialogElement>()
+const strip = ref<HTMLElement>()
+const video = ref<HTMLVideoElement>()
+const detail = ref<AssetDetail>()
+const original = ref('')
+const ready = ref(false)
+const failed = ref(false)
 const rotation = ref(0)
-const highResReady = ref(false)
-/** 原图 / 视频加载失败:改用降级面板,避免舞台空白。 */
-const imageError = ref(false)
-const videoError = ref(false)
-const detail = ref<mediaApi.AssetDetail | null>(null)
-/** 防止快速翻页时旧请求的详情覆盖当前项。 */
-let detailToken = 0
 
-const current = computed(() => (index.value >= 0 ? props.items[index.value] ?? null : null))
-const visible = computed({
-  get: () => index.value >= 0,
-  set: (v: boolean) => {
-    if (!v) index.value = -1
-  },
-})
-
-watch(current, (item) => {
-  rotation.value = 0
-  highResReady.value = false
-  imageError.value = false
-  videoError.value = false
-  detail.value = null
-  const token = ++detailToken
-  if (!item) return
-  mediaApi
-    .getAsset(item.assetId)
-    .then((d) => {
-      if (token === detailToken) detail.value = d
-    })
-    .catch(() => {
-      // 详情只用于展示元信息,失败时退回时间线条目里的字段
-    })
-})
-
-/** 时长来源:详情优先,退回时间线条目(与下方提示共用同一来源)。 */
-const durationMs = computed<number | null>(
-  () => detail.value?.durationMs ?? current.value?.durationMs ?? null,
-)
-
-/** 旋转 90°/270° 时交换尺寸约束,避免大图越出舞台(纯 CSS transform,不改布局)。 */
-const imageStyle = computed(() => ({
-  transform: `rotate(${rotation.value}deg)`,
-  maxWidth: rotation.value % 180 === 0 ? undefined : 'min(100%, 68vh)',
-}))
-
-/** 元信息一律按**本地时区**格式化(R16:禁止直接展示 UTC 字符串)。 */
+// 续页可能在前面插入同日项目。只有调用方换下标才换 ID，重排仅同步新下标。
+const assetId = ref<string>()
+watch(index, i => { assetId.value = props.items[i]?.assetId }, { immediate: true })
+const position = computed(() => assetId.value == null ? -1 : props.items.findIndex(item => item.assetId === assetId.value))
+watch(position, i => { if (i !== index.value) index.value = i })
+const current = computed(() => session.generation === generation ? props.items[position.value] : undefined)
+const poster = computed(() => current.value?.thumbStatus === 'READY' ? thumbUrl(current.value.assetId, 512) : undefined)
 const metaText = computed(() => {
   const item = current.value
   if (!item) return ''
-  const parts: string[] = []
-  const iso = detail.value?.takenAt ?? item.takenAt
-  if (iso) {
-    const d = new Date(iso)
-    if (!Number.isNaN(d.getTime())) parts.push(d.toLocaleString('zh-CN'))
-  }
+  const parts = []
+  const date = new Date(detail.value?.takenAt ?? item.takenAt)
+  if (!Number.isNaN(date.getTime())) parts.push(date.toLocaleString('zh-CN'))
   const width = detail.value?.width ?? item.width
   const height = detail.value?.height ?? item.height
   if (width && height) parts.push(`${width}×${height}`)
-  if (item.kind === 'VIDEO' && durationMs.value) parts.push(durationText(durationMs.value))
-  const bytes = detail.value?.sizeBytes ?? item.sizeBytes
-  if (typeof bytes === 'number') parts.push(sizeText(bytes))
+  const duration = detail.value?.durationMs ?? item.durationMs
+  if (item.kind === 'VIDEO' && duration != null) parts.push(durationText(duration))
+  parts.push(sizeText(detail.value?.sizeBytes ?? item.sizeBytes))
   return parts.join(' · ')
 })
 
+function close() {
+  panel.value?.close()
+  index.value = -1
+}
 function step(delta: number) {
-  const next = index.value + delta
-  if (next >= 0 && next < props.items.length) index.value = next
+  const next = position.value + delta
+  if (props.items[next]) index.value = next
 }
-
-function onKey(e: KeyboardEvent) {
-  if (!visible.value) return
-  if (e.key === 'Escape') {
-    index.value = -1
-    return
+function onKey(event: KeyboardEvent) {
+  if (event.defaultPrevented || event.isComposing || !['ArrowRight', 'ArrowLeft'].includes(event.key)) return
+  if (event.target instanceof Element && event.target.closest('video, input, textarea, select, [contenteditable]')) return
+  event.preventDefault()
+  step(event.key === 'ArrowRight' ? 1 : -1)
+}
+let start: Touch | undefined
+function touchStart(event: TouchEvent) {
+  start = event.touches.length === 1 ? event.touches[0] : undefined
+  // 保留视频底部控制条的拖动进度手势。
+  if (start && event.target instanceof HTMLVideoElement && start.clientY >= event.target.getBoundingClientRect().bottom - 64) {
+    start = undefined
   }
-  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
-  // 焦点在视频控件/输入框时把方向键让给原生控件
-  const target = e.target instanceof HTMLElement ? e.target : null
-  if (target && target.closest('video, input, textarea')) return
-  e.preventDefault()
-  step(e.key === 'ArrowRight' ? 1 : -1)
+}
+function touchEnd(event: TouchEvent) {
+  const from = start
+  start = undefined
+  const to = event.changedTouches[0]
+  if (!from || !to || from.identifier !== to.identifier) return
+  const dx = to.clientX - from.clientX
+  if (Math.abs(dx) > Math.max(44, Math.abs(to.clientY - from.clientY) * 1.5)) step(dx < 0 ? 1 : -1)
 }
 
-onMounted(() => window.addEventListener('keydown', onKey))
-onUnmounted(() => window.removeEventListener('keydown', onKey))
+// 每次切项拥有独立的取消信号，也用它隔离无法取消的详情回执和同 ID 的再次打开。
+let checkVideo: (() => void) | undefined
+watch(() => current.value?.assetId, (id, _, cleanup) => {
+  start = undefined
+  rotation.value = 0
+  detail.value = undefined
+  ready.value = failed.value = false
+  original.value = ''
+  if (!id) return
+  const controller = new AbortController()
+  const { signal } = controller
+  const active = () => !signal.aborted && session.generation === generation && current.value?.assetId === id
+  function reject(error: unknown) {
+    if (!active()) return
+    if (isAccessLost(error)) {
+      controller.abort()
+      close()
+      ElMessage.warning('媒体已移除或访问权限已变更，正在刷新')
+      emit('lost')
+    } else {
+      failed.value = true
+    }
+  }
+  cleanup(() => {
+    controller.abort()
+    checkVideo = undefined
+    if (original.value) URL.revokeObjectURL(original.value)
+    if (video.value) {
+      video.value.pause()
+      video.value.removeAttribute('src')
+      video.value.load()
+    }
+  })
+  getAsset(id).then(value => {
+    if (active() && value.assetId === id) detail.value = value
+  }).catch(error => {
+    // 普通详情错误仍能使用列表元信息；失权则不允许沿用旧图或下载地址。
+    if (isAccessLost(error)) reject(error)
+  })
+  const url = mediaContentUrl(id)
+  if (current.value?.kind === 'VIDEO') {
+    // 原生播放器直连以保留 Range。error 不暴露状态码，仅失败时复核一个字节。
+    checkVideo = () => {
+      if (!active()) return
+      http.get(url, { baseURL: '', signal, headers: { Range: 'bytes=0-0' }, responseType: 'blob' })
+        .then(() => { if (active()) failed.value = true }).catch(reject)
+    }
+  } else {
+    http.get<Blob>(url, { baseURL: '', signal, responseType: 'blob' }).then(({ data }) => {
+      if (active()) original.value = URL.createObjectURL(data)
+    }).catch(reject)
+  }
+}, { immediate: true })
+
+// 切项替换整个舞台，忽略已移除元素的迟到事件。
+function mediaEvent(event: Event) {
+  const target = event.currentTarget
+  if (!(target instanceof HTMLElement) || !target.isConnected || !current.value) return
+  if (event.type !== 'error') ready.value = true
+  else if (target === video.value) checkVideo?.()
+  else failed.value = true
+}
+watch([panel, current, position], ([el, item]) => {
+  if (!el) return
+  immersive.value = !!item
+  if (!item) return el.close()
+  if (!el.open) el.showModal()
+  strip.value?.querySelector('[aria-current=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+}, { flush: 'post' })
+onBeforeUnmount(() => {
+  panel.value?.close()
+  immersive.value = false
+})
+
+// 横向序列不使用浏览器的 lazy 预取距离，进入条带的图片才设 src。
+watch([strip, () => props.items], ([root], _, cleanup) => {
+  if (!root) return
+  const observer = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      const img = entry.target as HTMLImageElement
+      if (!entry.isIntersecting || !root.contains(img) || root !== strip.value) continue
+      img.src = img.dataset.src!
+      observer.unobserve(img)
+    }
+  }, { root })
+  root.querySelectorAll('img:not([src])').forEach(img => observer.observe(img))
+  cleanup(() => observer.disconnect())
+}, { flush: 'post' })
 </script>
 
 <template>
-  <el-dialog v-model="visible" width="90vw" top="4vh" :title="current?.name" destroy-on-close>
-    <div v-if="current" class="viewer">
-      <template v-if="current.kind === 'VIDEO'">
-        <video
-          v-if="!videoError"
-          :key="current.assetId"
-          :src="mediaApi.mediaContentUrl(current.assetId)"
-          controls
-          preload="metadata"
-          playsinline
-          class="stage"
-          @error="videoError = true"
-        />
-        <div v-else class="stage fallback">
-          <span>该格式可能需 M5 转码后播放</span>
-          <a
-            class="download-btn"
-            :href="mediaApi.mediaContentUrl(current.assetId)"
-            :download="current.name"
-          >下载视频</a>
+  <dialog ref="panel" class="viewer" aria-label="媒体预览" @cancel.prevent="close" @keydown="onKey">
+    <template v-if="current">
+      <header>
+        <div class="info" aria-live="polite">
+          <strong :title="current.name">{{ current.name }}</strong>
+          <small>{{ metaText }}</small>
         </div>
-      </template>
-      <div v-else class="stage image-stage">
-        <div v-if="imageError" class="fallback">
-          <span>该图片暂无法预览</span>
-          <a
-            class="download-btn"
-            :href="mediaApi.mediaContentUrl(current.assetId)"
-            :download="current.name"
-          >下载原图</a>
+        <button v-if="current.kind === 'IMAGE'" aria-label="旋转" title="向左旋转" @click="rotation -= 90"><Icon name="RotateCcw" /></button>
+        <a v-if="detail || ready || original" :href="mediaContentUrl(current.assetId)" :download="current.name"
+          aria-label="下载原件" title="下载原件"><Icon name="Download" /></a>
+        <button autofocus aria-label="关闭预览" title="关闭预览 (Esc)" @click="close"><Icon name="X" /></button>
+      </header>
+      <div :key="current.assetId" class="stage" @touchstart.passive="touchStart" @touchend.passive="touchEnd" @touchcancel="start = undefined">
+        <div v-if="failed" role="status">{{ current.kind === 'VIDEO' ? '无法播放该视频，格式可能不受支持' : '该图片暂时无法预览' }}</div>
+        <video v-else-if="current.kind === 'VIDEO'" ref="video" controls playsinline preload="metadata"
+          :poster="poster" :src="mediaContentUrl(current.assetId)" @loadedmetadata="mediaEvent" @error="mediaEvent" />
+        <div v-else class="picture" :class="{ sideways: rotation % 180 }" :style="{ transform: `rotate(${rotation}deg)` }">
+          <span v-if="!ready" role="status">正在加载…</span>
+          <img v-if="poster && !ready" :src="poster" alt="" @error="($event.target as HTMLImageElement).hidden = true" />
+          <img v-if="original" v-show="ready" class="full-layer" :src="original" :alt="current.name" @load="mediaEvent" @error="mediaEvent" />
         </div>
-        <template v-else>
-          <img
-            v-if="current.thumbStatus === 'READY'"
-            :src="mediaApi.thumbUrl(current.assetId, 512)"
-            :style="imageStyle"
-            class="thumb-layer"
-            alt=""
-          />
-          <img
-            v-if="highResReady || current.thumbStatus !== 'READY'"
-            :src="mediaApi.mediaContentUrl(current.assetId)"
-            :style="imageStyle"
-            :class="current.thumbStatus === 'READY' ? 'full-layer' : 'full-inline'"
-            alt=""
-            @load="highResReady = true"
-            @error="imageError = true"
-          />
-          <img
-            v-else
-            :src="mediaApi.mediaContentUrl(current.assetId)"
-            class="hidden-preload"
-            alt=""
-            @load="highResReady = true"
-            @error="imageError = true"
-          />
-        </template>
       </div>
-
-      <div v-if="metaText" class="meta">{{ metaText }}</div>
-      <div class="actions">
-        <el-button :disabled="index <= 0" @click="step(-1)">上一张</el-button>
-        <el-button v-if="current.kind !== 'VIDEO'" @click="rotation = (rotation + 90) % 360">旋转</el-button>
-        <a
-          class="download-btn"
-          :href="mediaApi.mediaContentUrl(current.assetId)"
-          :download="current.name"
-        >{{ current.kind === 'VIDEO' ? '下载视频' : '下载原图' }}</a>
-        <el-button :disabled="index >= items.length - 1" @click="step(1)">下一张</el-button>
+      <button class="prev" aria-label="上一张" :disabled="position <= 0" @click="step(-1)"><Icon name="ChevronLeft" /></button>
+      <button class="next" aria-label="下一张" :disabled="position >= items.length - 1" @click="step(1)"><Icon name="ChevronRight" /></button>
+      <div ref="strip" class="strip" role="group" aria-label="预览序列">
+        <button v-for="(item, i) in items" :key="item.assetId" :aria-label="`预览：${item.name}`"
+          :aria-current="item.assetId === current.assetId" :tabindex="i === position ? 0 : -1" @click="index = i">
+          <Icon :name="item.kind === 'VIDEO' ? 'Video' : 'Image'" />
+          <img v-if="item.thumbStatus === 'READY'" :data-src="thumbUrl(item.assetId)" alt=""
+            @error="($event.target as HTMLImageElement).hidden = true" />
+          <Icon v-if="item.kind === 'VIDEO'" class="play" name="Play" />
+        </button>
       </div>
-      <div v-if="current.kind === 'VIDEO' && durationMs === null" class="note">
-        该容器暂无法解析时长;若浏览器不支持直放,请等待 M5 转码
-      </div>
-    </div>
-  </el-dialog>
+    </template>
+  </dialog>
 </template>
 
 <style scoped>
+:global(html:has(.viewer[open])) { overflow: hidden; }
 .viewer {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 0.75rem;
+  position: fixed; inset: 0; width: 100%; height: 100dvh; max-width: none; max-height: none; margin: 0;
+  border: none; padding: 0; overflow: hidden; color: white; background: #0a0b0e; color-scheme: dark;
+  --top: env(safe-area-inset-top, 0px); --bottom: env(safe-area-inset-bottom, 0px);
 }
+.viewer::backdrop { background: #0a0b0e; }
+header { position: absolute; inset: var(--top) 0 auto; display: flex; align-items: center; gap: 8px; padding: 0 30px; height: 75px; }
+.info { min-width: 0; margin-right: auto; }
+strong { display: block; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+small { display: block; font-size: 12px; line-height: 15px; margin-top: 4px; color: #ffffffa8; }
+button, a {
+  display: grid; place-items: center; position: relative; flex: none; padding: 0; border: none; width: 37px; height: 37px;
+  color: inherit; border-radius: 50%; background: #ffffff17; cursor: pointer; transition: background var(--duration), opacity var(--duration);
+}
+button:hover:enabled, a:hover { background: #ffffff30; }
+button:disabled { opacity: .35; cursor: default; }
+:focus-visible { outline-color: #7ec1ff; }
 .stage {
-  position: relative;
-  width: min(100%, 1200px);
-  max-height: 68vh;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  overflow: hidden;
+  position: absolute; inset: calc(78px + var(--top)) 76px calc(94px + var(--bottom)); display: grid;
+  place-items: center; container-type: size; overflow: hidden; color: #ffffffb3; touch-action: pan-y pinch-zoom;
 }
-.image-stage {
-  height: 68vh;
+.picture, .stage img, video { position: absolute; width: 100%; height: 100%; object-fit: contain; }
+.picture { display: grid; place-items: center; transition: transform var(--duration); }
+.picture.sideways { width: 100cqh; height: 100cqw; }
+.prev, .next { position: absolute; top: 50%; transform: translateY(-50%); }
+.prev { left: 20px; }
+.next { right: 20px; }
+.strip {
+  position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(14px + var(--bottom));
+  display: flex; gap: 5px; padding: 6px 12px; width: max-content; max-width: min(95vw, 940px);
+  overflow-x: auto; overscroll-behavior: contain; scrollbar-width: none; scroll-padding: 12px;
 }
-video.stage {
-  object-fit: contain;
-}
-.stage img,
-.stage video {
-  max-width: 100%;
-  max-height: 68vh;
-  transition: transform 0.2s;
-}
-.full-layer {
-  position: absolute;
-  inset: 0;
-  margin: auto;
-}
-.full-inline {
-  display: block;
-}
-.hidden-preload {
-  display: none;
-}
-.meta {
-  color: #909399;
-  font-size: 0.8rem;
-}
-.actions {
-  display: flex;
-  gap: 0.5rem;
-  flex-wrap: wrap;
-  justify-content: center;
-}
-.note {
-  color: #909399;
-  font-size: 0.8rem;
-}
-.fallback {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 0.75rem;
-  color: #909399;
-  font-size: 0.9rem;
-}
-.download-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 32px;
-  padding: 0 15px;
-  border: 1px solid #dcdfe6;
-  border-radius: 4px;
-  background: #fff;
-  color: #606266;
-  font-size: 14px;
-  line-height: 1;
-  text-decoration: none;
-  cursor: pointer;
-  transition:
-    color 0.1s,
-    border-color 0.1s,
-    background-color 0.1s;
-}
-.download-btn:hover {
-  color: #409eff;
-  border-color: #c6e2ff;
-  background: #ecf5ff;
-}
-.download-btn:focus-visible {
-  outline: 2px solid #409eff;
-  outline-offset: 1px;
+.strip button { width: 51px; height: 47px; border-radius: 6px; opacity: .55; overflow: hidden; }
+.strip button:hover, .strip button[aria-current=true] { opacity: 1; }
+.strip [aria-current=true] { outline: 2px solid white; outline-offset: 2px; }
+.strip button:focus-visible { outline: 2px solid #7ec1ff; }
+.strip img { position: absolute; width: 100%; height: 100%; object-fit: cover; }
+.strip .play { position: absolute; width: 14px; fill: white; filter: drop-shadow(0 1px 3px #0009); }
+@media (max-width: 740px) {
+  header { height: 66px; padding: 0 10px 0 16px; gap: 0; }
+  strong { font-size: 13px; }
+  small { font-size: 11px; line-height: 14px; }
+  button, a { width: 44px; height: 44px; background-clip: content-box; padding: 5px; }
+  .stage { inset: calc(69px + var(--top)) 8px calc(114px + var(--bottom)); }
+  .prev, .next { top: auto; bottom: calc(68px + var(--bottom)); transform: none; padding: 4px; }
+  .prev { left: 11px; }
+  .next { right: 11px; }
+  .strip { bottom: calc(12px + var(--bottom)); gap: 2px; }
+  .strip button { width: 44px; height: 44px; padding: 0; border-radius: 6px; }
+  .strip [aria-current=true] { outline-offset: 0; }
 }
 </style>

@@ -82,10 +82,15 @@ export function useTimeline() {
     if (!active() || kind.value === next) return
     kind.value = next
     query.value = ''
+    return reload()
+  }
+
+  function reload() {
+    if (!active()) return
     clearItems()
     loading.value = false
     return loadMore()
   }
 
-  return { kind, query, groups, visible, viewerIndex, loaded, loading, finished, error, loadMore, switchKind }
+  return { kind, query, groups, visible, viewerIndex, loaded, loading, finished, error, loadMore, reload, switchKind }
 }

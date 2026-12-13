@@ -122,3 +122,27 @@ for (const reason of ['卸载', '换号']) test(`${reason}后不发布在途结�
   assert.deepEqual(timeline.visible.value, [])
   assert(!timeline.error.value)
 })
+
+test('灯箱失权从头重读当前类型，保留查询但隔离未完成的续页', async () => {
+  const pending = Promise.withResolvers()
+  const requests = []
+  http.defaults.adapter = async config => {
+    requests.push(config.params)
+    if (config.params.cursor) return pending.promise
+    return { data: requests.length === 1 ? first : [item(88, '新图.jpg')] }
+  }
+  const { switchKind, loadMore, reload, viewerIndex, query, visible, loaded } = timeline
+  await switchKind('IMAGE')
+  const old = loadMore()
+  query.value = '图'
+  viewerIndex.value = 1
+  const fresh = reload()
+  assert.equal(loaded.value, 0)
+  assert.equal(viewerIndex.value, -1)
+  await fresh
+  pending.resolve({ data: [item(60)] })
+  await old
+  assert.deepEqual(requests[2], { limit: 60, kind: 'IMAGE' })
+  assert.equal(query.value, '图')
+  assert.deepEqual(visible.value, [item(88, '新图.jpg')])
+})

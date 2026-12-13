@@ -393,7 +393,8 @@ watch(navigation.entryId, () => {
         <span v-if="!commonActions.length">所选项没有共同操作</span>
       </template>
     </FileBrowser>
-    <QuickLook v-if="looking" :node="looking" :thumb="thumbs.get(looking.id)" :downloadable="allows(looking, 'download')" @close="looking = undefined" />
+    <QuickLook v-if="looking" :node="looking" :thumb="thumbs.get(looking.id)" :downloadable="allows(looking, 'download')"
+      @close="looking = undefined" @lost="reload" />
     <el-dialog class="file-operation" v-model="editing" :title="renaming ? '重命名' : '新建目录'" width="min(420px, 92vw)" align-center
       :close-on-click-modal="false" :show-close="!saving" :close-on-press-escape="!saving" destroy-on-close>
       <form @submit.prevent="saveName">

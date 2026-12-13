@@ -7,12 +7,12 @@ import Icon from '@/ui/Icon.vue'
 import PageTools from '@/ui/PageTools.vue'
 import { durationText } from '@/utils/format'
 
-const { kind, query, groups, visible, viewerIndex, loaded, loading, finished, error, loadMore, switchKind } = useTimeline()
+const { kind, query, groups, visible, viewerIndex, loaded, loading, finished, error, loadMore, reload, switchKind } = useTimeline()
 const filters = [['', '全部'], ['IMAGE', '照片'], ['VIDEO', '视频']] as const
 const emptyText = computed(() => kind.value === 'IMAGE' ? '还没有照片' : kind.value === 'VIDEO' ? '还没有视频' : '还没有照片或视频')
 const placeholders = { PENDING: '生成中…', FAILED: '缩略图生成失败', SKIPPED: '暂不支持缩略图', READY: '缩略图加载失败' }
 const broken = ref(new Set<string>())
-watch(kind, () => broken.value.clear())
+watch(loaded, count => { if (!count) broken.value.clear() }, { flush: 'sync' })
 watch(query, () => { viewerIndex.value = -1 })
 
 function dayLabel(day: string) {
@@ -26,13 +26,21 @@ const timeline = ref<HTMLElement>()
 const width = ref(0)
 const mobile = window.matchMedia('(max-width: 740px)')
 const phone = ref(mobile.matches)
+const dpr = ref(window.devicePixelRatio)
+let resolution: MediaQueryList | undefined
+function trackResolution() {
+  resolution?.removeEventListener('change', trackResolution)
+  dpr.value = window.devicePixelRatio
+  resolution = window.matchMedia(`(resolution: ${dpr.value}dppx)`)
+  resolution.addEventListener('change', trackResolution)
+}
 // 滑块向右放大：3 到 8 档分别对应每行 8 到 3 列。
 const zoom = ref(6)
 const columns = computed(() => phone.value ? 3 : 11 - zoom.value)
 const thumbSize = computed(() => {
   const gap = phone.value ? 4 : 6
   const tile = (width.value + (phone.value ? 12 : 0) - (columns.value - 1) * gap) / columns.value
-  return tile * window.devicePixelRatio > 256 ? 512 : 256
+  return tile * dpr.value > 256 ? 512 : 256
 })
 const observer = new ResizeObserver(([entry]) => {
   width.value = entry.contentRect.width
@@ -40,8 +48,9 @@ const observer = new ResizeObserver(([entry]) => {
 })
 
 function markBroken(event: Event) {
-  const url = (event.currentTarget as HTMLImageElement).getAttribute('src')
-  if (url) broken.value.add(url)
+  const img = event.currentTarget as HTMLImageElement
+  const url = img.getAttribute('src')
+  if (url && img.isConnected) broken.value.add(url)
 }
 
 function onScroll() {
@@ -51,11 +60,13 @@ function onScroll() {
 }
 
 onMounted(() => {
+  trackResolution()
   if (timeline.value) observer.observe(timeline.value)
   window.addEventListener('scroll', onScroll, { passive: true })
   void loadMore()
 })
 onBeforeUnmount(() => {
+  resolution?.removeEventListener('change', trackResolution)
   observer.disconnect()
   window.removeEventListener('scroll', onScroll)
 })
@@ -95,7 +106,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="wall">
         <button v-for="item in group.items" :key="item.assetId" class="tile" :title="item.name" :aria-label="item.name"
-          :aria-description="item.kind === 'VIDEO' ? '视频' : '照片'" @click="viewerIndex = visible.indexOf(item)">
+          :aria-description="item.kind === 'VIDEO' ? '视频' : '照片'" @click="viewerIndex = visible.findIndex(row => row.assetId === item.assetId)">
           <img v-if="width && item.thumbStatus === 'READY' && !broken.has(thumbUrl(item.assetId, thumbSize))"
             :key="thumbSize" :src="thumbUrl(item.assetId, thumbSize)" loading="lazy" decoding="async" alt=""
             @error="markBroken" />
@@ -115,7 +126,7 @@ onBeforeUnmount(() => {
       <Icon :name="kind === 'VIDEO' ? 'Video' : 'Images'" />{{ emptyText }}
     </div>
     <div v-else-if="!finished" class="status"><button @click="loadMore">加载更多</button></div>
-    <MediaViewer v-model:index="viewerIndex" :items="visible" />
+    <MediaViewer v-model:index="viewerIndex" :items="visible" @lost="reload" />
   </div>
 </template>
 
