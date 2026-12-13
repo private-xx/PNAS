@@ -42,7 +42,7 @@ const data = new Map([
   ['/audit', { items: [], nextCursor: null }],
 ].map(([key, json]) => ['/api/v1' + key, json]))
 
-await run(async ({ page, width, open, setMock, fit }) => {
+await run(async ({ page, width, open, setMock, fit, assertClean }) => {
   const desktop = width >= 990, phone = width <= 740
   const side = page.getByRole('navigation', { name: '主导航' })
   const dock = page.getByRole('navigation', { name: '底部导航' })
@@ -59,6 +59,7 @@ await run(async ({ page, width, open, setMock, fit }) => {
   for (const colorScheme of ['light', 'dark']) {
     await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' })
     for (const [path, ready] of routes) {
+      assertClean()
       console.log(`矩阵 ${width} ${colorScheme} ${path}`)
       await open(path)
       await page.getByText(ready, { exact: true }).waitFor()
@@ -72,6 +73,7 @@ await run(async ({ page, width, open, setMock, fit }) => {
       if (process.env.QA_SHOTS && [1440, 390].includes(width)) await page.screenshot({
         path: join(process.env.QA_SHOTS, `t13-${path.slice(1).replace('/', '-') || 'home'}-${colorScheme}-${width}.png`),
       })
+      assertClean()
       if (path !== '/') continue
       if (desktop) {
         assert(Math.abs((await page.locator('aside.side').boundingBox()).width - Math.max(218, width * .178)) < 1)

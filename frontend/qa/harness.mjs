@@ -117,18 +117,22 @@ async function checkViewport(ctx, width, files, check) {
     }
   })
   const [page] = ctx.pages()
-  const open = path => page.goto(path)
+  const assertClean = () => { if (errors.length) throw errors[0] }
+  const open = path => {
+    assertClean()
+    return page.goto(path)
+  }
   const fit = async () => {
-    if (errors.length) throw errors[0]
+    assertClean()
     const overflow = await page.evaluate(() => {
       const root = document.documentElement
       return root.scrollWidth - root.clientWidth
     })
-    if (errors.length) throw errors[0]
+    assertClean()
     assert(overflow <= 0, `${width}px 页面横向溢出 ${overflow}px`)
   }
   try {
-    await check({ page, ctx, width, open, setMock, calls, fit })
+    await check({ page, ctx, width, open, setMock, calls, fit, assertClean })
     await fit()
   } catch (error) {
     if (!errors.includes(error)) errors.push(error)
