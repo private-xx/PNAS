@@ -171,4 +171,17 @@ await run(async ({ page, width, open, setMock, fit, calls }) => {
   await quick.waitFor()
   assert.equal(await quick.getByRole('link').count(), 0)
   assert.equal(timelines(), 4)
+
+  await page.keyboard.press('Escape')
+  await quick.waitFor({ state: 'hidden' })
+  await grid.getByText(names[7]).click({ button: 'right' })
+  await button('重命名').click()
+  const rename = page.getByRole('dialog', { name: '重命名' })
+  await rename.waitFor()
+  data = [{ ...rows[7], capabilities: ['READ'] }]
+  // 模拟在弹窗背后由上传完成回调触发的同目录刷新。
+  await button('刷新目录').evaluate(el => el.click())
+  await rename.waitFor({ state: 'hidden' })
+  await page.getByText('文件已变更或权限已失效，请重新选择').waitFor()
+  assert(!calls.some(call => call.method === 'PATCH'))
 })

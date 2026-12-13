@@ -163,7 +163,7 @@ function choose(action: FileCommand | 'open' | 'select') {
 <style scoped>
 button { font: inherit; color: inherit; cursor: pointer; border: 0; padding: 0; background: none; }
 button:disabled { cursor: default; }
-h2 { font-size: 19px; line-height: 32px; margin: 0; font-weight: 640; letter-spacing: -.02em; }
+h2 { font-size: 20px; line-height: 32px; margin: 0; font-weight: 640; letter-spacing: -.02em; }
 .recent { margin-top: 32px; }
 .recents { margin-top: 16px; display: grid; gap: clamp(14px, 1.45vw, 26px); grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .recent-card {
@@ -246,7 +246,6 @@ h2 span { font-size: 13px; font-weight: 450; color: var(--sub); margin-left: 9px
   .type { width: 24px; height: 24px; border-radius: 7px; }
   .type svg { width: 15px; height: 15px; }
   b { font-size: 13px; }
-  small { font-size: 11px; }
 }
 @media (max-width: 740px), (hover: none) {
   .pick:not(.picking, :focus-within) { opacity: 0; pointer-events: none; }

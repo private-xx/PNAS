@@ -149,12 +149,24 @@ function edit(row?: nodesApi.NodeDto) {
   name.value = row?.name ?? ''
   editing.value = true
 }
+function canEditName() {
+  const row = renaming.value
+  return row ? nodes.value.some(item => item.id === row.id && item.name === row.name && item.capabilities.includes('RENAME')) : canCreate.value
+}
+// 上传完成也会刷新当前目录；等新列表就绪后再核实弹窗的目标。
+watch([loading, ready, nodes, saving], () => {
+  if (!active() || !editing.value || loading.value || !ready.value || saving.value || canEditName()) return
+  editing.value = false
+  renaming.value = undefined
+  name.value = ''
+  ElMessage.warning('文件已变更或权限已失效，请重新选择')
+}, { flush: 'post' })
 async function saveName() {
   const parent = currentParentId.value
   const row = renaming.value
   const value = name.value.trim()
   if (!active() || saving.value || !ready.value || !parent || !value) return
-  if (row ? !nodes.value.some(item => item.id === row.id && item.capabilities.includes('RENAME')) : !canCreate.value) return
+  if (!editing.value || !canEditName()) return
   const path = crumbs.value
   saving.value = true
   try {
