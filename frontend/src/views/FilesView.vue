@@ -22,7 +22,7 @@ import { isAccessLost, useFileLocation, type FileArea } from '@/components/useFi
 
 const areas: Record<FileArea, string> = { home: '我的文件', shared: '共享给我', trash: '回收站' }
 const {
-  area, crumbs, current, nodes, loading, ready, error, currentParentId, canCreate, uploadParentId,
+  area, crumbs, current, nodes, loading, ready, loadFailed, error, currentParentId, canCreate, uploadParentId,
   switchArea, openDir, goCrumb, backToEntry, reload, canBack, canForward, back, forward,
 } = useFileLocation()
 const navigation = useNavigation()
@@ -193,6 +193,7 @@ watch([loading, nodes], () => {
       && (action !== 'history' || !row.capabilities.includes('ROLLBACK') || item.capabilities.includes('ROLLBACK'))
   }
   if (pending?.started) {
+    if (loadFailed.value) return // 网络错误不等于撤权，核实成功前禁止重试。
     // 刷新可能先于冲突回执。保留本批失效的源 ID，由弹窗与实际可重试项取交集。
     for (const row of pending.rows) {
       if (!valid(row, pending.op)) pending.invalidSources.add(row.id)
@@ -406,7 +407,7 @@ watch(navigation.entryId, () => {
     <VersionDialog v-if="historyNode" :key="historyNode.id" :node="historyNode" :source-ready="ready"
       @busy-change="dialogBusy = $event" @close="historyNode = null" @changed="reload" @lost="backToEntry" />
     <TransferDialog v-if="batch" :rows="batch.rows" :op="batch.op" :source-area="area" :source-path="crumbs"
-      :source-ready="ready" :invalid-sources="batch.invalidSources" :source-revoked="batch.sourceRevoked"
+      :source-ready="ready" :source-failed="loadFailed" :invalid-sources="batch.invalidSources" :source-revoked="batch.sourceRevoked"
       @busy-change="batchBusy" @close="batch = null" @changed="reload" @lost="batchLost" @source-lost="backToEntry" />
     <ShareDialog v-if="sharing" :node="sharing" :source-ready="ready"
       @busy-change="dialogBusy = $event" @close="sharing = null" @lost="backToEntry" />

@@ -42,7 +42,7 @@ await run(async ({ page, width, open, setMock, calls }) => {
   const conflict = { status: 409, json: { code: 'name_conflict', message: '旧冲突详情' } }
   const chunk = Promise.withResolvers(), retry = Promise.withResolvers()
   const revoke = Promise.withResolvers(), copy = Promise.withResolvers()
-  let sharedUpload = false, revokeOnConflict = false
+  let sharedUpload = false, revokeOnConflict = false, failRefresh = false
   setMock(({ path, url, request }) => {
     switch (path) {
       case '/api/v1/auth/session': return { json: { username: 'tester', role: 'USER' } }
@@ -51,6 +51,10 @@ await run(async ({ page, width, open, setMock, calls }) => {
       case '/api/v1/nodes/shared-with-me': return { json: team ? [shared] : [] }
       case '/api/v1/nodes': {
         const parent = url.searchParams.get('parentId')
+        if (parent === 'team' && failRefresh) {
+          failRefresh = false
+          return { status: 500, json: { message: '目录暂时不可用' } }
+        }
         if (parent === 'team') return { json: team }
         if (parent === 'docs') return { json: [] }
         assert.equal(parent, 'home')
@@ -58,6 +62,7 @@ await run(async ({ page, width, open, setMock, calls }) => {
       }
       case '/api/v1/nodes/note/copy': return sharedUpload ? copy.promise : { json: {} }
       case '/api/v1/nodes/limited/copy':
+        failRefresh = !revokeOnConflict
         team = revokeOnConflict ? null : [file, { ...limited, capabilities: ['READ'] }]
         return conflict
       case '/api/v1/nodes/a/move': home = [docs, ...moving.slice(1)]; return { json: {} }
@@ -87,6 +92,10 @@ await run(async ({ page, width, open, setMock, calls }) => {
   await choose(limited, '选择')
   await button('批量复制').click()
   await button('确认复制', modal).click()
+  await button('重新核实目录', modal).waitFor()
+  await modal.getByRole('textbox', { name: '新的名称' }).fill('不应发出.txt')
+  assert(await button('改名重试', modal).isDisabled())
+  await button('重新核实目录', modal).click()
   await page.getByText('第 1 项：成功；第 2 项：失败').waitFor()
   assert.equal(await button('改名重试').count(), 0)
   assert.doesNotMatch(await page.locator('body').innerText(), /仅复制|讨论记录|旧冲突详情/)

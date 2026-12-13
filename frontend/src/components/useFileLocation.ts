@@ -1,4 +1,4 @@
-import { computed, getCurrentScope, onScopeDispose, ref } from 'vue'
+import { computed, getCurrentScope, onScopeDispose, ref, shallowRef } from 'vue'
 import { getHome, listNodes, listSharedRoots, type NodeDto } from '@/api/nodes'
 import { errorMessage } from '@/api/http'
 import { useSessionStore } from '@/stores/session'
@@ -51,7 +51,7 @@ export function useFileLocation() {
   const backIndex = computed(() => between.value ? cursor.value : cursor.value - 1)
   const canBack = computed(() => backIndex.value >= 0)
   const canForward = computed(() => cursor.value + 1 < history.value.length)
-  let retry: { target: Position; index?: number } | undefined
+  const retry = shallowRef<{ target: Position; index?: number }>()
 
   function position(): Position {
     return { area: area.value, ids: crumbs.value.map(node => node.id) }
@@ -107,7 +107,7 @@ export function useFileLocation() {
     const stale = () => disposed || generation !== session.generation || request !== sequence
     loading.value = true
     ready.value = false
-    retry = undefined
+    retry.value = undefined
     error.value = notice
     nodes.value = []
     const { ids, area: next } = target
@@ -155,7 +155,7 @@ export function useFileLocation() {
         error.value = '目录已不可用或权限已变更，请重试'
         return
       }
-      retry = { target, index }
+      retry.value = { target, index }
       error.value = errorMessage(reason, '加载目录失败')
     } finally {
       if (!stale()) loading.value = false
@@ -193,7 +193,8 @@ export function useFileLocation() {
   return {
     area, crumbs, current, nodes, loading, ready, error, shareRootId, currentParentId, canCreate, uploadParentId,
     switchArea, openDir, goCrumb, backToEntry: () => recover(position()),
-    reload: () => retry ? load(retry.target, { index: retry.index }) : load(position()),
+    loadFailed: computed(() => !!retry.value),
+    reload: () => retry.value ? load(retry.value.target, { index: retry.value.index }) : load(position()),
     canBack, canForward, back: () => travel(backIndex.value), forward: () => travel(cursor.value + 1),
   }
 }

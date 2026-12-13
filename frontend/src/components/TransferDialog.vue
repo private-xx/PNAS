@@ -4,7 +4,7 @@ import Icon from '@/ui/Icon.vue'
 import { labels, statuses, useFileBatch, useTransferTarget, type BatchResult, type TransferProps } from './fileBatch'
 
 const props = withDefaults(defineProps<TransferProps & {
-  sourceReady?: boolean; invalidSources?: ReadonlySet<string>; sourceRevoked?: boolean
+  sourceReady?: boolean; sourceFailed?: boolean; invalidSources?: ReadonlySet<string>; sourceRevoked?: boolean
 }>(), { sourceReady: true })
 const emit = defineEmits<{
   close: []; lost: [results: BatchResult[]]; sourceLost: []; changed: []; 'busy-change': [value: boolean]
@@ -57,6 +57,10 @@ onMounted(() => {
     :show-close="!busy" :before-close="close" :close-on-click-modal="false" :close-on-press-escape="!busy">
     <div v-if="redacted" class="body" role="status">权限已变更，正在等待当前项完成…</div>
     <div v-else-if="results.length" class="body" aria-live="polite">
+      <div v-if="sourceFailed && conflicts.size" role="status">
+        目录刷新失败，核实权限后才能改名重试。
+        <el-button text type="primary" :disabled="busy" @click="emit('changed')">重新核实目录</el-button>
+      </div>
       <div v-for="result in results" :key="result.id" class="result">
         <el-tag disable-transitions :type="result.status === 'failed' ? 'danger' : result.status === 'success' ? 'success' : 'info'">
           {{ statuses[result.status] }}
