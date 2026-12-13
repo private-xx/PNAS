@@ -4,6 +4,7 @@ import { isAxiosError } from 'axios'
 import { useSessionStore } from '@/stores/session'
 import PageTools from '@/ui/PageTools.vue'
 import Icon from '@/ui/Icon.vue'
+import { useDetailCopy } from '@/ui/useDetailCopy'
 import { listAuditEvents, type AuditEventDto } from '@/api/audit'
 import { errorMessage } from '@/api/http'
 
@@ -37,8 +38,6 @@ const nextCursor = ref<string | null>(null)
 const loading = ref(false)
 const problem = ref('')
 const expanded = ref('')
-const copying = ref(false)
-const copyMessage = ref('')
 const json = (row: AuditEventDto) => JSON.stringify(row.detail, null, 2)
 let request = 0
 let failedCursor: string | undefined
@@ -47,7 +46,7 @@ function reset() {
   request++
   events.value = []
   nextCursor.value = null
-  expanded.value = copyMessage.value = problem.value = ''
+  expanded.value = problem.value = ''
 }
 watch(active, allowed => { if (!allowed) reset() }, { flush: 'sync' })
 onBeforeUnmount(() => { disposed = true; reset() })
@@ -80,19 +79,7 @@ function filter() {
 }
 onMounted(() => void loadPage())
 
-watch(expanded, () => { copyMessage.value = '' })
-async function copy(text: string) {
-  if (!active() || copying.value) return
-  const row = expanded.value
-  copying.value = true
-  copyMessage.value = ''
-  try {
-    await navigator.clipboard.writeText(text)
-    if (active() && expanded.value === row) copyMessage.value = '已复制'
-  } catch {
-    if (active() && expanded.value === row) copyMessage.value = '复制失败，请选择文字手动复制。'
-  } finally { copying.value = false }
-}
+const { copy, copying, copyMessage } = useDetailCopy(active, expanded)
 </script>
 
 <template>

@@ -240,6 +240,16 @@ await run(async env => {
   await paint(page)
   assert(await main.getByText(/补读后的任务/).isVisible())
   assert.deepEqual(data.posts, [`/api/v1/jobs/${id}/retry`])
+  // 同一任务刷新为另一条错误时，迟到的复制结果不能描述新内容。
+  await page.evaluate(() => { window.deferCopy = true })
+  await button(main, '复制错误').click()
+  await page.waitForFunction(() => !!window.releaseCopy)
+  data.jobs[0] = { ...data.jobs[0], error: '轮询更新后的错误' }
+  await page.clock.fastForward(5100)
+  await main.getByText(/轮询更新后的错误/).waitFor()
+  await page.evaluate(() => { window.releaseCopy(); delete window.releaseCopy; window.deferCopy = false })
+  await paint(page)
+  assert.equal(await main.getByText(/已复制/).count(), 0, '旧内容的复制回执不能标记新错误')
   data.postFailure = 0
   data.jobFailure = 503
   await button(main, '刷新').click()

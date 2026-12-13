@@ -4,6 +4,7 @@ import { isAxiosError } from 'axios'
 import { useRoute } from 'vue-router'
 import PageTools from '@/ui/PageTools.vue'
 import Icon from '@/ui/Icon.vue'
+import { useDetailCopy } from '@/ui/useDetailCopy'
 import { useSessionStore } from '@/stores/session'
 import { maintenance, maintenanceSummary, maintenanceType } from '@/components/adminWorkflows'
 import { cancelJob, listJobs, retryJob, type JobDto, type JobState } from '@/api/jobs'
@@ -168,21 +169,8 @@ async function submit(job?: JobDto, retry = false) {
   }
 }
 
-const copying = ref(false)
-const copyMessage = ref('')
-watch(expanded, () => { copyMessage.value = '' })
-async function copy(text: string) {
-  if (!active() || copying.value) return
-  const row = expanded.value
-  copying.value = true
-  copyMessage.value = ''
-  try {
-    await navigator.clipboard.writeText(text)
-    if (active() && expanded.value === row) copyMessage.value = '已复制'
-  } catch {
-    if (active() && expanded.value === row) copyMessage.value = '复制失败，请选择文字手动复制。'
-  } finally { copying.value = false }
-}
+const { copy, copying, copyMessage } = useDetailCopy(active, expanded,
+  () => visible.value.find(job => job.id === expanded.value)?.error)
 </script>
 
 <template>
