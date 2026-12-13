@@ -714,3 +714,166 @@ test('当前区域失权，仍能前进到不相关的位置且不重放失效�
   await l.back()
   assert.equal(l.area.value, 'home')
 })
+
+const resumes = () => Object.values(JSON.parse(localStorage.getItem('pnas-upload-resume') ?? '{}'))
+const sample = () => new File(['内容'], '资料.txt', { lastModified: 10 })
+
+// 阻塞指定的一次读块：第一次是清单指纹，第二次是 PUT 前的校验和。
+function pauseRead(file, at) {
+  const reached = Promise.withResolvers(), release = Promise.withResolvers()
+  const slice = file.slice.bind(file)
+  let reads = 0
+  file.slice = (...args) => {
+    const blob = slice(...args)
+    if (++reads === at) {
+      const read = blob.arrayBuffer.bind(blob)
+      blob.arrayBuffer = async () => {
+        reached.resolve()
+        await release.promise
+        return read()
+      }
+    }
+    return blob
+  }
+  return { reached: reached.promise, release: release.resolve }
+}
+
+test('指纹中断同步关闭队列，不再领取等待项或后续入队，重复中断不空转', async () => {
+  const calls = [], files = ['a', 'b', 'c', 'd', 'e'].map(n => new File([n], n))
+  const gates = files.slice(0, 3).map(file => pauseRead(file, 1))
+  http.defaults.adapter = async ({ url }) => { calls.push(url); return { data: { uploadId: 'unexpected' } } }
+  const upload = useUploader(() => 'dir', () => {})
+  const queue = upload.enqueue(files)
+  await Promise.all(gates.map(g => g.reached))
+  assert.deepEqual(upload.tasks.value.map(t => t.status), ['uploading', 'uploading', 'uploading', 'pending', 'pending'])
+  const pending = upload.hasPending.value
+  const stopped = upload.interrupt()
+  gates.forEach(g => g.release())
+  await Promise.all([queue, stopped, upload.interrupt(), upload.enqueue([sample()])])
+  assert.deepEqual(calls, [])
+  assert.equal(pending, true)
+  assert.equal(upload.hasPending.value, false)
+})
+
+for (const at of [1, 2]) {
+  test(`同名重登隔离第 ${at} 次读块、排队项与旧队列操作`, async () => {
+    const calls = [], effects = []
+    const files = ['a', 'b', 'c', 'd'].map(n => new File([n], n))
+    const gates = files.slice(0, 3).map(file => pauseRead(file, at))
+    http.defaults.adapter = async ({ url, data }) => {
+      calls.push(url)
+      return { data: url === '/uploads' ? { uploadId: JSON.parse(data).filename } : {} }
+    }
+    const upload = useUploader(() => 'dir', id => effects.push(id), id => effects.push(id))
+    const queue = upload.enqueue(files)
+    await Promise.all(gates.map(g => g.reached))
+    const before = calls.slice()
+    session.generation++
+    gates.forEach(g => g.release())
+    await queue
+    await upload.retryTask(upload.tasks.value[0].id)
+    await upload.cancelTask(upload.tasks.value[0].id)
+    await upload.enqueue([sample()])
+    assert.deepEqual(calls, before)
+    assert.deepEqual(effects, [])
+    assert.equal(upload.hasPending.value, false)
+  })
+}
+
+for (const phase of ['开始', 'PUT 前校验', '分块', '分块失效', '断网']) {
+  test(`${phase}期间中断不重发、不探测、不取消，新实例重选从已确认位置续传`, async () => {
+    const calls = [], reached = Promise.withResolvers(), release = Promise.withResolvers()
+    const file = sample()
+    const read = phase === 'PUT 前校验' && pauseRead(file, 2)
+    let blocked = true
+    http.defaults.adapter = async ({ url }) => {
+      calls.push(url)
+      if (blocked && (phase === '开始' ? url === '/uploads' : url.endsWith('/chunks/0'))) {
+        reached.resolve()
+        await release.promise
+        if (phase === '分块失效') throw failure(400, 'upload_session_invalid')
+        if (phase === '断网') throw new Error('断网')
+      }
+      return { data: { uploadId: 'one' } }
+    }
+    const upload = useUploader(() => 'dir', () => {})
+    const queue = upload.enqueue([file])
+    await (read ? read.reached : reached.promise)
+    const stopped = upload.interrupt()
+    read && read.release()
+    release.resolve()
+    await Promise.all([queue, stopped])
+    const sent = phase !== '开始' && !read
+    const put = '/uploads/one/chunks/0'
+    assert.deepEqual(calls, sent ? ['/uploads', put] : ['/uploads'])
+    const next = phase === '分块' ? 1 : 0
+    assert.deepEqual(resumes(), [{ uploadId: 'one', next }])
+    assert.equal(upload.hasPending.value, false)
+    blocked = false
+    calls.length = 0
+    await useUploader(() => 'dir', () => {}).enqueue([sample()])
+    assert.deepEqual(calls, [...(next ? [] : [put]), '/uploads/one/complete'])
+    assert.deepEqual(resumes(), [])
+  })
+}
+
+for (const result of ['成功', '会话失效', '取消', '同名重登', '探测成功']) {
+  test(`已发完成请求在中断后返回：${result}，只结算一次且不重建`, async () => {
+    const calls = [], effects = [], reached = Promise.withResolvers(), reply = Promise.withResolvers()
+    http.defaults.adapter = async ({ url }) => {
+      calls.push(url)
+      if (url.endsWith('/complete')) {
+        reached.resolve()
+        return reply.promise
+      }
+      if (result === '探测成功' && url.endsWith('/chunks/0')) throw failure(400, 'upload_session_invalid')
+      return { data: { uploadId: 'one' } }
+    }
+    const upload = useUploader(() => 'dir', () => effects.push('完成'), () => effects.push('失败'))
+    const queue = upload.enqueue([sample()])
+    await reached.promise
+    const [task] = upload.tasks.value
+    if (result === '取消') await upload.cancelTask(task.id)
+    if (result === '同名重登') session.generation++
+    const stopped = upload.interrupt()
+    if (result === '会话失效') reply.reject(failure(400, 'upload_session_invalid'))
+    else reply.resolve({ data: {} })
+    await Promise.all([stopped, queue])
+    await upload.retryTask(task.id)
+    assert.deepEqual(calls, ['/uploads', '/uploads/one/chunks/0', '/uploads/one/complete',
+      ...(result === '取消' ? ['/uploads/one/cancel'] : [])])
+    const done = result.endsWith('成功')
+    assert.equal(task.status === 'done', done)
+    if (result === '取消') assert.equal(task.status, 'cancelled')
+    if (result === '会话失效') assert.equal(task.status, 'error')
+    assert.deepEqual(effects, done ? ['完成'] : result === '会话失效' ? ['失败'] : [])
+    assert.equal(resumes().length, done || result === '取消' ? 0 : 1)
+    assert.equal(upload.hasPending.value, false)
+  })
+}
+
+test('并发中断分别收尾创建、分块和完成，不把迟到的创建错误传给新页面', async () => {
+  const gate = Promise.withResolvers(), ready = Promise.withResolvers()
+  const calls = [], effects = []
+  let held = 0
+  http.defaults.adapter = async ({ url, data }) => {
+    const id = url === '/uploads' ? JSON.parse(data).filename : url.split('/')[2]
+    calls.push(`${id}:${url}`)
+    if (url === '/uploads' && id !== 'start') return { data: { uploadId: id } }
+    if (++held === 3) ready.resolve()
+    await gate.promise
+    if (id === 'start') throw failure(403)
+    return { data: {} }
+  }
+  const upload = useUploader(() => 'dir', () => effects.push('完成'), () => effects.push('失权'))
+  const queue = upload.enqueue([new File([], 'start'), new File(['a'], 'put'), new File([], 'commit'), sample()])
+  await ready.promise
+  const before = calls.slice()
+  const stopped = upload.interrupt()
+  gate.resolve()
+  await Promise.all([queue, stopped])
+  assert.deepEqual(calls, before)
+  assert.deepEqual(effects, ['完成'])
+  assert.deepEqual(resumes(), [{ uploadId: 'put', next: 1 }])
+  assert.equal(upload.hasPending.value, false)
+})

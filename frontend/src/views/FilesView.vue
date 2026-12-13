@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { onBeforeRouteLeave } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import * as nodesApi from '@/api/nodes'
 import { errorMessage } from '@/api/http'
@@ -11,6 +12,7 @@ import { listTimeline, type TimelineItem } from '@/api/media'
 import FileBrowser from '@/components/files/FileBrowser.vue'
 import QuickLook from '@/components/files/QuickLook.vue'
 import { matchThumbs, mediaCandidate, type CommandItem, type FileCommand } from '@/components/files/presentation'
+import UploadQueue from '@/components/files/UploadQueue.vue'
 import { useUploader } from '@/components/ChunkUploader'
 import TransferDialog from '@/components/TransferDialog.vue'
 import VersionDialog from '@/components/VersionDialog.vue'
@@ -27,7 +29,6 @@ const navigation = useNavigation()
 const session = useSessionStore()
 const generation = session.generation
 let disposed = false
-onBeforeUnmount(() => { disposed = true })
 const active = () => !disposed && session.generation === generation
 const atSharedEntry = computed(() => area.value === 'shared' && !current.value)
 const sharing = ref<nodesApi.NodeDto | null>(null)
@@ -70,17 +71,59 @@ function batchLost(results: BatchResult[]) {
   lostResults.value = results.map((row, i) => `第 ${i + 1} 项：${statuses[row.status]}`).join('；')
 }
 
-const { tasks, enqueue, retryTask, cancelTask, clearFinished } = useUploader(
+// 守卫确认后到组件卸载前，仍可能收到提交回执；只结算队列，不再触发目录请求。
+let leaving = false
+const canRefresh = (parentId: string) => !leaving && active() && parentId === currentParentId.value
+const { tasks, hasPending, interrupt, enqueue, retryTask, cancelTask, clearFinished } = useUploader(
   () => uploadParentId.value,
-  parentId => { if (active() && parentId === currentParentId.value) void reload() },
+  parentId => { if (canRefresh(parentId)) void reload() },
   (parentId, reason) => {
-    if (active() && parentId === currentParentId.value && isAccessLost(reason)) void backToEntry()
+    if (canRefresh(parentId) && isAccessLost(reason)) void backToEntry()
   },
   // 导航会替换路径数组；同一视图的刷新只更新数组内的目录能力。
   crumbs,
 )
 
+const picker = ref<HTMLDialogElement>()
+const leaveDialog = ref<HTMLDialogElement>()
+let decide: ((leave: boolean) => void) | undefined
+
+function answer(leave: boolean) {
+  leaveDialog.value?.close()
+  leaving = leave && active()
+  if (leaving) void interrupt()
+  decide?.(leaving)
+  decide = undefined
+}
+
+onBeforeRouteLeave(() => {
+  if (!active() || !hasPending.value) return true
+  return new Promise<boolean>(resolve => {
+    // 连续后退只保留最后一次导航，不叠加弹窗。
+    decide?.(false)
+    decide = resolve
+    leaveDialog.value?.showModal()
+  })
+})
+
+function beforeUnload(event: BeforeUnloadEvent) {
+  if (!active() || !hasPending.value) return
+  event.preventDefault()
+  event.returnValue = true
+}
+watch(hasPending, (pending, _, cleanup) => {
+  if (!pending) return
+  window.addEventListener('beforeunload', beforeUnload)
+  cleanup(() => window.removeEventListener('beforeunload', beforeUnload))
+}, { flush: 'sync' })
+onBeforeUnmount(() => {
+  disposed = true
+  answer(false)
+  void interrupt()
+})
+
 watch(crumbs, () => {
+  picker.value?.close()
   query.value = ''
   editing.value = false
   sharing.value = null
@@ -184,24 +227,25 @@ async function saveName() {
   }
 }
 
-function pickFiles() {
-  fileInput.value?.click()
+function addFiles(files?: FileList | null) {
+  if (!active() || !uploadParentId.value || !files?.length) return
+  picker.value?.close()
+  void enqueue(files)
 }
 
 function onFilesPicked(event: Event) {
   const input = event.target as HTMLInputElement
-  if (active() && uploadParentId.value && input.files?.length) {
-    void enqueue(input.files)
-    input.value = ''
-  }
+  addFiles(input.files)
+  input.value = ''
 }
 
-async function onDrop(event: DragEvent) {
+function onDragOver(event: DragEvent) {
+  dragActive.value = !!uploadParentId.value && !!event.dataTransfer?.types.includes('Files')
+}
+
+function onDrop(event: DragEvent) {
   dragActive.value = false
-  const files = event.dataTransfer?.files
-  if (active() && uploadParentId.value && files?.length) {
-    await enqueue(files)
-  }
+  addFiles(event.dataTransfer?.files)
 }
 
 watch(area, next => { navigation.area.value = next }, { flush: 'sync' })
@@ -236,7 +280,7 @@ watch(navigation.entryId, () => { void switchArea(navigation.takeEntry()) }, { i
         :placeholder="atSharedEntry ? '搜索共享目录' : area === 'trash' ? '搜索回收站' : '搜索当前目录'" />
     </template>
   </PageTools>
-  <div class="files" @dragover.prevent="dragActive = !!uploadParentId" @dragleave.self="dragActive = false" @drop.prevent="onDrop">
+  <div class="files" @dragover.prevent="onDragOver" @dragleave.self="dragActive = false" @drop.prevent="onDrop">
     <header class="headline">
       <h1 :title="current?.name">{{ current?.name ?? areas[area] }}</h1>
       <button v-if="!error || ready" class="refresh" aria-label="刷新目录" title="刷新目录" :disabled="loading" @click="reload">
@@ -244,11 +288,33 @@ watch(navigation.entryId, () => { void switchArea(navigation.takeEntry()) }, { i
       </button>
       <div class="tools">
         <button v-if="canCreate" aria-label="新建目录" @click="edit()"><Icon name="FolderPlus" />新建</button>
-        <button v-if="uploadParentId" class="primary" aria-label="上传文件" @click="pickFiles"><Icon name="ArrowUpFromLine" />上传</button>
+        <button v-if="uploadParentId" class="primary" aria-label="上传文件" @click="picker?.showModal()"><Icon name="ArrowUpFromLine" />上传</button>
       </div>
     </header>
     <input v-if="uploadParentId" ref="fileInput" type="file" multiple hidden @change="onFilesPicked" />
-    <div v-if="dragActive && uploadParentId" class="dropzone" @dragleave="dragActive = false">松开以上传到当前目录</div>
+    <dialog v-if="uploadParentId" ref="picker" class="upload-dialog" aria-label="上传文件" @close="dragActive = false"
+      @dragleave="dragActive = false">
+      <header>
+        <h2>上传文件</h2>
+        <button class="close" aria-label="关闭" @click="picker?.close()"><Icon name="X" /></button>
+      </header>
+      <button autofocus class="drop" :class="{ highlight: dragActive }" aria-label="选择文件" @click="fileInput?.click()">
+        <Icon name="CloudUpload" /><span>选择文件</span><small>也可以把文件拖到这里</small>
+      </button>
+      <p>位置：{{ current?.name ?? areas[area] }}</p>
+    </dialog>
+    <div v-if="dragActive && uploadParentId && !picker?.open" class="dropzone" @dragleave="dragActive = false">
+      松开以上传到「{{ current?.name ?? areas[area] }}」
+    </div>
+    <dialog ref="leaveDialog" class="upload-dialog" aria-labelledby="leave-title" aria-describedby="leave-note"
+      @cancel.prevent="answer(false)">
+      <h2 id="leave-title">中断上传并离开？</h2>
+      <p id="leave-note">离开后会停止上传。回到原目录重新选择相同文件，可以从已上传的分块继续。已提交的文件仍可能完成上传。</p>
+      <footer>
+        <button autofocus @click="answer(false)">留在此页</button>
+        <button class="interrupt" @click="answer(true)">中断并离开</button>
+      </footer>
+    </dialog>
     <div v-if="error" class="notice" role="alert">
       {{ error }}<el-button v-if="!ready && !loading" @click="reload">重试</el-button>
     </div>
@@ -286,31 +352,7 @@ watch(navigation.entryId, () => { void switchArea(navigation.takeEntry()) }, { i
       @close="batch = null" @changed="reload" @lost="batchLost" @source-lost="backToEntry" />
     <ShareDialog v-if="sharing" :node="sharing" @close="sharing = null" @lost="backToEntry" />
 
-    <div v-if="tasks.length" class="uploads">
-      <div class="uploads-title">
-        上传队列
-        <el-button size="small" text @click="clearFinished">清理已完成</el-button>
-      </div>
-      <div v-for="task in tasks" :key="task.id" class="upload-item">
-        <span class="name">{{ task.file.name }}</span>
-        <el-progress :percentage="task.progress" :status="task.status === 'error' ? 'exception' : undefined" />
-        <span class="status">
-          {{ task.message || (task.status === 'done' ? '完成' : task.status === 'pending' ? '等待中' : '上传中') }}
-        </span>
-        <el-button v-if="task.status === 'error'" size="small" text type="primary" @click="retryTask(task.id)">
-          重试
-        </el-button>
-        <el-button
-          v-if="task.status === 'error' || task.status === 'uploading' || task.status === 'pending'"
-          size="small"
-          text
-          type="danger"
-          @click="cancelTask(task.id)"
-        >
-          取消
-        </el-button>
-      </div>
-    </div>
+    <UploadQueue v-if="tasks.length" :tasks="tasks" @retry="retryTask" @cancel="cancelTask" @clear="clearFinished" />
   </div>
 </template>
 
@@ -375,27 +417,33 @@ h1 { margin: 0; font-size: 30px; letter-spacing: -.035em; line-height: 38px; ove
 .dropzone {
   position: fixed; inset: 12px; z-index: 25; display: grid; place-items: center; border: 2px dashed var(--accent);
   border-radius: 20px; background: var(--panel); color: var(--active-text); font-size: 20px;
+  padding: 24px; text-align: center; overflow-wrap: anywhere;
 }
-.uploads {
-  margin-top: 1rem;
+.upload-dialog {
+  width: min(395px, 92vw); max-height: 92dvh; overflow: auto; padding: 26px; border: 1px solid var(--line);
+  border-radius: 23px; background: var(--panel); color: var(--ink); backdrop-filter: blur(38px) saturate(170%);
+  box-shadow: 0 14px 50px #091b3925, 0 2px 8px #0b21370c;
 }
-.uploads-title {
-  font-weight: 600;
-  margin-bottom: 0.4rem;
+.upload-dialog::backdrop { background: #10162442; backdrop-filter: blur(6px); }
+.upload-dialog header, .upload-dialog footer { display: flex; align-items: center; justify-content: space-between; }
+.upload-dialog header { margin-bottom: 16px; }
+.upload-dialog h2 { font-size: 20px; margin: 0; }
+.upload-dialog p { font-size: 13px; line-height: 1.7; color: var(--sub); margin: 15px 0 0; overflow-wrap: anywhere; }
+.upload-dialog button {
+  display: flex; justify-content: center; align-items: center; border: none; border-radius: 11px; background: var(--soft);
+  font: inherit; font-weight: 550; cursor: pointer; min-height: 36px; padding: 0 15px; color: inherit;
 }
-.upload-item {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(120px, 2fr) minmax(0, 1fr) auto auto;
-  gap: 0.75rem;
-  align-items: center;
-  padding: 0.25rem 0;
+.upload-dialog button:hover { filter: brightness(.94); }
+.upload-dialog .close { background: none; padding: 0; width: 44px; height: 44px; margin: -10px; color: var(--sub); }
+.upload-dialog .drop {
+  flex-direction: column; gap: 10px; width: 100%; min-height: 150px; border-radius: 16px;
+  color: var(--active-text); border: 1.5px dashed #859ab888; background: var(--hover);
 }
-.name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.status { overflow-wrap: anywhere; color: var(--sub); font-size: 13px; }
+.upload-dialog .highlight { background: var(--active); }
+.drop svg { width: 32px; height: 32px; }
+.drop small { font-size: 13px; font-weight: 400; color: var(--sub); }
+.upload-dialog footer { margin-top: 24px; justify-content: flex-end; gap: 9px; flex-wrap: wrap; }
+.upload-dialog .interrupt { color: white; background: #c43932; }
 @media (max-width: 740px) {
   .headline { gap: 0; }
   h1 { font-size: 26px; line-height: 34px; }
@@ -405,8 +453,7 @@ h1 { margin: 0; font-size: 30px; letter-spacing: -.035em; line-height: 38px; ove
   .headline .refresh { width: 44px; }
   .headline svg { width: 16px; height: 16px; }
   .el-button { min-height: 44px; margin-left: 0; }
-  .upload-item { grid-template-columns: minmax(0, 1fr) auto auto; gap: 0.25rem; }
-  .upload-item .name, .upload-item .el-progress { grid-column: 1 / -1; }
+  .upload-dialog button { min-height: 44px; }
 }
 @media (max-width: 380px) {
   h1 { font-size: 23px; }

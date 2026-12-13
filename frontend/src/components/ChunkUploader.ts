@@ -1,10 +1,10 @@
-import { ref, watch, type Ref, type WatchSource } from 'vue'
+import { computed, ref, watch, type Ref, type WatchSource } from 'vue'
 import * as uploadsApi from '@/api/uploads'
-import { errorMessage } from '@/api/http'
+import { errorMessage, http } from '@/api/http'
 import { uuid } from '@/api/sha256'
 import { useSessionStore } from '@/stores/session'
 
-export type UploadStatus = 'pending' | 'uploading' | 'done' | 'error' | 'cancelled'
+export type UploadStatus = 'pending' | 'uploading' | 'done' | 'error' | 'cancelled' | 'interrupted'
 
 export interface UploadTask {
   id: string
@@ -38,12 +38,13 @@ function chunk(file: File, seq: number): Blob {
 }
 
 // 先逐块计算清单，避免同名任务在确认内容相同前共享会话（包括提交回执丢失的情况）。
-async function fingerprint(task: UploadTask, total: number): Promise<string> {
+async function fingerprint(task: UploadTask, total: number, canSend: () => boolean) {
   const hashes: string[] = []
   for (let seq = 0; seq < total; seq++) {
-    if (isCancelled(task)) return ''
+    if (!canSend()) return
     hashes.push(await uploadsApi.sha256Hex(chunk(task.file, seq)))
   }
+  if (!canSend()) return
   const manifest = await uploadsApi.sha256Hex(new Blob(hashes))
   const { name, size, lastModified } = task.file
   return JSON.stringify(['v2', task.username, task.parentId, name, size, lastModified, uploadsApi.CHUNK_SIZE, manifest])
@@ -80,10 +81,6 @@ function invalidSession(error: unknown): boolean {
   return response?.status === 400 && response.data?.code === 'upload_session_invalid'
 }
 
-function requireUser(task: UploadTask) {
-  if (useSessionStore().username !== task.username) throw new Error('登录用户已变化，请重新选择文件')
-}
-
 async function cancelSession(uploadId: string) {
   try {
     await uploadsApi.cancelUpload(uploadId)
@@ -92,15 +89,19 @@ async function cancelSession(uploadId: string) {
   }
 }
 
-async function putChunkWithRetry(task: UploadTask, uploadId: string, seq: number, blob: Blob): Promise<void> {
+async function putChunkWithRetry(uploadId: string, seq: number, blob: Blob, canSend: () => boolean) {
+  // putChunk 内部在摘要与 PUT 之间没有检查点。复用同一摘要和 HTTP 客户端，在发送当下检查队列。
+  const sha = await uploadsApi.sha256Hex(blob)
   let lastError: unknown
   for (let attempt = 1; attempt <= CHUNK_RETRIES; attempt++) {
-    if (isCancelled(task)) return
-    requireUser(task)
+    if (!canSend()) return false
     try {
-      await uploadsApi.putChunk(uploadId, seq, blob)
-      return
+      await http.put(`/uploads/${uploadId}/chunks/${seq}`, blob, {
+        headers: { 'X-Sha256': sha, 'Content-Type': 'application/octet-stream' },
+      })
+      return true
     } catch (error) {
+      if (!canSend()) return false
       const status = (error as { response?: { status?: number } })?.response?.status
       if (status && status >= 400 && status < 500) {
         throw error // 失权、冲突或无效分块不能靠重发解决
@@ -125,7 +126,12 @@ export function useUploader(
   view?: WatchSource,
 ) {
   const session = useSessionStore()
+  const { generation, username } = session
   const tasks: Ref<UploadTask[]> = ref([])
+  const interrupted = ref(false)
+  const sameSession = () => session.generation === generation && session.username === username
+  const running = () => !interrupted.value && sameSession()
+  const hasPending = computed(() => running() && tasks.value.some(t => t.status === 'pending' || t.status === 'uploading'))
   // 指纹在 worker 中异步计算。按完成时的入队序号界定重叠，即使用户清空已完成项也不能重复发布。
   let queueNo = 0
   const completedThrough = new Map<string, number>()
@@ -139,21 +145,24 @@ export function useUploader(
     task.status = 'done'
   }
 
+  function failTask(task: UploadTask, error: unknown) {
+    task.status = 'error'
+    task.message = errorMessage(error, '上传失败')
+    if (task.viewGeneration === viewGeneration) onFailed?.(task.parentId, error)
+  }
+
   async function uploadOne(task: UploadTask, allowSessionReset = true): Promise<void> {
-    if (isCancelled(task)) {
-      return
-    }
+    const canSend = () => running() && !isCancelled(task)
+    if (!canSend()) return
     const parentId = task.parentId
     if (!parentId) {
       throw new Error('未选择目标目录')
     }
     task.status = 'uploading'
 
-    requireUser(task)
     const total = Math.ceil(task.file.size / uploadsApi.CHUNK_SIZE)
-    const fp = task.fingerprint ?? await fingerprint(task, total)
-    if (isCancelled(task)) return
-    requireUser(task)
+    const fp = task.fingerprint ?? await fingerprint(task, total, canSend)
+    if (!fp || !canSend()) return
     const alreadyCompleted = task.queueNo <= (completedThrough.get(fp) ?? 0)
     if (alreadyCompleted || tasks.value.some(t => t.id !== task.id && t.fingerprint === fp &&
       (t.status === 'uploading' || t.status === 'pending' || t.status === 'error'))) {
@@ -167,62 +176,66 @@ export function useUploader(
     let uploadId = task.uploadId ?? resume?.uploadId
     if (!uploadId) {
       uploadId = await uploadsApi.startUpload(parentId, task.file)
+      if (!sameSession()) return
       if (isCancelled(task)) {
-        if (session.username === task.username) await cancelSession(uploadId)
+        await cancelSession(uploadId)
         return
       }
-      requireUser(task)
-      saveResume({ ...loadResume(), [fp]: { uploadId, next: 0 } })
+      // 中断前发出的创建仍可留下游标，但不能覆盖重选后建立的新会话。
+      const current = loadResume()
+      if (interrupted.value && current[fp]) return
+      saveResume({ ...current, [fp]: { uploadId, next: 0 } })
     }
     task.uploadId = uploadId
     const next = resume?.uploadId === uploadId ? resume.next : 0
+    task.progress = total ? Math.round(next / total * 100) : 0
     try {
       for (let seq = next; seq < total; seq++) {
-        if (isCancelled(task)) return
-        await putChunkWithRetry(task, uploadId, seq, chunk(task.file, seq))
-        if (isCancelled(task)) return
-        requireUser(task)
+        if (!canSend()) return
+        const sent = await putChunkWithRetry(uploadId, seq, chunk(task.file, seq), canSend)
+        if (!sent || !sameSession() || isCancelled(task)) return
+        // 只推进确实收到回执的分块，不能把新实例的进度回退。
         const current = loadResume()
-        if (current[fp]?.uploadId === uploadId) {
+        if (current[fp]?.uploadId === uploadId && current[fp].next <= seq) {
           current[fp].next = seq + 1
           saveResume(current)
         }
         task.progress = Math.round(((seq + 1) / total) * 100)
       }
-      if (isCancelled(task)) {
-        return
-      }
-      requireUser(task)
-      await uploadsApi.completeUpload(uploadId)
     } catch (error) {
-      if (isCancelled(task)) {
-        return // 取消导致的失败不得触发任何恢复逻辑
-      }
+      if (!canSend()) return
+      // 分块碰到已完成会话，下面同一条 complete 请求兼作探测。
       if (!allowSessionReset || !invalidSession(error)) throw error
-      try {
-        // 分块可能碰到已完成会话，先向原会话查询提交结果。
-        requireUser(task)
-        await uploadsApi.completeUpload(uploadId)
-      } catch (probeError) {
-        if (isCancelled(task)) return
-        if (!invalidSession(probeError)) throw probeError
-        dropResume(task)
-        task.uploadId = undefined
-        return uploadOne(task, false)
-      }
     }
 
-    if (isCancelled(task)) {
-      return // 完成请求期间被取消:不标记完成、不触发刷新
+    if (!canSend()) return
+    try {
+      await uploadsApi.completeUpload(uploadId)
+    } catch (error) {
+      if (!sameSession() || isCancelled(task)) return
+      if (interrupted.value || !allowSessionReset || !invalidSession(error)) return failTask(task, error)
+      dropResume(task)
+      task.uploadId = undefined
+      return uploadOne(task, false)
     }
-    requireUser(task)
+    // 中断不能撤销已发送的提交；仅手动取消或旧登录代次丢弃回执。
+    if (!sameSession() || isCancelled(task)) return
     finishTask(task, fp)
     if (task.viewGeneration === viewGeneration) onCompleted(parentId)
   }
 
   // 所有入队和重试共享并发上限；领取时同步置为 uploading，不重复消费队列快照。
   const workers = new Set<Promise<void>>()
-  const pending = () => tasks.value.find(task => task.status === 'pending')
+  const pending = () => running() ? tasks.value.find(task => task.status === 'pending') : undefined
+
+  /** 同步封住所有发送入口；等待已发请求结算，不作废服务端会话。 */
+  async function interrupt(): Promise<void> {
+    interrupted.value = true
+    for (const task of tasks.value) {
+      if (task.status === 'pending') task.status = 'interrupted'
+    }
+    await Promise.all(workers)
+  }
 
   async function work() {
     let next = pending()
@@ -230,14 +243,9 @@ export function useUploader(
       try {
         await uploadOne(next)
       } catch (error) {
-        if (!isCancelled(next)) {
-          next.status = 'error'
-          next.message = errorMessage(error, '上传失败')
-          if (session.username === next.username && next.viewGeneration === viewGeneration) {
-            onFailed?.(next.parentId, error)
-          }
-        }
+        if (running() && !isCancelled(next)) failTask(next, error)
       }
+      if (!running() && next.status === 'uploading') next.status = 'interrupted'
       next = pending()
     }
   }
@@ -254,8 +262,8 @@ export function useUploader(
   }
 
   async function enqueue(files: FileList | File[]): Promise<void> {
+    if (!running()) return
     const parentId = destParentId()
-    const username = session.username
     if (!parentId || !username) {
       return
     }
@@ -285,7 +293,7 @@ export function useUploader(
   /** 重试失败的任务(复用已记录的 uploadId 与分块进度)。 */
   async function retryTask(id: string): Promise<void> {
     const task = tasks.value.find((t) => t.id === id)
-    if (!task || task.username !== session.username || task.status !== 'error') {
+    if (!running() || !task || task.status !== 'error') {
       return
     }
     task.status = 'pending'
@@ -296,7 +304,7 @@ export function useUploader(
   /** 取消上传:先置取消态(在飞上传会在下一分块边界停止且不被复活),再作废服务端会话。 */
   async function cancelTask(id: string): Promise<void> {
     const task = tasks.value.find((t) => t.id === id)
-    if (!task || task.username !== session.username || task.status === 'done') {
+    if (!running() || !task || task.status === 'done' || isCancelled(task)) {
       return
     }
     task.status = 'cancelled'
@@ -310,5 +318,5 @@ export function useUploader(
     tasks.value = tasks.value.filter((t) => t.status !== 'done' && t.status !== 'cancelled')
   }
 
-  return { tasks, enqueue, retryTask, cancelTask, clearFinished }
+  return { tasks, hasPending, interrupt, enqueue, retryTask, cancelTask, clearFinished }
 }
