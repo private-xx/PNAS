@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { run } from './harness.mjs'
 
 assert.equal(process.argv.length, 2, '矩阵不接受参数')
-const suites = ['login', 'shell', 'location', 'files', 'uploads', 'actions', 'photos', 'viewer',
+const suites = ['login', 'shell', 'navigation', 'location', 'files', 'uploads', 'actions', 'photos', 'viewer',
   'cinema', 'backup', 'security', 'admin']
 for (const name of suites) {
   console.log(`桩场景：${name}`)
