@@ -50,7 +50,7 @@ const dirsLoading = ref(false)
 const rootDirs = ref<nodesApi.NodeDto[]>([])
 const libraryForm = reactive({ name: '', type: 'MOVIE' as LibraryType, rootNodeId: '' })
 
-const editLoading = ref(false)
+const loadingEditNodeId = ref<string>()
 const editItem = shallowRef<LibraryItemDto | null>(null)
 const posterFile = shallowRef<File | null>(null)
 const editForm = reactive({
@@ -72,6 +72,21 @@ function loseAccess() {
   playingItem.value = null
   libraries.value = []
   libraryId.value = ''
+  failure.value = '媒体已移除或访问权限已变更'
+}
+
+function onPlaybackLost(target?: Pick<LibraryItemDto, 'libraryId' | 'nodeId'>) {
+  if (!target) return loseAccess()
+  if (!active() || target.libraryId !== libraryId.value) return
+  // 关闭后的 PUT 仍可能失权。只移除原节点，不中断另一部影片，也不让旧列表把它带回来。
+  itemsRequest++
+  itemsLoading.value = false
+  items.value = items.value.filter(item => item.nodeId !== target.nodeId)
+  if (playingItem.value?.nodeId === target.nodeId) {
+    playerOpen.value = false
+    playingItem.value = null
+  }
+  if (loadingEditNodeId.value === target.nodeId || editItem.value?.nodeId === target.nodeId) closePanel()
   failure.value = '媒体已移除或访问权限已变更'
 }
 
@@ -97,12 +112,17 @@ async function loadLibraries(preferredId?: string) {
   }
 }
 
-// 请求期间播放器可能已写回进度或状态。只合并该次请求发出后的更新，正常刷新仍以服务端为准。
+// 正常刷新以服务端为准；编辑后的复核只更新搜索结果，不回退已收到的播放回执。
 let playbackChanges = new Map<string, Partial<LibraryItemDto>>()
-async function loadItems() {
+async function loadItems(keepPlayback = false) {
   const id = ++itemsRequest
   const target = libraryId.value
   playbackChanges = new Map()
+  if (keepPlayback) {
+    for (const { nodeId, progress, transcodeStatus } of items.value) {
+      playbackChanges.set(nodeId, { progress, transcodeStatus })
+    }
+  }
   failure.value = ''
   itemsLoading.value = !!target
   if (!target) return
@@ -137,12 +157,14 @@ function switchLibrary(event: Event) {
 
 function search() {
   const term = searchText.value.trim()
-  if (!library.value || term === activeSearch.value) return
-  activeSearch.value = term
-  items.value = []
+  if (!library.value || (term === activeSearch.value && itemsLoading.value)) return
+  if (term !== activeSearch.value) {
+    activeSearch.value = term
+    items.value = []
+  }
   void loadItems()
 }
-watch(searchText, value => { if (!value) search() })
+watch(searchText, value => { if (!value && activeSearch.value) search() })
 
 function posterUrl(item: LibraryItemDto) {
   return item.posterSha ? streamApi.libraryPosterUrl(item.libraryId, item.id, item.posterSha) : ''
@@ -217,6 +239,7 @@ function closePanel() {
   panelRequest++
   panel.value?.close()
   panelOpen.value = false
+  loadingEditNodeId.value = undefined
   posterFile.value = editItem.value = null
   saving.value = false
 }
@@ -314,7 +337,7 @@ async function deleteLibrary() {
 
 async function openEdit(item: LibraryItemDto) {
   if (!admin()) return
-  editLoading.value = true
+  loadingEditNodeId.value = item.nodeId
   const id = showPanel('edit')
   try {
     const current = await streamApi.getLibraryItem(item.libraryId, item.id)
@@ -332,7 +355,7 @@ async function openEdit(item: LibraryItemDto) {
     if (isAccessLost(cause)) return loseAccess()
     panelError.value = errorMessage(cause, '加载条目失败')
   } finally {
-    if (admin() && id === panelRequest) editLoading.value = false
+    if (admin() && id === panelRequest) loadingEditNodeId.value = undefined
   }
 }
 
@@ -401,6 +424,8 @@ async function saveEdit() {
   } finally {
     if (admin() && id === panelRequest) saving.value = false
   }
+  // 标题已提交但后续海报上传失败时，也应复核搜索命中和排序。
+  if (metadataSaved && patch.title && activeSearch.value) void loadItems(true)
 }
 
 onMounted(() => void loadLibraries())
@@ -478,7 +503,7 @@ onBeforeUnmount(() => {
     </div>
 
     <VideoPlayerDialog v-if="playingItem" v-model="playerOpen" :item="playingItem" :photo-library="playingPhotoLibrary"
-      @progress-update="onProgress" @status-update="onStatus" @lost="loseAccess" />
+      @progress-update="onProgress" @status-update="onStatus" @lost="onPlaybackLost" />
 
     <dialog v-if="session.isAdmin && panelOpen" ref="panel" aria-labelledby="operation" @cancel.prevent="!saving && closePanel()">
       <h2 id="operation">{{ action === 'delete' ? '删除媒体库' : action === 'create' ? '新建媒体库' : '编辑元数据与海报' }}</h2>
@@ -498,7 +523,7 @@ onBeforeUnmount(() => {
           </label>
         </fieldset>
       </form>
-      <p v-else-if="editLoading" role="status">正在加载…</p>
+      <p v-else-if="loadingEditNodeId" role="status">正在加载…</p>
       <form v-else-if="editItem" id="library-form" @submit.prevent="saveEdit">
         <fieldset :disabled="saving">
           <label>标题<input v-model="editForm.title" required /></label>

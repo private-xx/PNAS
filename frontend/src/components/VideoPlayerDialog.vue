@@ -27,7 +27,7 @@ import { durationText } from '@/utils/format'
 
 const props = defineProps<{ item: LibraryItemDto | null; modelValue: boolean; photoLibrary?: boolean }>()
 const emit = defineEmits<{
-  lost: []
+  lost: [target?: Pick<LibraryItemDto, 'libraryId' | 'nodeId'>]
   'update:modelValue': [open: boolean]
   'progress-update': [nodeId: string, progress: PlaybackProgressDto]
   'status-update': [nodeId: string, status: TranscodeStatus | null]
@@ -78,7 +78,13 @@ function loseAccess() {
 const POLL_MS = 3000
 const SAVE_MS = 10000
 const HLS_MIME = 'application/vnd.apple.mpegurl'
-let nodeId: string | null = null
+// 写入可能晚于关闭或下一次打开。每轮播放独立记录原目标、授权和已确认的快照。
+let playback: {
+  libraryId: string
+  nodeId: string
+  denied: boolean
+  saved?: PlaybackProgressDto
+} | null = null
 let requestId = 0
 let controller: AbortController | null = null
 let pollTimer: ReturnType<typeof setTimeout> | undefined
@@ -95,13 +101,14 @@ function active(id: number) {
 
 function updateStatus(status: TranscodeStatus | null) {
   transcodeStatus.value = status
-  if (nodeId) emit('status-update', nodeId, status)
+  if (playback) emit('status-update', playback.nodeId, status)
 }
 
 function saveProgress(force = false) {
   const element = video.value
-  const target = nodeId
-  if (!sameUser() || !target || !source.value || !element || !metadataReady || !hasPlayed) return
+  const run = playback
+  if (!sameUser() || !run || run.denied || !source.value || !element || !metadataReady || !hasPlayed) return
+  const target = run.nodeId
   if (!force && (element.paused || Date.now() - lastSaveAt < SAVE_MS)) return
   if (!Number.isFinite(element.currentTime) || element.currentTime < 0) return
 
@@ -110,8 +117,6 @@ function saveProgress(force = false) {
     durationSec: Number.isFinite(element.duration) ? element.duration : null,
     completed,
   }
-  if (resume?.positionSec === snapshot.positionSec && resume.completed === completed
-    && resume.durationSec === snapshot.durationSec) return
   resume = snapshot
   lastSaveAt = Date.now()
 
@@ -120,14 +125,21 @@ function saveProgress(force = false) {
   const write = (pendingSaves.get(key) ?? Promise.resolve())
     .then(async () => {
       // 等待上一次 PUT 期间可能已注销，不能用新会话发送旧快照。
-      if (!sameUser()) return
-      const saved = await savePlaybackProgress(target, snapshot)
-      if (mounted && sameUser()) emit('progress-update', target, saved)
+      if (!sameUser() || run.denied) return
+      // 出队时才去重：暂停成功则跳过同位置的关闭写入，失败则仍有机会补写。
+      const saved = run.saved
+      if (saved?.positionSec === snapshot.positionSec && saved.durationSec === snapshot.durationSec
+        && saved.completed === snapshot.completed) return
+      run.saved = await savePlaybackProgress(target, snapshot)
+      if (mounted && sameUser()) emit('progress-update', target, run.saved)
     })
     .catch(cause => {
-      if (!mounted || !sameUser() || target !== nodeId) return
-      if (isAccessLost(cause)) return loseAccess()
-      notice.value = '进度暂未同步，继续播放后将再次保存。'
+      if (isAccessLost(cause)) {
+        run.denied = true
+        if (mounted && sameUser()) emit('lost', { libraryId: run.libraryId, nodeId: target })
+      } else if (mounted && sameUser() && playback === run) {
+        notice.value = '进度暂未同步，继续播放后将再次保存。'
+      }
     })
     .finally(() => {
       if (pendingSaves.get(key) === write) pendingSaves.delete(key)
@@ -160,7 +172,7 @@ function endSession() {
   clearTimeout(pollTimer)
   pollTimer = undefined
   stopMedia()
-  nodeId = null
+  playback = null
   ticket.value = null
   resume = null
 }
@@ -191,10 +203,10 @@ watch([video, source], async ([element, current]) => {
   }
 
   const library = await import('hls.js').catch(() => null)
-  if (!sameUser() || source.value !== current || video.value !== element) return
+  if (!sameUser() || !playback || source.value !== current || video.value !== element) return
   const HlsPlayer = library?.default
   if (HlsPlayer?.isSupported()) {
-    const base = `/api/v1/stream/${nodeId}/`
+    const base = `/api/v1/stream/${playback.nodeId}/`
     const instance = new HlsPlayer({
       xhrSetup(_, url) {
         const resource = new URL(url, location.href)
@@ -334,15 +346,17 @@ async function loadTicket(id: number, target: string, signal: AbortSignal, previ
   try {
     const progress = previous
       ? (pendingSaves.get(queueKey(target)) ?? Promise.resolve())
-        .then(() => active(id) ? getPlaybackProgress(target, signal) : previous)
+        .then(() => active(id) ? getPlaybackProgress(target, signal) : null)
         .catch(cause => {
           if (isAccessLost(cause)) throw cause
-          return previous
+          return null
         })
       : Promise.resolve(null)
     const [issued, stored] = await Promise.all([issueStreamTicket(target, false, signal), progress])
     if (!active(id)) return
-    if (stored) resume = stored
+    // 列表回退值只用于定位；只有成功读取的服务端进度能作为去重依据。
+    if (previous) resume = stored ?? previous
+    if (stored && playback) playback.saved = stored
     const directUrl = mediaUrl(issued.directUrl, target, 'direct')
     const hlsUrl = mediaUrl(issued.hlsUrl, target, 'master.m3u8')
     if (!directUrl || (issued.mode === 'HLS' && !hlsUrl)) throw new Error('媒体地址无效')
@@ -374,10 +388,10 @@ async function loadTicket(id: number, target: string, signal: AbortSignal, previ
 }
 
 function loadCurrentVideo() {
-  if (!nodeId || !controller || !props.item || !sameUser()) return
+  if (!playback || !controller || !props.item || !sameUser()) return
   error.value = ''
   phase.value = 'loading'
-  void loadTicket(requestId, nodeId, controller.signal, props.item.progress)
+  void loadTicket(requestId, playback.nodeId, controller.signal, props.item.progress)
 }
 
 function tryDirect() {
@@ -388,9 +402,9 @@ function tryDirect() {
 }
 
 async function startTranscode() {
-  if (!nodeId || !controller || submitting.value || !sameUser()) return
+  if (!playback || !controller || submitting.value || !sameUser()) return
   const id = requestId
-  const target = nodeId
+  const target = playback.nodeId
   const signal = controller.signal
   submitting.value = true
   error.value = ''
@@ -417,7 +431,7 @@ watch([() => props.modelValue, () => props.item?.nodeId], ([open, target]) => {
   const item = props.item
   if (!open || !target || !item || !sameUser()) return
   controller = new AbortController()
-  nodeId = target
+  playback = { libraryId: item.libraryId, nodeId: target, denied: false }
   ticket.value = null
   transcodeStatus.value = item.transcodeStatus
   submitting.value = false

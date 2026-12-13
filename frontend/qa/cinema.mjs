@@ -37,6 +37,7 @@ await run(async ({ page, width, open, setMock, calls, fit }) => {
   const queries = [], writes = [], chunks = []
   page.on('request', request => { if (request.resourceType() === 'script') chunks.push(new URL(request.url()).pathname) })
   let username = 'tester', invalidTicket = false, admin = false, mode = 'DIRECT', listing, blockWrite, stored = progress, status = 'RUNNING', edited
+  let expectedTitle = '远山', detailGate
   let libraries = [library('a', '放映室', 'MOVIE', movies.length), library('b', '摄影集', 'PHOTO', 1)]
   const late = Promise.withResolvers()
   const direct = Promise.withResolvers()
@@ -64,11 +65,14 @@ await run(async ({ page, width, open, setMock, calls, fit }) => {
       if (q === '迟到') return late.promise
       if (listing) return listing
       if (api === '/libraries/b/items') return { json: [photo] }
-      return { json: q || api === '/libraries/c/items' ? [] : movies }
+      if (api === '/libraries/c/items') return { json: [] }
+      const rows = [edited ?? movies[0], ...movies.slice(1)]
+      return { json: q ? rows.filter(item => item.title.includes(q)) : rows }
     }
     if (api === '/libraries/a/items/i0') {
+      if (method === 'GET' && detailGate) await detailGate.promise
       if (method === 'PATCH') {
-        assert.deepEqual(request.postDataJSON(), { title: '海上来信 · 修订' })
+        assert.deepEqual(request.postDataJSON(), { title: expectedTitle })
         edited = { ...movies[0], ...request.postDataJSON(), progress: fresh, transcodeStatus: null }
       }
       return { json: edited ?? movies[0] }
@@ -76,7 +80,8 @@ await run(async ({ page, width, open, setMock, calls, fit }) => {
     if (api.endsWith('/poster')) {
       if (method === 'PUT') {
         assert.equal(request.headers()['content-type'], 'image/png')
-        return { json: { ...edited, posterSha: 'new' } }
+        edited = { ...edited, posterSha: 'new' }
+        return { json: edited }
       }
       assert(url.searchParams.has('v'))
       const i = Number(api.match(/i(\d+)\/poster/)[1])
@@ -100,7 +105,8 @@ await run(async ({ page, width, open, setMock, calls, fit }) => {
       if (method === 'PUT') {
         const body = request.postDataJSON()
         writes.push(body)
-        if (blockWrite) await blockWrite.promise
+        const failure = await blockWrite?.promise
+        if (failure) return { status: failure }
         stored = body
       }
       return { json: stored }
@@ -220,6 +226,99 @@ await run(async ({ page, width, open, setMock, calls, fit }) => {
       assert.deepEqual(small, [])
     }
     if (![1440, 360].includes(width)) return
+    await query('海上')
+    await page.locator('article').nth(1).waitFor({ state: 'detached' })
+    await button('编辑 海上来信').click()
+    await dialog.getByLabel('标题').fill('远山')
+    await button('保存').click()
+    await dialog.waitFor({ state: 'hidden' })
+    await page.getByText('正在加载…').waitFor({ state: 'hidden' })
+    assert.equal(await button('播放 远山').count(), 0, '改名后不匹配的条目不应留在搜索结果')
+    await text('没有匹配的条目').waitFor()
+    assert.equal(queries.filter(([, q]) => q === '海上').length, 2, '编辑后应向服务端复核当前搜索')
+    // 服务器恢复标题；不改变关键词时也应允许主动重搜。
+    edited = undefined
+    expectedTitle = '海上来信 · 修订'
+    await search.press('Enter')
+    await play.waitFor()
+    await search.fill('')
+    await button('播放 夜行列车').waitFor()
+
+    // 暂停失败后直接关闭，同一位置仍应补写；成功后关闭则不能重复写。
+    await play.click()
+    await prepare()
+    blockWrite = Promise.withResolvers()
+    await waitForWrite()
+    blockWrite.resolve(500)
+    // request 事件可能早于 route 处理；收到失败提示后才能撤掉本次响应桩。
+    await dialog.getByText(/进度暂未同步/).waitFor()
+    blockWrite = undefined
+    await close()
+    await play.click()
+    await prepare() // 再次取进度是同节点保存队列的屏障。
+    assert.deepEqual(writes.map(w => w.positionSec), [40, 40], '暂停 500 后关闭应重试')
+    assert.equal(await video.evaluate(el => el.currentTime), 40)
+    await event('play', 40)
+    await event('pause', 40) // 重开读到的服务端进度也已确认。
+    await event('play', 45)
+    await event('pause', 52)
+    await text('已观看 52%').waitFor({ state: 'attached' })
+    await close()
+    await play.click()
+    await prepare()
+    assert.deepEqual(writes.map(w => w.positionSec), [40, 40, 52], '成功快照不重复 PUT')
+    await close()
+    writes.length = 0
+    stored = progress
+
+    // 最后一笔写入在播放器关闭后才失权，不能依赖此时的当前 nodeId。
+    const delayFinalWrite = async (queueMore = false) => {
+      await play.click()
+      await prepare()
+      blockWrite = Promise.withResolvers()
+      const sent = page.waitForRequest(r => r.method() === 'PUT' && r.url().endsWith('/progress/n0'))
+      if (queueMore) await waitForWrite()
+      await event('play', 33)
+      await close()
+      await sent
+    }
+    const denyWrite = async () => {
+      const result = page.waitForResponse(r => r.status() === 403 && r.url().endsWith('/progress/n0'))
+      blockWrite.resolve(403)
+      await (await result).finished()
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      blockWrite = undefined
+    }
+    await delayFinalWrite()
+    await denyWrite()
+    assert.equal(await play.count(), 0, '关闭后的进度 403 必须移除失权内容')
+    await page.getByText(/访问权限/).waitFor()
+    await button('重试').click()
+    await delayFinalWrite(true)
+    await button('播放 夜行列车').click()
+    await page.waitForSelector('video[src*="/stream/n1/direct"]')
+    await denyWrite()
+    assert.equal(await video.count(), 1, '旧节点的 403 不应关掉另一部影片')
+    await close()
+    assert.equal(await play.count(), 0)
+    assert.equal(writes.length, 2, '失权后不能发送已排队的旧节点进度')
+    await button('刷新').click()
+    await delayFinalWrite()
+    detailGate = Promise.withResolvers()
+    await button('编辑 海上来信').click()
+    await dialog.getByText('正在加载…').waitFor()
+    await denyWrite()
+    detailGate.resolve()
+    assert.equal(await dialog.count(), 0, '失权时也要取消仍在加载详情的同一条目编辑器')
+    await button('刷新').click()
+    await delayFinalWrite()
+    await select.selectOption('b')
+    await button('查看 远山').waitFor()
+    await denyWrite()
+    assert(await button('查看 远山').isVisible(), '旧库的 403 不应清空新库')
+    await select.selectOption('a')
+    writes.length = 0
+
     await button('新建媒体库').click()
     await dialog.getByLabel('名称').fill('新片')
     await dialog.getByPlaceholder('输入 UUID 或使用快捷选择').fill(rootNodeId)
@@ -258,6 +357,8 @@ await run(async ({ page, width, open, setMock, calls, fit }) => {
     await dialog.getByLabel('清晰度').selectOption('0')
     await close()
     mode = 'DIRECT'
+    await query('海上')
+    await button('播放 夜行列车').waitFor({ state: 'detached' })
     await play.click()
     await prepare()
     blockWrite = Promise.withResolvers()
@@ -273,7 +374,11 @@ await run(async ({ page, width, open, setMock, calls, fit }) => {
     blockWrite.resolve()
     const first = page.locator('article').first()
     await first.getByText('已看完').waitFor()
+    // 条目仍然匹配，服务端列表也可能带回早于播放回执的进度与转码状态。
+    const rechecked = page.waitForResponse(r => new URL(r.url()).searchParams.get('q') === '海上')
     await button('保存').click()
+    await (await rechecked).finished()
+    await page.getByText('正在加载…').waitFor({ state: 'hidden' })
     await first.getByText('海上来信 · 修订', { exact: true }).waitFor()
     await first.locator('img[src$="v=new"]').waitFor()
     assert(await first.getByText('已看完').isVisible())
@@ -308,6 +413,7 @@ await run(async ({ page, width, open, setMock, calls, fit }) => {
     await button('登录').waitFor()
     assert(await page.evaluate(() => !lastVideo.hasAttribute('src')))
     if (width === 1440) {
+      edited = undefined
       username = 'member'
       admin = false
       await page.locator('[autocomplete=username]').fill(username)
@@ -325,5 +431,6 @@ await run(async ({ page, width, open, setMock, calls, fit }) => {
     late.resolve({ json: [] })
     direct.resolve({ status: 204 })
     blockWrite?.resolve()
+    detailGate?.resolve()
   }
 }, [1440, 360, 390, 820, 1024])
