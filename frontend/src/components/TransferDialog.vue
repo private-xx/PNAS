@@ -1,27 +1,33 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, ref, watch } from 'vue'
+import Icon from '@/ui/Icon.vue'
 import { labels, statuses, useFileBatch, useTransferTarget, type BatchResult, type TransferProps } from './fileBatch'
 
-const props = defineProps<TransferProps>()
-const emit = defineEmits<{ close: []; lost: [results: BatchResult[]]; sourceLost: []; changed: [] }>()
+const props = withDefaults(defineProps<TransferProps & { sourceReady?: boolean }>(), { sourceReady: true })
+const emit = defineEmits<{
+  close: []; lost: [results: BatchResult[]]; sourceLost: []; changed: []; 'busy-change': [value: boolean]
+}>()
 const { start, cancel, retry, canRetry, results, conflicts, busy, cancelled, progress } = useFileBatch(
   props.rows, props.op, results => emit('lost', results), () => emit('changed'),
 )
 const choosing = props.op === 'move' || props.op === 'copy'
 const permanent = props.op === 'permanent'
 const confirmed = ref(false)
+const cancelButton = ref<{ $el: HTMLButtonElement }>()
 const names = ref<Record<string, string>>({})
 const { sources, area, crumbs, current, directories, destination, loading, error, browse } =
   useTransferTarget(props, () => emit('sourceLost'))
+watch(busy, value => emit('busy-change', value), { flush: 'sync' })
 
 function close() {
   if (!busy.value) emit('close')
 }
 
 function confirm() {
-  if ((choosing && !destination.value) || busy.value) return
+  if (!props.sourceReady || (choosing && !destination.value) || busy.value) return
   if (permanent && !confirmed.value) {
     confirmed.value = true
+    cancelButton.value?.$el.focus()
     return
   }
   void start(destination.value)
@@ -33,33 +39,35 @@ onMounted(() => {
 </script>
 
 <template>
-  <el-dialog :model-value="true" :title="`${labels[op]} · ${rows.length} 项`" top="6vh" width="min(560px, 94vw)"
+  <el-dialog :model-value="true" :title="`${labels[op]} · ${rows.length} 项`" class="file-operation" align-center append-to-body width="min(500px, 92vw)"
     :show-close="!busy" :before-close="close" :close-on-click-modal="false" :close-on-press-escape="!busy">
-    <div v-if="results.length" class="body">
+    <div v-if="results.length" class="body" aria-live="polite">
       <div v-for="result in results" :key="result.id" class="result">
-        <el-tag :type="result.status === 'failed' ? 'danger' : result.status === 'success' ? 'success' : 'info'">
+        <el-tag disable-transitions :type="result.status === 'failed' ? 'danger' : result.status === 'success' ? 'success' : 'info'">
           {{ statuses[result.status] }}
         </el-tag>
         {{ sources.get(result.id)?.name }}
-        <span v-if="result.reason"> · {{ result.reason }}</span>
+        <span v-if="result.reason && !conflicts.has(result.id)"> · {{ result.reason }}</span>
         <template v-if="conflicts.has(result.id)">
-          <p>目标冲突，不覆盖或合并。同名时请改名后重试。</p>
+          <p>目标冲突：已有同名项。请改名后重试，不会覆盖或合并。</p>
           <div class="rename">
-            <el-input v-model="names[result.id]" placeholder="输入新的名称" :disabled="busy" />
-            <el-button type="primary" :disabled="!canRetry(result.id, names[result.id])"
+            <el-input v-model="names[result.id]" aria-label="新的名称" placeholder="输入新的名称" :disabled="busy" />
+            <el-button type="primary" :disabled="!sourceReady || !canRetry(result.id, names[result.id])"
               @click="retry(result.id, names[result.id])">改名重试</el-button>
           </div>
         </template>
       </div>
     </div>
-    <div v-else-if="busy" class="body">
-      正在{{ labels[op] }}第 {{ progress }} / {{ rows.length }} 项。
+    <div v-else-if="busy" class="body" role="status">
+      <strong>正在{{ labels[op] }} · {{ progress }} / {{ rows.length }}</strong>
+      <progress :value="progress - 1" :max="rows.length" aria-label="已处理" />
       <span v-if="rows.length > 1">取消只会跳过未开始的项。</span>
     </div>
     <div v-else class="body">
       <div class="sources">
         <div v-for="row in rows" :key="row.id">
-          {{ row.name }}<div v-if="permanent" class="time">删除时间：{{ row.trashedAt }}</div>
+          <Icon :name="row.kind === 'DIR' ? 'Folder' : 'File'" />
+          <div>{{ row.name }}<div v-if="permanent" class="time">删除时间：{{ row.trashedAt }}</div></div>
         </div>
       </div>
       <template v-if="choosing">
@@ -85,12 +93,12 @@ onMounted(() => {
             目标目录所有者：{{ current.ownerDisplayName }}。{{ op === 'copy' ? '新增内容归该所有者。' : '移动不改变所有权。' }}
           </p>
           <button v-for="dir in directories" :key="dir.id" class="path folder" @click="browse(area, [...crumbs, dir])">
-            📁 {{ dir.name }}<span v-if="area === 'shared' && !current">（来自{{ dir.ownerDisplayName }}）</span>
+            <Icon name="Folder" />{{ dir.name }}<span v-if="area === 'shared' && !current">（来自{{ dir.ownerDisplayName }}）</span>
           </button>
         </template>
       </template>
       <p v-else-if="op === 'restore'">恢复后，原共享授权将按当前权限重新生效。遇到同名项将自动改名。</p>
-      <p v-else-if="op === 'trash'">将以上内容移入回收站？</p>
+      <p v-else-if="op === 'trash'">移入回收站后，其他人将无法访问这些内容。你可以稍后从回收站恢复。</p>
       <el-alert v-else type="warning" :closable="false"
         :title="`${confirmed ? '再次确认：' : ''}永久删除上述内容及全部历史版本？此操作不可撤销，不会立即释放空间。`" />
     </div>
@@ -101,8 +109,8 @@ onMounted(() => {
       <el-button v-else-if="busy" loading>处理中</el-button>
       <el-button v-else-if="results.length" @click="close">完成</el-button>
       <template v-else>
-        <el-button @click="close">取消</el-button>
-        <el-button :type="permanent || op === 'trash' ? 'danger' : 'primary'" :disabled="choosing && !destination" @click="confirm">
+        <el-button ref="cancelButton" @click="close">取消</el-button>
+        <el-button :key="String(confirmed)" :type="permanent || op === 'trash' ? 'danger' : 'primary'" :disabled="!sourceReady || (choosing && !destination)" @click="confirm">
           {{ permanent && !confirmed ? '继续永久删除' : `确认${labels[op]}` }}
         </el-button>
       </template>
@@ -111,9 +119,13 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.body { overflow-wrap: anywhere; max-height: 64dvh; overflow-y: auto; }
-.sources { max-height: 14dvh; overflow-y: auto; margin-bottom: 0.75rem; font-weight: 600; }
-.time { color: var(--el-text-color-secondary); font-weight: 400; }
+.body { overflow-wrap: anywhere; line-height: 1.6; }
+.sources { max-height: 20dvh; overflow-y: auto; margin-bottom: 16px; padding: 8px 14px; border-radius: 14px; background: var(--soft); }
+.sources > div { display: flex; align-items: center; gap: 10px; padding-block: 6px; color: var(--ink); font-weight: 550; }
+.sources svg, .folder svg { flex: none; color: var(--active-text); }
+.folder svg { margin-right: 9px; vertical-align: middle; }
+.time, p { color: var(--sub); font-weight: 400; font-size: 13px; }
+progress { width: 100%; margin: 12px 0; accent-color: var(--accent); }
 .destination { margin-top: 0.65rem; }
 .path {
   max-width: 100%;
@@ -121,7 +133,7 @@ onMounted(() => {
   background: transparent;
   border: none;
   padding: 0.5rem 0;
-  color: var(--el-color-primary);
+  color: var(--active-text);
   font: inherit;
   text-align: left;
   cursor: pointer;
@@ -133,4 +145,8 @@ onMounted(() => {
   padding: 0.75rem 0;
 }
 .rename { display: flex; gap: 0.5rem; }
+.rename .el-input { min-width: 0; }
+.result:first-child { border: none; }
+.result .el-tag { margin-right: 8px; }
+@media (max-width: 740px) { .path { min-height: 44px; min-width: 44px; } }
 </style>

@@ -32,11 +32,12 @@ function toggle(row: NodeDto) {
   selected.value = ids
 }
 function access(row: NodeDto) {
-  const rights = []
+  const rights: string[] = []
   if (row.capabilities.includes('CREATE')) rights.push('可新建')
   if (row.capabilities.includes('UPLOAD')) rights.push('可上传')
+  if (row.capabilities.includes('READ')) rights.unshift(rights.length ? '可读取' : '只读')
   if (row.capabilities.includes('COPY')) rights.push('可复制')
-  return rights.join(' · ') || (row.capabilities.includes('READ') ? '只读' : '不可读取')
+  return rights.join(' · ') || '不可读取'
 }
 function canOpen(row: NodeDto) {
   return row.kind === 'FILE' || (!props.trash && row.capabilities.includes('READ'))
@@ -48,27 +49,47 @@ function hasMenu(row: NodeDto) {
 // 共用一个原生模态菜单，避免大目录里为每一项创建浮层。关闭后焦点回到入口。
 const menu = ref<HTMLDialogElement>()
 const target = ref<NodeDto>()
+type Action = FileCommand | 'open' | 'select'
+const icons: Record<Action, string> = {
+  open: 'FolderOpen', select: 'CircleCheck', download: 'Download', share: 'Users', history: 'History',
+  rename: 'Pencil', move: 'FolderInput', copy: 'Copy', trash: 'Trash2', restore: 'RotateCcw', permanent: 'Trash2',
+}
+const menuItems = computed(() => {
+  const row = target.value
+  const items: { action: Action; label: string }[] = []
+  if (!row) return items
+  if (canOpen(row)) items.push({ action: 'open', label: row.kind === 'DIR' ? '打开' : '快速查看' })
+  if (props.selectable(row)) items.push({ action: 'select', label: selected.value.has(row.id) ? '取消选择' : '选择' })
+  return items.concat(props.commands(row))
+})
 watch([() => props.rows, () => props.query], () => {
   menu.value?.close()
   target.value = undefined
 })
-async function showMenu(row: NodeDto, event: MouseEvent) {
+async function showMenu(row: NodeDto, event: MouseEvent | KeyboardEvent) {
   if (!hasMenu(row)) return
   const anchor = (event.currentTarget as HTMLElement).closest('.entry')?.querySelector<HTMLButtonElement>('button.more')
   if (!anchor) return
-  anchor.focus({ preventScroll: true })
+  if (!(event instanceof KeyboardEvent)) anchor.focus({ preventScroll: true })
   const box = anchor.getBoundingClientRect()
   target.value = row
   await nextTick()
   const panel = menu.value
   if (!panel || target.value?.id !== row.id) return
   panel.showModal()
-  const x = event.type === 'contextmenu' ? event.clientX : box.right
-  const y = event.type === 'contextmenu' ? event.clientY : box.bottom
+  const pointer = event instanceof MouseEvent && event.type === 'contextmenu'
+  const x = pointer ? event.clientX : box.right
+  const y = pointer ? event.clientY : box.bottom
   panel.style.left = `${Math.max(10, Math.min(innerWidth - 10, x) - panel.offsetWidth)}px`
   panel.style.top = `${Math.max(10, Math.min(innerHeight - panel.offsetHeight - 10, y))}px`
 }
-function choose(action: FileCommand | 'open' | 'select') {
+function moveFocus(step: number) {
+  const buttons = menu.value?.querySelectorAll('button')
+  if (!buttons?.length) return
+  const current = Array.from(buttons).findIndex(button => button === document.activeElement)
+  buttons[(current + step + buttons.length) % buttons.length].focus()
+}
+function choose(action: Action) {
   const row = target.value
   menu.value?.close()
   if (!row) return
@@ -125,7 +146,8 @@ function choose(action: FileCommand | 'open' | 'select') {
         <span>名称</span><span>种类</span><span>修改日期</span><span>{{ sharedEntry ? '目录权限' : '大小' }}</span>
       </div>
       <div v-for="row in visible" :key="row.id" class="entry" :class="{ chosen: selected.has(row.id) }"
-        @contextmenu.prevent="showMenu(row, $event)">
+        @contextmenu.prevent="showMenu(row, $event)" @keydown.shift.f10.prevent="showMenu(row, $event)"
+        @keydown.context-menu.prevent="showMenu(row, $event)">
         <button class="item" :aria-label="row.name" :title="row.name" :disabled="!canOpen(row)" @click="emit('open', row)">
           <FileArt class="object" :node="row" :compact="list" :thumb="thumbs.get(row.id)" />
           <span class="details">
@@ -150,12 +172,11 @@ function choose(action: FileCommand | 'open' | 'select') {
       </div>
     </div>
   </section>
-  <dialog ref="menu" class="file-menu" aria-label="文件操作" @click.self="menu?.close()" @close="target = undefined">
+  <dialog ref="menu" class="file-menu" aria-label="文件操作" @click.self="menu?.close()" @close="!menu?.open && (target = undefined)"
+    @keydown.down.prevent="moveFocus(1)" @keydown.up.prevent="moveFocus(-1)">
     <div v-if="target">
-      <button v-if="canOpen(target)" @click="choose('open')">{{ target.kind === 'DIR' ? '打开' : '快速查看' }}</button>
-      <button v-if="selectable(target)" @click="choose('select')">{{ selected.has(target.id) ? '取消选择' : '选择' }}</button>
-      <button v-for="{ action, label } in commands(target)" :key="action" :class="{ danger: action === 'trash' || action === 'permanent' }"
-        @click="choose(action)">{{ label }}</button>
+      <button v-for="{ action, label } in menuItems" :key="action" :class="{ danger: action === 'trash' || action === 'permanent' }"
+        @click="choose(action)"><Icon :name="action === 'open' && target.kind === 'FILE' ? 'Eye' : icons[action]" />{{ label }}</button>
     </div>
   </dialog>
 </template>
@@ -236,9 +257,12 @@ h2 span { font-size: 13px; font-weight: 450; color: var(--sub); margin-left: 9px
   background: var(--card); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 8px 32px #12214326;
 }
 .file-menu::backdrop { background: transparent; }
-.file-menu button { display: block; min-height: 35px; text-align: left; padding: 0 12px; width: 100%; border-radius: 9px; }
+.file-menu button { display: flex; align-items: center; gap: 11px; min-height: 36px; padding: 0 12px; width: 100%; border-radius: 9px; }
+.file-menu svg { width: 17px; height: 17px; }
 .file-menu button:hover { background: var(--hover); }
-.danger { color: var(--el-color-danger); }
+.danger { color: #bd302b; margin-top: 5px; position: relative; }
+:global(html[data-theme=dark] .file-menu .danger) { color: #ff948f; }
+.danger::before { content: ''; position: absolute; top: -3px; inset-inline: 7px; border-top: 1px solid var(--line); }
 @media (max-width: 1230px) {
   .file-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px 5px; }
   .object { height: 86px; }
@@ -286,5 +310,9 @@ h2 span { font-size: 13px; font-weight: 450; color: var(--sub); margin-left: 9px
   .file-list .pick { left: 1px; }
   b { font-size: 12px; font-weight: 520; }
 }
-@media (max-width: 380px) { .type { display: none; } }
+@media (max-width: 380px) {
+  .type { display: none; }
+  /* 页面边距缩到 15px，给两侧按钮的外扩触控区留出 7px。 */
+  .file-grid { margin-inline: -8px; }
+}
 </style>

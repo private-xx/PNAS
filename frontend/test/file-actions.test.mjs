@@ -325,3 +325,39 @@ test('目标浏览：切换或关闭之后，旧失权及旧父列表缺项不�
     }
   }
 })
+
+test('代次已切换但组件尚未卸载，停止批次和后续请求，不发布旧结果', async t => {
+  const { useSessionStore } = await vite.ssrLoadModule('/src/stores/session.ts')
+  const { useFileBatch, useVersionHistory, useTransferTarget } = await actions()
+  const session = useSessionStore()
+  for (const kind of ['batch', 'version', 'target']) {
+    const scope = effectScope()
+    t.after(() => scope.stop())
+    const pending = Promise.withResolvers()
+    const calls = [], events = []
+    const notify = () => events.push(kind)
+    http.defaults.adapter = async config => {
+      calls.push(config.url)
+      if (kind === 'version' && calls.length === 1) return { data: [{ versionNo: 2 }, { versionNo: 1 }] }
+      return pending.promise
+    }
+    const batch = scope.run(() => useFileBatch(files, 'trash', notify, notify))
+    const history = scope.run(() => useVersionHistory('a', notify, notify))
+    const target = scope.run(() => useTransferTarget({ rows: files, op: 'copy', sourcePath: [], sourceArea: 'home' }, notify))
+    if (kind === 'version') await history.load()
+    const operation = kind === 'batch' ? batch.start(null) : kind === 'version' ? history.restore(1) : target.browse('home')
+    const before = [...calls]
+    assert(before.length)
+    session.clear()
+    session.csrf = 'csrf'
+    if (kind === 'version') pending.reject(failure(409))
+    else pending.resolve({ data: { id: 'home' } })
+    await operation
+    assert.deepEqual(calls, before, kind)
+    assert.deepEqual(events, [])
+    assert.deepEqual(batch.results.value, [])
+    assert.equal(history.notice.value, '')
+    assert.equal(target.destination.value, null)
+    scope.stop()
+  }
+})

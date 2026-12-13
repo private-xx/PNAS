@@ -45,23 +45,52 @@ const selectedIds = ref(new Set<string>())
 const selected = computed(() => nodes.value.filter(row => selectedIds.value.has(row.id)))
 const looking = ref<nodesApi.NodeDto>()
 const thumbs = shallowRef(new Map<string, TimelineItem>())
-const batch = ref<{ op: BatchAction; rows: nodesApi.NodeDto[] } | null>(null)
+const batch = ref<{ op: BatchAction; rows: nodesApi.NodeDto[]; started: boolean } | null>(null)
 const lostResults = ref('')
-const actions = computed<BatchAction[]>(() => area.value === 'trash'
-  ? ['restore', 'permanent'] : atSharedEntry.value ? ['copy'] : ['move', 'copy', 'trash'])
-const commonActions = computed(() => actions.value.filter(op => selected.value.every(row => allows(row, op))))
+const dialogBusy = ref(false)
+const busy = computed(() => dialogBusy.value || saving.value)
 
-function allows(row: nodesApi.NodeDto, op: BatchAction) {
-  return row.capabilities.includes(op.toUpperCase()) && (op !== 'permanent' || !!row.trashedAt)
+// 单项菜单、勾选、批量栏和提交前复核共用这一份命令，不在视图里另猜权限。
+function commands(row: nodesApi.NodeDto) {
+  const items: CommandItem[] = []
+  const has = (right: string) => row.capabilities.includes(right)
+  if (area.value === 'trash') {
+    if (has('RESTORE')) items.push({ action: 'restore', label: labels.restore })
+    if (has('PERMANENT') && row.trashedAt) items.push({ action: 'permanent', label: labels.permanent })
+    return items
+  }
+  if (!atSharedEntry.value) {
+    if (row.kind === 'FILE' && has('READ')) items.push({ action: 'download', label: '下载' })
+    if (row.kind === 'DIR' && has('SHARE')) items.push({ action: 'share', label: '共享' })
+    if (row.kind === 'FILE' && has('HISTORY')) items.push({ action: 'history', label: '版本' })
+    if (has('RENAME')) items.push({ action: 'rename', label: '重命名' })
+    if (has('MOVE')) items.push({ action: 'move', label: labels.move })
+  }
+  if (has('COPY')) items.push({ action: 'copy', label: labels.copy })
+  if (!atSharedEntry.value && has('TRASH')) items.push({ action: 'trash', label: labels.trash })
+  return items
 }
-
+function allows(row: nodesApi.NodeDto, action: FileCommand) {
+  return commands(row).some(item => item.action === action)
+}
+function batchCommand(item: CommandItem): item is CommandItem & { action: BatchAction } {
+  return Object.hasOwn(labels, item.action)
+}
+const commonActions = computed(() => {
+  const [first, ...others] = selected.value
+  return first ? commands(first).filter(batchCommand).filter(({ action }) => others.every(row => allows(row, action))) : []
+})
 function selectable(row: nodesApi.NodeDto) {
-  return actions.value.some(op => allows(row, op))
+  return commands(row).some(batchCommand)
 }
-
 function begin(op: BatchAction, rows: nodesApi.NodeDto[]) {
-  if (!rows.length || !rows.every(row => allows(row, op))) return
-  batch.value = { op, rows: [...rows] }
+  if (!active() || busy.value || batch.value || !ready.value || !rows.length || !rows.every(row => allows(row, op))) return
+  batch.value = { op, rows: [...rows], started: false }
+}
+function batchBusy(value: boolean) {
+  if (!batch.value) return
+  if (value) batch.value.started = true
+  dialogBusy.value = value
 }
 
 function batchLost(results: BatchResult[]) {
@@ -97,7 +126,9 @@ function answer(leave: boolean) {
 }
 
 onBeforeRouteLeave(() => {
-  if (!active() || !hasPending.value) return true
+  if (!active()) return true
+  if (busy.value) return false
+  if (!hasPending.value) return true
   return new Promise<boolean>(resolve => {
     // 连续后退只保留最后一次导航，不叠加弹窗。
     decide?.(false)
@@ -106,12 +137,13 @@ onBeforeRouteLeave(() => {
   })
 })
 
+const preventLeave = computed(() => active() && (busy.value || hasPending.value))
 function beforeUnload(event: BeforeUnloadEvent) {
-  if (!active() || !hasPending.value) return
+  if (!preventLeave.value) return
   event.preventDefault()
   event.returnValue = true
 }
-watch(hasPending, (pending, _, cleanup) => {
+watch(preventLeave, (pending, _, cleanup) => {
   if (!pending) return
   window.addEventListener('beforeunload', beforeUnload)
   cleanup(() => window.removeEventListener('beforeunload', beforeUnload))
@@ -122,13 +154,17 @@ onBeforeUnmount(() => {
   void interrupt()
 })
 
+function clearOperations() {
+  sharing.value = null
+  historyNode.value = null
+  batch.value = null
+  dialogBusy.value = false
+}
 watch(crumbs, () => {
   picker.value?.close()
   query.value = ''
   editing.value = false
-  sharing.value = null
-  historyNode.value = null
-  batch.value = null
+  clearOperations()
   lostResults.value = ''
   dragActive.value = false
 }, { flush: 'sync' })
@@ -136,6 +172,24 @@ watch([query, nodes], () => {
   selectedIds.value = new Set()
   looking.value = undefined
 }, { flush: 'sync' })
+
+// 上传可在弹窗背后刷新同一目录。复核待操作对象，但不因成功项已移出而清空批次结果。
+watch([loading, nodes], () => {
+  if (!active() || loading.value) return
+  const pending = batch.value
+  if (!sharing.value && !historyNode.value && (!pending || pending.started)) return
+  const latest = new Map(nodes.value.map(row => [row.id, row]))
+  function valid(row: nodesApi.NodeDto, action: FileCommand) {
+    const item = latest.get(row.id)
+    return item && item.name === row.name && item.trashedAt === row.trashedAt && allows(item, action)
+      && (action !== 'history' || !row.capabilities.includes('ROLLBACK') || item.capabilities.includes('ROLLBACK'))
+  }
+  if ((sharing.value && !valid(sharing.value, 'share')) || (historyNode.value && !valid(historyNode.value, 'history'))
+    || (pending && !pending.rows.every(row => valid(row, pending.op)))) {
+    clearOperations()
+    ElMessage.warning(ready.value ? '文件已变更或权限已失效，请重新选择' : '无法核实文件权限，请刷新后重新选择')
+  }
+})
 
 // T3 每次加载（含刷新）都替换列表引用。只以它为请求边界，不跟随排序、过滤或布局变化。
 watch(nodes, async rows => {
@@ -149,29 +203,13 @@ watch(nodes, async rows => {
   }
 }, { flush: 'post' })
 
-function downloadable(row: nodesApi.NodeDto) {
-  return area.value !== 'trash' && !atSharedEntry.value && row.kind === 'FILE' && row.capabilities.includes('READ')
-}
-function commands(row: nodesApi.NodeDto) {
-  const items: CommandItem[] = []
-  if (area.value !== 'trash' && !atSharedEntry.value) {
-    if (downloadable(row)) items.push({ action: 'download', label: '下载' })
-    if (row.kind === 'DIR' && row.capabilities.includes('SHARE')) items.push({ action: 'share', label: '共享' })
-    if (row.capabilities.includes('HISTORY')) items.push({ action: 'history', label: '版本' })
-    if (row.capabilities.includes('RENAME')) items.push({ action: 'rename', label: '重命名' })
-  }
-  for (const op of actions.value) {
-    if (allows(row, op)) items.push({ action: op, label: op === 'trash' ? '移入回收站' : labels[op] })
-  }
-  return items
-}
 function open(row: nodesApi.NodeDto) {
-  if (!active() || !nodes.value.includes(row)) return
+  if (!active() || busy.value || !nodes.value.includes(row) || (area.value === 'trash' && row.kind === 'DIR')) return
   if (row.kind === 'DIR') void openDir(row)
   else looking.value = row
 }
 function command(action: FileCommand, row: nodesApi.NodeDto) {
-  if (!active() || !nodes.value.includes(row) || !commands(row).some(item => item.action === action)) return
+  if (!active() || busy.value || !nodes.value.includes(row) || !allows(row, action)) return
   switch (action) {
     case 'share': sharing.value = row; break
     case 'history': historyNode.value = row; break
@@ -249,7 +287,11 @@ function onDrop(event: DragEvent) {
 }
 
 watch(area, next => { navigation.area.value = next }, { flush: 'sync' })
-watch(navigation.entryId, () => { void switchArea(navigation.takeEntry()) }, { immediate: true })
+watch(navigation.entryId, () => {
+  const next = navigation.takeEntry()
+  if (busy.value) navigation.area.value = area.value
+  else if (active()) void switchArea(next)
+}, { immediate: true })
 </script>
 
 <template>
@@ -257,17 +299,17 @@ watch(navigation.entryId, () => { void switchArea(navigation.takeEntry()) }, { i
     <template #path>
       <nav class="location" aria-label="文件路径">
         <div class="arrows">
-          <button aria-label="后退" :disabled="!canBack || loading" @click="back"><Icon name="ChevronLeft" /></button>
-          <button aria-label="前进" :disabled="!canForward || loading" @click="forward"><Icon name="ChevronRight" /></button>
+          <button aria-label="后退" :disabled="!canBack || loading || busy" @click="back"><Icon name="ChevronLeft" /></button>
+          <button aria-label="前进" :disabled="!canForward || loading || busy" @click="forward"><Icon name="ChevronRight" /></button>
         </div>
-        <button class="up" aria-label="返回上级" :disabled="!current || loading" @click="goCrumb(crumbs.length - 2)">
+        <button class="up" aria-label="返回上级" :disabled="!current || loading || busy" @click="goCrumb(crumbs.length - 2)">
           <Icon name="ChevronLeft" />
         </button>
         <div v-if="current" class="ancestors">
-          <button @click="goCrumb(-1)">{{ areas[area] }}</button>
+          <button :disabled="busy" @click="goCrumb(-1)">{{ areas[area] }}</button>
           <template v-for="(c, i) in crumbs.slice(0, -1)" :key="c.id">
             <Icon name="ChevronRight" />
-            <button :title="c.name" @click="goCrumb(i)">{{ c.name }}</button>
+            <button :title="c.name" :disabled="busy" @click="goCrumb(i)">{{ c.name }}</button>
           </template>
           <Icon name="ChevronRight" />
         </div>
@@ -283,7 +325,7 @@ watch(navigation.entryId, () => { void switchArea(navigation.takeEntry()) }, { i
   <div class="files" @dragover.prevent="onDragOver" @dragleave.self="dragActive = false" @drop.prevent="onDrop">
     <header class="headline">
       <h1 :title="current?.name">{{ current?.name ?? areas[area] }}</h1>
-      <button v-if="!error || ready" class="refresh" aria-label="刷新目录" title="刷新目录" :disabled="loading" @click="reload">
+      <button v-if="!error || ready" class="refresh" aria-label="刷新目录" title="刷新目录" :disabled="loading || busy" @click="reload">
         <Icon name="RotateCcw" />
       </button>
       <div class="tools">
@@ -330,13 +372,13 @@ watch(navigation.entryId, () => { void switchArea(navigation.takeEntry()) }, { i
       :shared-entry="atSharedEntry" :trash="area === 'trash'" :thumbs="thumbs" :selectable="selectable"
       :commands="commands" @open="open" @command="command">
       <template #actions>
-        <el-button v-for="op in commonActions" :key="op" :type="op === 'permanent' ? 'danger' : 'default'"
-          @click="begin(op, selected)">批量{{ labels[op] }}</el-button>
+        <el-button v-for="{ action, label } in commonActions" :key="action" :type="action === 'permanent' ? 'danger' : 'default'"
+          @click="begin(action, selected)">批量{{ label }}</el-button>
         <span v-if="!commonActions.length">所选项没有共同操作</span>
       </template>
     </FileBrowser>
-    <QuickLook v-if="looking" :node="looking" :thumb="thumbs.get(looking.id)" :downloadable="downloadable(looking)" @close="looking = undefined" />
-    <el-dialog v-model="editing" :title="renaming ? '重命名' : '新建目录'" width="min(420px, 92vw)" align-center
+    <QuickLook v-if="looking" :node="looking" :thumb="thumbs.get(looking.id)" :downloadable="allows(looking, 'download')" @close="looking = undefined" />
+    <el-dialog class="file-operation" v-model="editing" :title="renaming ? '重命名' : '新建目录'" width="min(420px, 92vw)" align-center
       :close-on-click-modal="false" :show-close="!saving" :close-on-press-escape="!saving" destroy-on-close>
       <form @submit.prevent="saveName">
         <el-input v-model="name" :placeholder="renaming ? '新的名称' : '新目录名'" aria-label="名称" :disabled="saving" />
@@ -346,11 +388,12 @@ watch(navigation.entryId, () => { void switchArea(navigation.takeEntry()) }, { i
         </div>
       </form>
     </el-dialog>
-    <VersionDialog v-if="historyNode" :key="historyNode.id" :node="historyNode"
-      @close="historyNode = null" @changed="reload" @lost="backToEntry" />
-    <TransferDialog v-if="batch" :rows="batch.rows" :op="batch.op" :source-area="area" :source-path="crumbs"
-      @close="batch = null" @changed="reload" @lost="batchLost" @source-lost="backToEntry" />
-    <ShareDialog v-if="sharing" :node="sharing" @close="sharing = null" @lost="backToEntry" />
+    <VersionDialog v-if="historyNode" :key="historyNode.id" :node="historyNode" :source-ready="ready"
+      @busy-change="dialogBusy = $event" @close="historyNode = null" @changed="reload" @lost="backToEntry" />
+    <TransferDialog v-if="batch" :rows="batch.rows" :op="batch.op" :source-area="area" :source-path="crumbs" :source-ready="ready"
+      @busy-change="batchBusy" @close="batch = null" @changed="reload" @lost="batchLost" @source-lost="backToEntry" />
+    <ShareDialog v-if="sharing" :node="sharing" :source-ready="ready"
+      @busy-change="dialogBusy = $event" @close="sharing = null" @lost="backToEntry" />
 
     <UploadQueue v-if="tasks.length" :tasks="tasks" @retry="retryTask" @cancel="cancelTask" @clear="clearFinished" />
   </div>
@@ -458,5 +501,39 @@ h1 { margin: 0; font-size: 30px; letter-spacing: -.035em; line-height: 38px; ove
 @media (max-width: 380px) {
   h1 { font-size: 23px; }
   .headline button { padding-inline: 9px; }
+}
+</style>
+
+<!-- 共享、版本、批处理和名称编辑统一使用此样式，包括传送到 body 的弹层。 -->
+<style>
+.el-dialog.file-operation {
+  --el-dialog-padding-primary: 24px;
+  --el-dialog-bg-color: var(--card);
+  --el-dialog-border-radius: 22px;
+  --el-dialog-box-shadow: 0 14px 50px #091b3925, 0 2px 8px #0b21370c;
+  max-height: 90dvh; display: flex; flex-direction: column; border: 1px solid var(--line);
+}
+@supports (backdrop-filter: blur(1px)) {
+  .el-dialog.file-operation { --el-dialog-bg-color: var(--panel); backdrop-filter: blur(38px) saturate(170%); }
+}
+.file-operation .el-dialog__title { font-size: 20px; font-weight: 650; color: var(--ink); }
+.file-operation .el-alert__title { color: var(--ink); line-height: 1.6; }
+.file-operation .el-alert { border-radius: 12px; }
+.file-operation .el-tag { color: var(--deep); }
+.file-operation .el-tag--danger, .file-operation .el-button--danger.is-text { color: #bd302b; }
+html[data-theme=dark] .file-operation .el-tag--danger, html[data-theme=dark] .file-operation .el-button--danger.is-text { color: #ff948f; }
+.file-operation .el-dialog__headerbtn { width: 48px; height: 48px; top: 12px; right: 10px; }
+.file-operation .el-dialog__body { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 2px; }
+.file-operation .el-dialog__footer, .file-operation .edit-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.file-operation .el-button:not(.el-button-group *) { min-height: 36px; margin: 0; font-weight: 550; border-radius: 11px; }
+.file-operation .el-button--primary:not(.is-text, .is-disabled) { background: #0671e4; border-color: transparent; }
+.file-operation .el-button--danger:not(.is-text, .is-disabled) { background: #c43932; border-color: transparent; }
+.file-operation .el-button.is-text.el-button--primary { color: var(--active-text); }
+.file-operation .el-select__wrapper, .file-operation .el-input__wrapper { min-height: 36px; }
+@media (max-width: 740px) {
+  .el-dialog.file-operation { --el-dialog-padding-primary: 18px; }
+  .file-operation .el-dialog__headerbtn { top: 6px; right: 4px; }
+  .file-operation .el-button, .file-operation .el-select__wrapper, .file-operation .el-input__wrapper { min-height: 44px; }
+  .file-operation .el-button:not(.el-button-group *) { min-height: 44px; padding-inline: 12px; }
 }
 </style>

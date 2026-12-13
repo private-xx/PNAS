@@ -1,4 +1,5 @@
 import { computed, onScopeDispose, ref } from 'vue'
+import { useSessionStore } from '@/stores/session'
 import { errorMessage } from '@/api/http'
 import {
   getHome, listNodes, listSharedRoots, listVersions, purge, restoreNode, rollback, transfer, trashNode,
@@ -36,6 +37,15 @@ function isConflict(reason: unknown) {
   return (reason as { response?: { status?: number } })?.response?.status === 409
 }
 
+// 代次切换早于组件卸载。HTTP 拦截器只能丢弃旧回执，不能阻止后续请求。
+export function useDialogActive() {
+  const session = useSessionStore()
+  const generation = session.generation
+  let disposed = false
+  onScopeDispose(() => { disposed = true })
+  return () => !disposed && session.generation === generation
+}
+
 // 每次打开弹窗独立创建，即使重新打开同名或同一文件，也不复用旧请求。
 export function useVersionHistory(id: string, lost: () => void, changed: () => void) {
   const versions = ref<VersionDto[]>([])
@@ -43,38 +53,37 @@ export function useVersionHistory(id: string, lost: () => void, changed: () => v
   const busy = ref(false)
   const notice = ref('')
   const error = ref('')
-  let disposed = false
-  onScopeDispose(() => { disposed = true })
+  const active = useDialogActive()
 
   async function load() {
-    if (disposed || busy.value) return
+    if (!active() || busy.value) return
     busy.value = true
     versions.value = []
     error.value = ''
     try {
       const data = await listVersions(id)
-      if (!disposed) versions.value = data.sort((a, b) => b.versionNo - a.versionNo)
+      if (active()) versions.value = data.sort((a, b) => b.versionNo - a.versionNo)
     } catch (reason) {
-      if (disposed) return
+      if (!active()) return
       if (isAccessLost(reason)) lost()
       else error.value = errorMessage(reason, '读取版本历史失败')
     } finally {
-      busy.value = false
+      if (active()) busy.value = false
     }
   }
 
   async function restore(no: number) {
     const expected = current.value
-    if (disposed || busy.value || !expected || no === expected) return
+    if (!active() || busy.value || !expected || no === expected) return
     busy.value = true
     error.value = notice.value = ''
     try {
       const result = await rollback(id, no, expected)
-      if (disposed) return
+      if (!active()) return
       notice.value = `已从 v${no} 回滚，生成 v${result.versionNo}`
       changed()
     } catch (reason) {
-      if (disposed) return
+      if (!active()) return
       if (isAccessLost(reason)) return lost()
       if (!isConflict(reason)) {
         error.value = errorMessage(reason, '回滚失败')
@@ -82,7 +91,7 @@ export function useVersionHistory(id: string, lost: () => void, changed: () => v
       }
       notice.value = '当前版本已变化，请查看最新历史并重新确认。'
     } finally {
-      busy.value = false
+      if (active()) busy.value = false
     }
     await load()
   }
@@ -90,7 +99,7 @@ export function useVersionHistory(id: string, lost: () => void, changed: () => v
   return { versions, current, busy, notice, error, load, restore }
 }
 
-export const labels = { move: '移动', copy: '复制', trash: '删除', restore: '恢复', permanent: '永久删除' }
+export const labels = { move: '移动', copy: '复制', trash: '移入回收站', restore: '恢复', permanent: '永久删除' }
 export type BatchAction = keyof typeof labels
 export const statuses = { success: '成功', skipped: '跳过', failed: '失败' }
 
@@ -105,11 +114,8 @@ export function useFileBatch(
   const progress = ref(0)
   let destination = ''
   let controller: AbortController | undefined
-  let disposed = false
-  onScopeDispose(() => {
-    disposed = true
-    controller?.abort()
-  })
+  const active = useDialogActive()
+  onScopeDispose(() => controller?.abort())
 
   function cancel() {
     cancelled.value = true
@@ -124,6 +130,7 @@ export function useFileBatch(
     progress.value = 0
     let accessLost = false
     const completed = await runBatch(ids, async id => {
+      if (!active()) return batch.abort()
       const row = items.get(id)!
       progress.value++
       try {
@@ -135,8 +142,9 @@ export function useFileBatch(
             if (!row.trashedAt) throw new Error('缺少删除时间，请刷新回收站')
             await purge(id, row.trashedAt)
         }
-        conflicts.value.delete(id)
+        if (active()) conflicts.value.delete(id)
       } catch (reason) {
+        if (!active()) return batch.abort()
         if (isAccessLost(reason)) {
           accessLost = true
           batch.abort()
@@ -148,7 +156,7 @@ export function useFileBatch(
         throw reason
       }
     }, batch.signal)
-    if (disposed) return
+    if (!active()) return
     busy.value = false
     // 只有改名重试会产生局部结果，原批次顺序和其他项的状态不变。
     if (name) {
@@ -162,14 +170,14 @@ export function useFileBatch(
   }
 
   function start(destParentId: string | null) {
-    if (disposed || busy.value || results.value.length) return
+    if (!active() || busy.value || results.value.length) return
     if ((op === 'move' || op === 'copy') && !destParentId) return
     destination = destParentId ?? ''
     return execute([...items.keys()])
   }
 
   function canRetry(id: string, name: string) {
-    return !disposed && !busy.value && conflicts.value.has(id) && !!name && !!name.trim()
+    return active() && !busy.value && conflicts.value.has(id) && !!name && !!name.trim()
       && name !== conflicts.value.get(id) && name !== '.' && name !== '..' && !/[/\\\p{Cc}]/u.test(name)
   }
 
@@ -202,14 +210,16 @@ export function useTransferTarget(props: TransferProps, sourceLost: () => void) 
   const error = ref('')
   let homeId: string | null = null
   let request = 0
-  onScopeDispose(() => { request++ })
+  const active = useDialogActive()
 
   function readable(row: NodeDto) {
     return row.kind === 'DIR' && row.capabilities.includes('READ') && !sources.has(row.id)
   }
 
   async function browse(next: TargetArea, path: NodeDto[] = [], refresh = false) {
+    if (!active()) return
     const sequence = ++request
+    const stale = () => !active() || sequence !== request
     area.value = next
     crumbs.value = path
     directories.value = []
@@ -224,7 +234,7 @@ export function useTransferTarget(props: TransferProps, sourceLost: () => void) 
       return next === props.sourceArea && listedPath.every((row, i) => row.id === sourceIds[i])
     }
     function accept(items: NodeDto[]) {
-      if (sequence !== request) return false
+      if (stale()) return false
       const childId = sourceIds[listedPath.length]
       if (onSourcePath() && childId && !items.some(row => row.id === childId && readable(row))) {
         crumbs.value = []
@@ -238,7 +248,7 @@ export function useTransferTarget(props: TransferProps, sourceLost: () => void) 
       const shared = next === 'shared'
       if (!shared && !homeId) {
         const home = await getHome()
-        if (sequence !== request) return
+        if (stale()) return
         homeId = home.id
       }
       function list(dirs: NodeDto[]) {
@@ -266,14 +276,14 @@ export function useTransferTarget(props: TransferProps, sourceLost: () => void) 
       if (!current.value) destination.value = shared ? null : homeId
       else if (current.value.capabilities.includes('CREATE')) destination.value = current.value.id
     } catch (reason) {
-      if (sequence !== request) return
+      if (stale()) return
       if (isAccessLost(reason)) {
         crumbs.value = []
         if (onSourcePath()) sourceLost()
         else error.value = '目标已不可用，请重新选择目录'
       } else error.value = errorMessage(reason, '读取目标目录失败')
     } finally {
-      if (sequence === request) loading.value = false
+      if (!stale()) loading.value = false
     }
   }
 
