@@ -1,13 +1,16 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { ElMessage } from 'element-plus'
 import * as nodesApi from '@/api/nodes'
 import { errorMessage } from '@/api/http'
 import { useSessionStore } from '@/stores/session'
 import Icon from '@/ui/Icon.vue'
 import PageTools from '@/ui/PageTools.vue'
 import { useNavigation } from '@/ui/navigation'
-import { sizeText } from '@/utils/format'
+import { listTimeline, type TimelineItem } from '@/api/media'
+import FileBrowser from '@/components/files/FileBrowser.vue'
+import QuickLook from '@/components/files/QuickLook.vue'
+import { matchThumbs, mediaCandidate, type CommandItem, type FileCommand } from '@/components/files/presentation'
 import { useUploader } from '@/components/ChunkUploader'
 import TransferDialog from '@/components/TransferDialog.vue'
 import VersionDialog from '@/components/VersionDialog.vue'
@@ -28,11 +31,19 @@ onBeforeUnmount(() => { disposed = true })
 const active = () => !disposed && session.generation === generation
 const atSharedEntry = computed(() => area.value === 'shared' && !current.value)
 const sharing = ref<nodesApi.NodeDto | null>(null)
-const newDirName = ref('')
+const editing = ref(false)
+const renaming = ref<nodesApi.NodeDto>()
+const name = ref('')
+const saving = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
 const dragActive = ref(false)
 const historyNode = ref<nodesApi.NodeDto | null>(null)
-const selected = ref<nodesApi.NodeDto[]>([])
+const atHome = computed(() => area.value === 'home' && !current.value)
+const query = ref('')
+const selectedIds = ref(new Set<string>())
+const selected = computed(() => nodes.value.filter(row => selectedIds.value.has(row.id)))
+const looking = ref<nodesApi.NodeDto>()
+const thumbs = shallowRef(new Map<string, TimelineItem>())
 const batch = ref<{ op: BatchAction; rows: nodesApi.NodeDto[] } | null>(null)
 const lostResults = ref('')
 const actions = computed<BatchAction[]>(() => area.value === 'trash'
@@ -70,52 +81,94 @@ const { tasks, enqueue, retryTask, cancelTask, clearFinished } = useUploader(
 )
 
 watch(crumbs, () => {
-  newDirName.value = ''
+  query.value = ''
+  editing.value = false
   sharing.value = null
   historyNode.value = null
   batch.value = null
   lostResults.value = ''
   dragActive.value = false
 }, { flush: 'sync' })
-watch(nodes, () => { selected.value = [] })
+watch([query, nodes], () => {
+  selectedIds.value = new Set()
+  looking.value = undefined
+}, { flush: 'sync' })
 
-function actionError(reason: unknown, fallback: string) {
-  if (isAccessLost(reason)) void backToEntry()
-  else ElMessage.error(errorMessage(reason, fallback))
+// T3 每次加载（含刷新）都替换列表引用。只以它为请求边界，不跟随排序、过滤或布局变化。
+watch(nodes, async rows => {
+  thumbs.value = new Map()
+  if (!atHome.value || !ready.value || !rows.some(mediaCandidate)) return
+  try {
+    const media = await listTimeline({ limit: 60 })
+    if (active() && rows === nodes.value) thumbs.value = matchThumbs(rows, media)
+  } catch {
+    // 封面不可用不影响已授权的目录内容。
+  }
+}, { flush: 'post' })
+
+function downloadable(row: nodesApi.NodeDto) {
+  return area.value !== 'trash' && !atSharedEntry.value && row.kind === 'FILE' && row.capabilities.includes('READ')
+}
+function commands(row: nodesApi.NodeDto) {
+  const items: CommandItem[] = []
+  if (area.value !== 'trash' && !atSharedEntry.value) {
+    if (downloadable(row)) items.push({ action: 'download', label: '下载' })
+    if (row.kind === 'DIR' && row.capabilities.includes('SHARE')) items.push({ action: 'share', label: '共享' })
+    if (row.capabilities.includes('HISTORY')) items.push({ action: 'history', label: '版本' })
+    if (row.capabilities.includes('RENAME')) items.push({ action: 'rename', label: '重命名' })
+  }
+  for (const op of actions.value) {
+    if (allows(row, op)) items.push({ action: op, label: op === 'trash' ? '移入回收站' : labels[op] })
+  }
+  return items
+}
+function open(row: nodesApi.NodeDto) {
+  if (!active() || !nodes.value.includes(row)) return
+  if (row.kind === 'DIR') void openDir(row)
+  else looking.value = row
+}
+function command(action: FileCommand, row: nodesApi.NodeDto) {
+  if (!active() || !nodes.value.includes(row) || !commands(row).some(item => item.action === action)) return
+  switch (action) {
+    case 'share': sharing.value = row; break
+    case 'history': historyNode.value = row; break
+    case 'rename': edit(row); break
+    case 'download': {
+      const link = document.createElement('a')
+      link.href = nodesApi.contentUrl(row.id)
+      link.download = row.name
+      link.click()
+      break
+    }
+    default: begin(action, [row])
+  }
 }
 
-async function createDir() {
-  const parentId = currentParentId.value
-  if (!parentId || !canCreate.value) return
-  if (!newDirName.value.trim()) {
-    ElMessage.warning('请输入目录名')
-    return
-  }
+function edit(row?: nodesApi.NodeDto) {
+  renaming.value = row
+  name.value = row?.name ?? ''
+  editing.value = true
+}
+async function saveName() {
+  const parent = currentParentId.value
+  const row = renaming.value
+  const value = name.value.trim()
+  if (!active() || saving.value || !ready.value || !parent || !value) return
+  if (row ? !nodes.value.some(item => item.id === row.id && item.capabilities.includes('RENAME')) : !canCreate.value) return
   const path = crumbs.value
+  saving.value = true
   try {
-    await nodesApi.createDir(parentId, newDirName.value.trim())
+    if (row) await nodesApi.renameNode(row.id, value)
+    else await nodesApi.createDir(parent, value)
     if (!active() || path !== crumbs.value) return
-    newDirName.value = ''
+    editing.value = false
     await reload()
   } catch (reason) {
-    if (active() && path === crumbs.value) actionError(reason, '新建目录失败')
-  }
-}
-
-async function rename(node: nodesApi.NodeDto) {
-  const path = crumbs.value
-  try {
-    const { value } = await ElMessageBox.prompt('新的名称', '重命名', {
-      inputValue: node.name,
-      inputValidator: (v) => (v && v.trim() ? true : '名称不能为空'),
-    })
     if (!active() || path !== crumbs.value) return
-    await nodesApi.renameNode(node.id, value.trim())
-    if (active() && path === crumbs.value) await reload()
-  } catch (error) {
-    if (error !== 'cancel' && error !== 'close') {
-      if (active() && path === crumbs.value) actionError(error, '重命名失败')
-    }
+    if (isAccessLost(reason)) void backToEntry()
+    else ElMessage.error(errorMessage(reason, row ? '重命名失败' : '新建目录失败'))
+  } finally {
+    saving.value = false
   }
 }
 
@@ -125,7 +178,7 @@ function pickFiles() {
 
 function onFilesPicked(event: Event) {
   const input = event.target as HTMLInputElement
-  if (input.files?.length) {
+  if (active() && uploadParentId.value && input.files?.length) {
     void enqueue(input.files)
     input.value = ''
   }
@@ -134,7 +187,7 @@ function onFilesPicked(event: Event) {
 async function onDrop(event: DragEvent) {
   dragActive.value = false
   const files = event.dataTransfer?.files
-  if (files?.length) {
+  if (active() && uploadParentId.value && files?.length) {
     await enqueue(files)
   }
 }
@@ -162,102 +215,59 @@ watch(navigation.entryId, () => { void switchArea(navigation.takeEntry()) }, { i
           </template>
           <Icon name="ChevronRight" />
         </div>
+        <div v-else-if="atHome" class="ancestors">个人空间<Icon name="ChevronRight" /></div>
         <span aria-current="page" :title="current?.name">{{ current?.name ?? areas[area] }}</span>
       </nav>
     </template>
+    <template #search>
+      <input v-model="query" type="search" aria-label="搜索文件" autocomplete="off"
+        :placeholder="atSharedEntry ? '搜索共享目录' : area === 'trash' ? '搜索回收站' : '搜索当前目录'" />
+    </template>
   </PageTools>
-  <div class="files">
-    <div class="toolbar">
-      <el-button text :disabled="loading" @click="reload">{{ error && !ready ? '重试' : '刷新' }}</el-button>
+  <div class="files" @dragover.prevent="dragActive = !!uploadParentId" @dragleave.self="dragActive = false" @drop.prevent="onDrop">
+    <header class="headline">
+      <h1 :title="current?.name">{{ current?.name ?? areas[area] }}</h1>
+      <button v-if="!error || ready" class="refresh" aria-label="刷新目录" title="刷新目录" :disabled="loading" @click="reload">
+        <Icon name="RotateCcw" />
+      </button>
+      <div class="tools">
+        <button v-if="canCreate" aria-label="新建目录" @click="edit()"><Icon name="FolderPlus" />新建</button>
+        <button v-if="uploadParentId" class="primary" aria-label="上传文件" @click="pickFiles"><Icon name="ArrowUpFromLine" />上传</button>
+      </div>
+    </header>
+    <input v-if="uploadParentId" ref="fileInput" type="file" multiple hidden @change="onFilesPicked" />
+    <div v-if="dragActive && uploadParentId" class="dropzone" @dragleave="dragActive = false">松开以上传到当前目录</div>
+    <div v-if="error" class="notice" role="alert">
+      {{ error }}<el-button v-if="!ready && !loading" @click="reload">重试</el-button>
     </div>
-    <el-alert v-if="error" :title="error" type="warning" :closable="false" />
-    <p v-if="area === 'shared' && current" class="owner">
+    <p v-if="area === 'shared' && current && ready" class="owner">
       <template v-if="canCreate || uploadParentId">
         新增内容归{{ current.ownerDisplayName }}所有，覆盖已有文件不改变所有权。
       </template>
-      <template v-else-if="!loading && !error">只读目录 · 所有者：{{ current.ownerDisplayName }}</template>
+      <template v-else>只读目录 · 所有者：{{ current.ownerDisplayName }}</template>
     </p>
-    <div v-if="canCreate || uploadParentId" class="actions">
-      <template v-if="canCreate">
-        <el-input v-model="newDirName" placeholder="新目录名" class="new-dir" @keyup.enter="createDir" />
-        <el-button @click="createDir">新建目录</el-button>
-      </template>
-      <el-button v-if="uploadParentId" type="primary" @click="pickFiles">上传文件</el-button>
-    </div>
-    <div
-      v-if="uploadParentId"
-      class="dropzone"
-      :class="{ active: dragActive }"
-      @dragover.prevent="dragActive = true"
-      @dragleave.prevent="dragActive = false"
-      @drop.prevent="onDrop"
-    >
-      拖拽文件到此处上传（支持断点续传，分块 4 MiB）
-      <input ref="fileInput" type="file" multiple hidden @change="onFilesPicked" />
-    </div>
-
     <el-alert v-if="lostResults" :title="lostResults" type="info" @close="lostResults = ''" />
-    <div v-if="selected.length" class="actions">
-      已选 {{ selected.length }} 项
-      <el-button v-for="op in commonActions" :key="op" :type="op === 'permanent' ? 'danger' : 'default'"
-        @click="begin(op, selected)">批量{{ labels[op] }}</el-button>
-      <span v-if="!commonActions.length">所选项没有共同操作</span>
-    </div>
-    <el-table v-if="!error || ready" v-loading="loading" :data="nodes" size="small" @selection-change="selected = $event" :empty-text="atSharedEntry ? '暂无共享目录' : '这里什么都没有'">
-      <el-table-column v-if="nodes.some(selectable)" type="selection" width="36" :selectable="selectable" />
-      <el-table-column label="名称" min-width="120">
-        <template #default="{ row }">
-          <div class="filename">
-            <span aria-hidden="true">{{ row.kind === 'DIR' ? '📁' : '📄' }}</span>
-            <button v-if="row.kind === 'DIR' && area !== 'trash' && row.capabilities.includes('READ')" class="path" @click="openDir(row)">
-              {{ row.name }}
-            </button>
-            <span v-else>{{ row.name }}</span>
-          </div>
-          <div v-if="atSharedEntry" class="meta">
-            来自{{ row.ownerDisplayName }}
-          </div>
-          <div v-else class="meta">
-            <span v-if="row.kind === 'FILE'">{{ sizeText(row.sizeBytes) }} · </span>
-            <span v-if="row.updatedAt">{{ new Date(row.updatedAt).toLocaleString() }}</span>
-          </div>
-        </template>
-      </el-table-column>
-      <el-table-column :label="atSharedEntry ? '目录权限' : '操作'" width="140" align="right">
-        <template #default="{ row }">
-          <div v-if="atSharedEntry" class="row-actions">
-            <el-tag v-if="row.capabilities.includes('CREATE')" size="small">可新建</el-tag>
-            <el-tag v-if="row.capabilities.includes('UPLOAD')" size="small">可上传</el-tag>
-            <el-tag v-if="!row.capabilities.includes('CREATE') && !row.capabilities.includes('UPLOAD')" size="small" type="info">只读</el-tag>
-            <el-button v-if="allows(row, 'copy')" text @click="begin('copy', [row])">复制</el-button>
-          </div>
-          <div v-else-if="area === 'trash'" class="row-actions">
-            <el-button v-if="allows(row, 'restore')" type="primary" text @click="begin('restore', [row])">恢复</el-button>
-            <el-button v-if="allows(row, 'permanent')" type="danger" text @click="begin('permanent', [row])">永久删除</el-button>
-          </div>
-          <div v-else class="row-actions">
-            <el-button v-if="row.kind === 'FILE' && row.capabilities.includes('READ')" text tag="a" :href="nodesApi.contentUrl(row.id)">
-              下载
-            </el-button>
-            <el-button v-if="row.kind === 'DIR' && row.capabilities.includes('SHARE')" text type="primary" @click="sharing = row">共享</el-button>
-            <el-dropdown
-              v-if="['HISTORY', 'RENAME', 'MOVE', 'COPY', 'TRASH'].some(action => row.capabilities.includes(action))"
-              trigger="click" placement="bottom-end"
-            >
-              <el-button text>更多</el-button>
-              <template #dropdown>
-                <el-dropdown-menu>
-                  <el-dropdown-item v-if="row.capabilities.includes('HISTORY')" @click="historyNode = row">版本</el-dropdown-item>
-                  <el-dropdown-item v-if="row.capabilities.includes('RENAME')" @click="rename(row)">重命名</el-dropdown-item>
-                  <el-dropdown-item v-for="op in actions.filter(action => allows(row, action))" :key="op"
-                    @click="begin(op, [row])">{{ labels[op] }}</el-dropdown-item>
-                </el-dropdown-menu>
-              </template>
-            </el-dropdown>
-          </div>
-        </template>
-      </el-table-column>
-    </el-table>
+    <p v-if="loading" class="loading" role="status">正在加载…</p>
+    <FileBrowser v-model:selected="selectedIds" :rows="nodes" :query="query" :home="atHome" :ready="ready"
+      :shared-entry="atSharedEntry" :trash="area === 'trash'" :thumbs="thumbs" :selectable="selectable"
+      :commands="commands" @open="open" @command="command">
+      <template #actions>
+        <el-button v-for="op in commonActions" :key="op" :type="op === 'permanent' ? 'danger' : 'default'"
+          @click="begin(op, selected)">批量{{ labels[op] }}</el-button>
+        <span v-if="!commonActions.length">所选项没有共同操作</span>
+      </template>
+    </FileBrowser>
+    <QuickLook v-if="looking" :node="looking" :thumb="thumbs.get(looking.id)" :downloadable="downloadable(looking)" @close="looking = undefined" />
+    <el-dialog v-model="editing" :title="renaming ? '重命名' : '新建目录'" width="min(420px, 92vw)" align-center
+      :close-on-click-modal="false" :show-close="!saving" :close-on-press-escape="!saving" destroy-on-close>
+      <form @submit.prevent="saveName">
+        <el-input v-model="name" :placeholder="renaming ? '新的名称' : '新目录名'" aria-label="名称" :disabled="saving" />
+        <div class="edit-actions">
+          <el-button :disabled="saving" @click="editing = false">取消</el-button>
+          <el-button type="primary" native-type="submit" :loading="saving" :disabled="!name.trim() || !ready">{{ renaming ? '保存' : '创建' }}</el-button>
+        </div>
+      </form>
+    </el-dialog>
     <VersionDialog v-if="historyNode" :key="historyNode.id" :node="historyNode"
       @close="historyNode = null" @changed="reload" @lost="backToEntry" />
     <TransferDialog v-if="batch" :rows="batch.rows" :op="batch.op" :source-area="area" :source-path="crumbs"
@@ -333,63 +343,26 @@ watch(navigation.entryId, () => { void switchArea(navigation.takeEntry()) }, { i
   .location .up { display: grid; flex: none; width: 44px; height: 44px; }
   .ancestors + span { flex: 0 1 auto; max-width: none; }
 }
-.files {
-  padding: 1rem;
-  max-width: 100%;
-  overflow-x: auto;
+.files { min-height: 66vh; }
+.headline, .tools, .headline button { display: flex; align-items: center; gap: 10px; }
+h1 { margin: 0; font-size: 30px; letter-spacing: -.035em; line-height: 38px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.tools { margin-left: auto; flex: none; }
+.headline button {
+  justify-content: center; gap: 7px; padding: 0 15px; height: 36px; border-radius: 11px; border: none; color: inherit;
+  background: var(--soft); font: inherit; font-weight: 550; cursor: pointer; transition: filter var(--duration);
 }
-.toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  flex-wrap: wrap;
-  margin-bottom: 0.75rem;
-}
-.actions {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  flex-wrap: wrap;
-  margin-bottom: 0.75rem;
-}
-.actions .el-button { margin-left: 0; }
-.el-alert { margin-bottom: 0.75rem; }
-.path {
-  cursor: pointer;
-  border: none;
-  padding: 0.35rem 0;
-  text-align: left;
-  background: transparent;
-  color: var(--el-color-primary);
-  font: inherit;
-  overflow-wrap: anywhere;
-}
-.filename, .row-actions {
-  display: flex;
-  align-items: center;
-}
-.filename { gap: 0.35rem; font-size: 0.9rem; }
-.filename > *, .meta, .owner { overflow-wrap: anywhere; min-width: 0; }
-.row-actions { justify-content: flex-end; flex-wrap: wrap; gap: 0.25rem; }
-.row-actions .el-button { margin-left: 0; }
-.owner, .meta { color: var(--el-text-color-regular); }
-.owner { font-size: 0.9rem; }
-.meta { margin-left: 1.5rem; }
-.new-dir {
-  width: 140px;
-}
+.headline button:hover { filter: brightness(.94); }
+.headline .primary { background: #0671e4; color: white; box-shadow: 0 2px 4px #097cfa24; }
+.headline .refresh { width: 36px; padding: 0; flex: none; background: transparent; color: var(--sub); }
+.headline .refresh:hover { background: var(--soft); }
+.headline svg { width: 17px; height: 17px; }
+.owner, .notice { margin: 18px 0 0; overflow-wrap: anywhere; color: var(--sub); }
+.notice { padding: 12px; border-radius: 12px; background: var(--soft); display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.loading { text-align: center; color: var(--sub); padding: 12vh 0; }
+.edit-actions { margin-top: 22px; text-align: right; }
 .dropzone {
-  border: 1px dashed #c0c4cc;
-  border-radius: 6px;
-  padding: 1rem;
-  text-align: center;
-  color: #909399;
-  margin-bottom: 0.75rem;
-}
-.dropzone.active {
-  border-color: #409eff;
-  color: #409eff;
+  position: fixed; inset: 12px; z-index: 25; display: grid; place-items: center; border: 2px dashed var(--accent);
+  border-radius: 20px; background: var(--panel); color: var(--active-text); font-size: 20px;
 }
 .uploads {
   margin-top: 1rem;
@@ -410,17 +383,21 @@ watch(navigation.entryId, () => { void switchArea(navigation.takeEntry()) }, { i
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.status {
-  overflow-wrap: anywhere;
-  color: #909399;
-  font-size: 0.85rem;
-}
-@media (max-width: 600px) {
-  .files { padding: 0.75rem; }
-  .toolbar .el-button, .actions .el-button { padding: 0 0.6rem; }
-  .new-dir { flex: 1; min-width: 110px; }
-  .dropzone { padding: 0.6rem; font-size: 0.8rem; }
+.status { overflow-wrap: anywhere; color: var(--sub); font-size: 13px; }
+@media (max-width: 740px) {
+  .headline { gap: 0; }
+  h1 { font-size: 26px; line-height: 34px; }
+  .tools { gap: 7px; }
+  .headline button { position: relative; height: 34px; font-size: 13px; padding: 0 12px; }
+  .headline button::after { content: ''; position: absolute; inset: -5px 0; }
+  .headline .refresh { width: 44px; }
+  .headline svg { width: 16px; height: 16px; }
+  .el-button { min-height: 44px; margin-left: 0; }
   .upload-item { grid-template-columns: minmax(0, 1fr) auto auto; gap: 0.25rem; }
   .upload-item .name, .upload-item .el-progress { grid-column: 1 / -1; }
+}
+@media (max-width: 380px) {
+  h1 { font-size: 23px; }
+  .headline button { padding-inline: 9px; }
 }
 </style>

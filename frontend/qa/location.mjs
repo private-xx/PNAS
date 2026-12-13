@@ -31,7 +31,7 @@ await run(async ({ page, width, open, calls, setMock, fit }) => {
   })
   const button = name => page.getByRole('button', { name, exact: true })
   const nav = page.getByRole('navigation', { name: '主导航' })
-  const main = name => page.locator('main').getByText(name, { exact: true }).first()
+  const main = name => page.locator('main .entry').getByText(name, { exact: true }).first()
   const current = name => page.locator('#page-path [aria-current=page]').filter({ hasText: name })
   const back = button('后退'), forward = button('前进'), up = button('返回上级')
   async function enter(name) {
@@ -52,7 +52,7 @@ await run(async ({ page, width, open, calls, setMock, fit }) => {
   await main(child.name).click()
   await main('下级目录').waitFor()
   await current(child.name).waitFor()
-  await page.locator('main .el-loading-mask').waitFor({ state: 'hidden' })
+  await page.locator('main .loading').waitFor({ state: 'hidden' })
   await fit()
   if (process.env.QA_SHOTS) await page.screenshot({
     path: join(process.env.QA_SHOTS, `location-${width}.png`), animations: 'disabled',
@@ -89,7 +89,7 @@ await run(async ({ page, width, open, calls, setMock, fit }) => {
     await page.getByText(/权限已变更/).waitFor()
     assert.equal(reads.length, count)
     assert(await back.isDisabled())
-    assert.equal(await main(child.name).count(), 0)
+    assert.equal(await page.locator('main').getByText(child.name, { exact: true }).count(), 0)
   }
   await page.reload()
   await main('个人目录').waitFor()
