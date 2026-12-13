@@ -985,3 +985,28 @@ for (const change of ['同名重登', '同名不同内容', '不同目录']) {
       : ['/uploads', '/uploads/id2/chunks/0', '/uploads/id2/complete'])
   })
 }
+
+test('跨实例重选复用完成探测时，保留实际确认的分块进度', async () => {
+  const reached = Promise.withResolvers(), reply = Promise.withResolvers()
+  http.defaults.adapter = async ({ url }) => {
+    if (url === '/uploads') return { data: { uploadId: 'probe' } }
+    if (url.endsWith('/chunks/0')) throw failure(400, 'upload_session_invalid')
+    reached.resolve()
+    return reply.promise
+  }
+  const old = useUploader(() => 'dir', () => {})
+  const first = old.enqueue([sample()])
+  await reached.promise
+  const stopped = old.interrupt()
+  const current = useUploader(() => 'dir', () => {})
+  const selected = current.enqueue([sample()])
+  const [task] = current.tasks.value
+  const identified = Promise.withResolvers()
+  watch(() => task.fingerprint, identified.resolve, { once: true })
+  await identified.promise
+  const before = task.progress
+  reply.resolve({ data: {} })
+  await Promise.all([first, stopped, selected])
+  assert.equal(before, 0)
+  assert.equal(task.progress, 100)
+})

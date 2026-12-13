@@ -31,6 +31,7 @@ const CHUNK_RETRIES = 3
 interface Submission {
   generation: number
   uploadId: string
+  progress: number
   receipt: ReturnType<typeof uploadsApi.completeUpload>
 }
 const submitting = new Map<string, Submission>()
@@ -189,7 +190,7 @@ export function useUploader(
     if (shared?.generation === generation && allowSessionReset) {
       // 按完整指纹复用真实回执，不重发 complete；只有原提交者负责清除续传记录。
       task.uploadId = shared.uploadId
-      task.progress = 100
+      task.progress = shared.progress
       await shared.receipt
       if (canSend()) finishTask(task, fp)
       return
@@ -233,7 +234,7 @@ export function useUploader(
     }
 
     if (!canSend()) return
-    const submission = { generation, uploadId, receipt: uploadsApi.completeUpload(uploadId) }
+    const submission = { generation, uploadId, progress: task.progress, receipt: uploadsApi.completeUpload(uploadId) }
     submitting.set(fp, submission)
     try {
       await submission.receipt
