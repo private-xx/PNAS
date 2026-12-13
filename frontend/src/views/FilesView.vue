@@ -45,7 +45,10 @@ const selectedIds = ref(new Set<string>())
 const selected = computed(() => nodes.value.filter(row => selectedIds.value.has(row.id)))
 const looking = ref<nodesApi.NodeDto>()
 const thumbs = shallowRef(new Map<string, TimelineItem>())
-const batch = ref<{ op: BatchAction; rows: nodesApi.NodeDto[]; started: boolean } | null>(null)
+const batch = ref<{
+  op: BatchAction; rows: nodesApi.NodeDto[]; started: boolean
+  invalidSources: Set<string>; sourceRevoked: boolean
+} | null>(null)
 const lostResults = ref('')
 const dialogBusy = ref(false)
 const busy = computed(() => dialogBusy.value || saving.value)
@@ -85,7 +88,7 @@ function selectable(row: nodesApi.NodeDto) {
 }
 function begin(op: BatchAction, rows: nodesApi.NodeDto[]) {
   if (!active() || busy.value || batch.value || !ready.value || !rows.length || !rows.every(row => allows(row, op))) return
-  batch.value = { op, rows: [...rows], started: false }
+  batch.value = { op, rows: [...rows], started: false, invalidSources: new Set(), sourceRevoked: false }
 }
 function batchBusy(value: boolean) {
   if (!batch.value) return
@@ -94,8 +97,10 @@ function batchBusy(value: boolean) {
 }
 
 function batchLost(results: BatchResult[]) {
-  if (!active()) return
-  void backToEntry()
+  if (!active() || !batch.value) return
+  const alreadyReturned = batch.value.sourceRevoked
+  clearOperations()
+  if (!alreadyReturned) void backToEntry()
   // 失权后仅按原顺序保留结果，不再显示名称、错误详情或重试入口。
   lostResults.value = results.map((row, i) => `第 ${i + 1} 项：${statuses[row.status]}`).join('；')
 }
@@ -164,7 +169,9 @@ watch(crumbs, () => {
   picker.value?.close()
   query.value = ''
   editing.value = false
-  clearOperations()
+  // 后台刷新强制回退可能早于或晚于当前项回执，先保留控制器，交由弹窗脱敏结算。
+  if (batch.value?.started && (dialogBusy.value || loading.value)) batch.value.sourceRevoked = true
+  else clearOperations()
   lostResults.value = ''
   dragActive.value = false
 }, { flush: 'sync' })
@@ -177,12 +184,20 @@ watch([query, nodes], () => {
 watch([loading, nodes], () => {
   if (!active() || loading.value) return
   const pending = batch.value
-  if (!sharing.value && !historyNode.value && (!pending || pending.started)) return
+  if (!sharing.value && !historyNode.value && !pending) return
+  if (pending?.started && (pending.sourceRevoked || (pending.op !== 'move' && pending.op !== 'copy'))) return
   const latest = new Map(nodes.value.map(row => [row.id, row]))
   function valid(row: nodesApi.NodeDto, action: FileCommand) {
     const item = latest.get(row.id)
     return item && item.name === row.name && item.trashedAt === row.trashedAt && allows(item, action)
       && (action !== 'history' || !row.capabilities.includes('ROLLBACK') || item.capabilities.includes('ROLLBACK'))
+  }
+  if (pending?.started) {
+    // 刷新可能先于冲突回执。保留本批失效的源 ID，由弹窗与实际可重试项取交集。
+    for (const row of pending.rows) {
+      if (!valid(row, pending.op)) pending.invalidSources.add(row.id)
+    }
+    return
   }
   if ((sharing.value && !valid(sharing.value, 'share')) || (historyNode.value && !valid(historyNode.value, 'history'))
     || (pending && !pending.rows.every(row => valid(row, pending.op)))) {
@@ -390,7 +405,8 @@ watch(navigation.entryId, () => {
     </el-dialog>
     <VersionDialog v-if="historyNode" :key="historyNode.id" :node="historyNode" :source-ready="ready"
       @busy-change="dialogBusy = $event" @close="historyNode = null" @changed="reload" @lost="backToEntry" />
-    <TransferDialog v-if="batch" :rows="batch.rows" :op="batch.op" :source-area="area" :source-path="crumbs" :source-ready="ready"
+    <TransferDialog v-if="batch" :rows="batch.rows" :op="batch.op" :source-area="area" :source-path="crumbs"
+      :source-ready="ready" :invalid-sources="batch.invalidSources" :source-revoked="batch.sourceRevoked"
       @busy-change="batchBusy" @close="batch = null" @changed="reload" @lost="batchLost" @source-lost="backToEntry" />
     <ShareDialog v-if="sharing" :node="sharing" :source-ready="ready"
       @busy-change="dialogBusy = $event" @close="sharing = null" @lost="backToEntry" />

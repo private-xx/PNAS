@@ -1,14 +1,17 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { onMounted, ref, watch, watchEffect } from 'vue'
 import Icon from '@/ui/Icon.vue'
 import { labels, statuses, useFileBatch, useTransferTarget, type BatchResult, type TransferProps } from './fileBatch'
 
-const props = withDefaults(defineProps<TransferProps & { sourceReady?: boolean }>(), { sourceReady: true })
+const props = withDefaults(defineProps<TransferProps & {
+  sourceReady?: boolean; invalidSources?: ReadonlySet<string>; sourceRevoked?: boolean
+}>(), { sourceReady: true })
 const emit = defineEmits<{
   close: []; lost: [results: BatchResult[]]; sourceLost: []; changed: []; 'busy-change': [value: boolean]
 }>()
+const redacted = ref(false)
 const { start, cancel, retry, canRetry, results, conflicts, busy, cancelled, progress } = useFileBatch(
-  props.rows, props.op, results => emit('lost', results), () => emit('changed'),
+  props.rows, props.op, results => emit('lost', results), () => { if (!redacted.value) emit('changed') },
 )
 const choosing = props.op === 'move' || props.op === 'copy'
 const permanent = props.op === 'permanent'
@@ -18,6 +21,17 @@ const names = ref<Record<string, string>>({})
 const { sources, area, crumbs, current, directories, destination, loading, error, browse } =
   useTransferTarget(props, () => emit('sourceLost'))
 watch(busy, value => emit('busy-change', value), { flush: 'sync' })
+
+// 成功移出的项不再需要源权限。若冲突项失权，先隐藏详情，等控制器写回当前项再上报。
+watchEffect(() => {
+  if (!redacted.value) {
+    const invalidRetry = Array.from(conflicts.value.keys()).some(id => props.invalidSources?.has(id))
+    if (!props.sourceRevoked && !invalidRetry) return
+    redacted.value = true
+    if (busy.value) cancel()
+  }
+  if (!busy.value && results.value.length) emit('lost', results.value)
+})
 
 function close() {
   if (!busy.value) emit('close')
@@ -41,7 +55,8 @@ onMounted(() => {
 <template>
   <el-dialog :model-value="true" :title="`${labels[op]} · ${rows.length} 项`" class="file-operation" align-center append-to-body width="min(500px, 92vw)"
     :show-close="!busy" :before-close="close" :close-on-click-modal="false" :close-on-press-escape="!busy">
-    <div v-if="results.length" class="body" aria-live="polite">
+    <div v-if="redacted" class="body" role="status">权限已变更，正在等待当前项完成…</div>
+    <div v-else-if="results.length" class="body" aria-live="polite">
       <div v-for="result in results" :key="result.id" class="result">
         <el-tag disable-transitions :type="result.status === 'failed' ? 'danger' : result.status === 'success' ? 'success' : 'info'">
           {{ statuses[result.status] }}
@@ -53,7 +68,7 @@ onMounted(() => {
           <div class="rename">
             <el-input v-model="names[result.id]" aria-label="新的名称" placeholder="输入新的名称" :disabled="busy" />
             <el-button type="primary" :disabled="!sourceReady || !canRetry(result.id, names[result.id])"
-              @click="retry(result.id, names[result.id])">改名重试</el-button>
+              @click="sourceReady && retry(result.id, names[result.id])">改名重试</el-button>
           </div>
         </template>
       </div>
@@ -98,7 +113,7 @@ onMounted(() => {
         </template>
       </template>
       <p v-else-if="op === 'restore'">恢复后，原共享授权将按当前权限重新生效。遇到同名项将自动改名。</p>
-      <p v-else-if="op === 'trash'">移入回收站后，其他人将无法访问这些内容。你可以稍后从回收站恢复。</p>
+      <p v-else-if="op === 'trash'">移入回收站后，其他人将无法访问这些内容。只有内容所有者或管理员可以从回收站恢复。</p>
       <el-alert v-else type="warning" :closable="false"
         :title="`${confirmed ? '再次确认：' : ''}永久删除上述内容及全部历史版本？此操作不可撤销，不会立即释放空间。`" />
     </div>

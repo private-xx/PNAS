@@ -12,7 +12,7 @@ const deleted = { ...docs, trashedAt, capabilities: ['READ', 'RESTORE', 'PERMANE
 const group = { principalType: 'GROUP', principalId: 'qa-group', perms: 'rd', inherit: false }
 const user = { principalType: 'USER', principalId: 'qa-user', perms: '-', inherit: true }
 
-await run(async ({ page, width, open, setMock, calls, fit }) => {
+function controls(page, width) {
   const button = (name, root = page) => root.getByRole('button', { name, exact: true })
   const menu = page.getByRole('dialog', { name: '文件操作' })
   const modal = page.locator('.el-dialog:visible')
@@ -30,6 +30,125 @@ await run(async ({ page, width, open, setMock, calls, fit }) => {
     if (width < 990) await button('显示侧栏').click()
     await button(name, page.getByRole('navigation', { name: '主导航' })).click()
   }
+  return { button, menu, modal, grid, more, choose, navigate }
+}
+
+// 刷新只应淘汰失权的待重试项，不能把成功移出的源或尚未返回的请求当作失败。
+await run(async ({ page, width, open, setMock, calls }) => {
+  const { button, modal, grid, choose, navigate } = controls(page, width)
+  const softDelete = row('other', '他人文件.txt', 'FILE', ['TRASH'])
+  const moving = ['a', 'b', 'c'].map(id => row(id, `移动项${id}.txt`, 'FILE', ['READ', 'MOVE']))
+  let home = [docs, ...moving], team = [softDelete, file, limited]
+  const conflict = { status: 409, json: { code: 'name_conflict', message: '旧冲突详情' } }
+  const chunk = Promise.withResolvers(), retry = Promise.withResolvers()
+  const revoke = Promise.withResolvers(), copy = Promise.withResolvers()
+  let sharedUpload = false, revokeOnConflict = false
+  setMock(({ path, url, request }) => {
+    switch (path) {
+      case '/api/v1/auth/session': return { json: { username: 'tester', role: 'USER' } }
+      case '/api/v1/notifications/unread-count': return { json: { unreadCount: 0 } }
+      case '/api/v1/nodes/home': return { json: { id: 'home' } }
+      case '/api/v1/nodes/shared-with-me': return { json: team ? [shared] : [] }
+      case '/api/v1/nodes': {
+        const parent = url.searchParams.get('parentId')
+        if (parent === 'team') return { json: team }
+        if (parent === 'docs') return { json: [] }
+        assert.equal(parent, 'home')
+        return { json: home }
+      }
+      case '/api/v1/nodes/note/copy': return sharedUpload ? copy.promise : { json: {} }
+      case '/api/v1/nodes/limited/copy':
+        team = revokeOnConflict ? null : [file, { ...limited, capabilities: ['READ'] }]
+        return conflict
+      case '/api/v1/nodes/a/move': home = [docs, ...moving.slice(1)]; return { json: {} }
+      case '/api/v1/nodes/b/move': return request.postDataJSON().name ? retry.promise : conflict
+      case '/api/v1/nodes/c/move': return conflict
+      case '/api/v1/uploads':
+        sharedUpload = request.postDataJSON().destParentId === 'team'
+        return { json: { uploadId: sharedUpload ? 'revoke' : 'refresh' } }
+      case '/api/v1/uploads/revoke/chunks/0': return revoke.promise
+      case '/api/v1/uploads/revoke/complete': team = null; return { json: {} }
+      case '/api/v1/uploads/refresh/chunks/0': return chunk.promise
+      case '/api/v1/uploads/refresh/complete':
+        home = [docs, moving[1], { ...moving[2], capabilities: ['READ'] }, row('new', '新增.txt', 'FILE', ['READ'])]
+        return { json: {} }
+    }
+  })
+  await open('/')
+  await navigate('共享给我')
+  await button(shared.name, grid).click()
+  await choose(softDelete, '移入回收站')
+  await button('确认移入回收站', modal).waitFor()
+  const warning = await modal.innerText()
+  assert.match(warning, /只有.*所有者或管理员可以从回收站恢复/)
+  assert.doesNotMatch(warning, /你可以稍后/)
+  await button('取消', modal).click()
+  await choose(file, '选择')
+  await choose(limited, '选择')
+  await button('批量复制').click()
+  await button('确认复制', modal).click()
+  await page.getByText('第 1 项：成功；第 2 项：失败').waitFor()
+  assert.equal(await button('改名重试').count(), 0)
+  assert.doesNotMatch(await page.locator('body').innerText(), /仅复制|讨论记录|旧冲突详情/)
+  assert.equal(calls.filter(c => c.path.endsWith('/copy')).length, 2)
+
+  await navigate('我的文件')
+  const upload = page.waitForRequest('**/refresh/chunks/0')
+  await page.locator('input[type=file]').setInputFiles({ name: '新增.txt', mimeType: 'text/plain', buffer: Buffer.from('abc') })
+  await upload
+  for (const item of moving) await choose(item, '选择')
+  await button('批量移动').click()
+  await button(docs.name, modal).click()
+  await button('确认移动', modal).click()
+  await modal.getByText('成功').waitFor()
+  await grid.getByText(moving[0].name).waitFor({ state: 'hidden' })
+  assert.equal(await button('改名重试', modal).count(), 2)
+  await modal.getByRole('textbox').first().fill('改名.txt')
+  const started = page.waitForRequest('**/nodes/b/move')
+  await button('改名重试', modal).first().click()
+  await started
+  chunk.resolve({ json: {} })
+  await grid.getByText('新增.txt').waitFor()
+  assert.doesNotMatch(await modal.innerText(), /移动项|旧冲突详情|改名重试/)
+  assert.equal(await modal.getByRole('textbox').count(), 0)
+  retry.resolve({ json: {} })
+  await page.getByText('第 1 项：成功；第 2 项：成功；第 3 项：失败').waitFor()
+  assert.equal(calls.filter(c => c.path.endsWith('/move')).length, 4)
+
+  // 目录整体失权：分别让刷新发生在回执之后（批次触发）和之前（上传触发）。
+  const enterTeam = async () => {
+    team = [file, limited]
+    await navigate('共享给我')
+    await button(shared.name, grid).click()
+  }
+  const copyAll = async () => {
+    await choose(file, '选择')
+    await button('全选').click()
+    await button('批量复制').click()
+    await button('确认复制', modal).click()
+  }
+  await enterTeam()
+  revokeOnConflict = true
+  await copyAll()
+  await page.getByText('暂无共享目录').waitFor()
+  await page.getByText('第 1 项：成功；第 2 项：失败').waitFor()
+
+  await enterTeam()
+  const uploading = page.waitForRequest('**/revoke/chunks/0')
+  await page.locator('input[type=file]').setInputFiles({ name: '更新.txt', mimeType: 'text/plain', buffer: Buffer.from('xyz') })
+  await uploading
+  const copying = page.waitForRequest('**/nodes/note/copy')
+  await copyAll()
+  await copying
+  revoke.resolve({ json: {} })
+  await page.getByText('暂无共享目录').waitFor()
+  copy.resolve({ json: {} })
+  await page.getByText('第 1 项：成功；第 2 项：跳过').waitFor()
+  assert.equal(calls.filter(c => c.path.endsWith('/copy')).length, 5)
+})
+
+await run(async ({ page, width, open, setMock, calls, fit }) => {
+  const { button, menu, modal, grid, more, choose, navigate } = controls(page, width)
   const behind = async name => {
     // 模拟路由命令（含遮罩下的页内切换），不能靠遮罩拦截鼠标来代替守卫。
     await page.locator('nav[aria-label=主导航] button').filter({ hasText: name }).evaluate(b => b.click())
