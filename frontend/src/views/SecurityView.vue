@@ -109,12 +109,14 @@ async function revoke(row?: SessionDto) {
     if (!confirmed || !current()) return
     if (row) {
       await revokeMySession(row.id)
-      if (!current()) return
       if (row.current) {
+        // 吊销的是整次登录，离开安全页后仍应生效，但不能清理新登录。
+        if (session.generation !== generation) return
         session.clear()
         await router.replace({ name: 'login' })
         return
       }
+      if (!current()) return
       sessions.value = sessions.value.filter(s => s.id !== row.id)
       notice.value = '已吊销登录会话'
     } else {

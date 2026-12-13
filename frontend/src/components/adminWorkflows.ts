@@ -78,6 +78,7 @@ interface Track {
   message: string
   state?: JobDto['state']
   ready?: boolean
+  stale?: boolean
   failed?: boolean
 }
 
@@ -115,14 +116,27 @@ export function useStorageAdmin(canManage: () => boolean, confirm: ConfirmAction
     if (draft.gcEnabled && !policy.gcEnabled && !tracks.GC?.ready) return '请先查看成功的物理回收预览。'
     return ''
   })
-  watch(() => draft.retentionDays, () => {
-    if (tracks.TRASH?.dryRun) delete tracks.TRASH
-  }, { flush: 'sync' })
+  function inProgress(type: MaintenanceType) {
+    const task = tracks[type]
+    return !!task?.id && task.state !== 'SUCCESS' && task.state !== 'DEAD'
+  }
+
+  // 策略变化只撤销预览资格，不解除任务锁。迟到的成功结果也只能用于查看。
+  function invalidatePreview(type: MaintenanceType) {
+    const task = tracks[type]
+    if (!task || task.dryRun === false) return
+    if (!inProgress(type)) delete tracks[type]
+    else {
+      task.stale = true
+      task.ready = false
+    }
+  }
+  watch(() => draft.retentionDays, () => invalidatePreview('TRASH'), { flush: 'sync' })
 
   function invalidatePolicy() {
     saved.value = undefined
     savedTag = ''
-    for (const type of types) delete tracks[type]
+    types.forEach(invalidatePreview)
     error.value = '存储策略已变化，请重载策略并重新核对。'
   }
 
@@ -145,10 +159,10 @@ export function useStorageAdmin(canManage: () => boolean, confirm: ConfirmAction
     return run(async () => {
       const { policy, etag } = await getPolicy()
       if (!canManage()) return
+      if (!saved.value || savedTag !== etag || !samePolicy(saved.value, policy)) types.forEach(invalidatePreview)
       savedTag = etag
       saved.value = policy
       Object.assign(draft, policy)
-      for (const type of types) delete tracks[type]
     })
   }
 
@@ -175,10 +189,11 @@ export function useStorageAdmin(canManage: () => boolean, confirm: ConfirmAction
         const track = requested[type]
         if (!track || tracks[type] !== track) continue
         const job = jobs.find(row => row.id === track.id && maintenanceType(row) === type)
-        track.ready = !!job && previewReady(track, job)
+        const valid = !!job && previewReady(track, job)
+        track.ready = !track.stale && valid
         track.state = job?.state
         track.failed = !job || job.state === 'FAILED' || job.state === 'DEAD' || !!job.result?.failed ||
-          (job.state === 'SUCCESS' && track.dryRun && !track.ready)
+          (job.state === 'SUCCESS' && track.dryRun && !valid)
         track.message = job ? maintenanceSummary(job) : '未找到匹配任务，请刷新或到任务中心核对。'
       }
     } catch (e) {
@@ -195,7 +210,7 @@ export function useStorageAdmin(canManage: () => boolean, confirm: ConfirmAction
 
   async function start(type: MaintenanceType, dryRun = true) {
     const spec = maintenance[type]
-    if (!saved.value || (type === 'TRASH' && dryRun && !validDays.value)) return
+    if (!saved.value || inProgress(type) || (type === 'TRASH' && dryRun && !validDays.value)) return
     if (!dryRun && (!saved.value[spec.flag] || changed.value)) return
     await run(async () => {
       const days = dryRun && type === 'TRASH' ? draft.retentionDays : undefined
@@ -224,11 +239,12 @@ export function useStorageAdmin(canManage: () => boolean, confirm: ConfirmAction
       if (!await stillCurrent() || blocked.value || !samePolicy(draft, policy)) return
       const result = await putPolicy(policy, savedTag)
       if (!canManage()) return
+      types.forEach(invalidatePreview)
       savedTag = result.etag
       saved.value = result.policy
       Object.assign(draft, result.policy)
       notice.value = '已保存存储策略'
     })
   }
-  return { saved, draft, busy, refreshing, error, notice, changed, blocked, validDays, tracks, load, save, start, refresh }
+  return { saved, draft, busy, refreshing, error, notice, changed, blocked, validDays, tracks, inProgress, load, save, start, refresh }
 }

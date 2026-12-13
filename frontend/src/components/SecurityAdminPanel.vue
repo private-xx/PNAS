@@ -142,12 +142,13 @@ function forceSignOut(row: UserAdminDto) {
     const impact = self ? '此账号的全部登录会话都会被吊销，你将退出登录。' : `「${row.username}」的全部登录会话都会被吊销。`
     if (!await confirm(impact, '强制下线', '强制下线') || !canManage()) return
     const { revoked } = await revokeUserSessions(row.id)
-    if (!canManage()) return
     if (self) {
+      if (session.generation !== generation) return
       session.clear()
       await router.replace({ name: 'login' })
       return
     }
+    if (!canManage()) return
     row.activeSessionCount = 0
     userNotice.value = `已吊销 ${revoked} 个登录会话`
     await loadUsers()

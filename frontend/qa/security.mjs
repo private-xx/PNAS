@@ -13,6 +13,7 @@ function mock(setMock, role) {
   const self = { id: 'a', username: 'tester', displayName: '测试', role, status: 'ACTIVE', createdAt: stamp, activeSessionCount: 2 }
   const here = { id: 'local', userAgent: '本地浏览器', current: true, createdAt: stamp, lastSeenAt: stamp, expiresAt: stamp }
   const users = [self, { ...self, id: 'b', username: 'reader', displayName: '阅读者', role: 'MEMBER' }]
+  const groups = [{ id: 'study', name: '读书会', members: [users[1]] }]
   const jobs = []
   const state = {
     sessions: [here, { ...here, id: 'tablet', current: false, userAgent: '平板浏览器' }],
@@ -23,6 +24,12 @@ function mock(setMock, role) {
     const api = path.slice('/api/v1'.length)
     if (state.failures[api]) return { status: state.failures[api] }
     if (api === '/auth/session') return { json: self }
+    if (api === '/auth/login' && method === 'POST') return { status: 204 }
+    if ((api === '/auth/sessions/local' && method === 'DELETE') ||
+        (api === '/users/a/revoke-sessions' && method === 'POST' && role === 'ADMIN')) {
+      await state.revoke.promise
+      return { json: { revoked: 1 } }
+    }
     if (api === '/notifications/unread-count') return { json: { unreadCount: 0 } }
     if (api === '/auth/sessions') return { json: state.sessions }
     if (api === '/auth/sessions/revoke-others' || api === '/auth/sessions/tablet') {
@@ -51,7 +58,30 @@ function mock(setMock, role) {
       return { json: users[1] }
     }
     if (api === '/groups/study' && method === 'DELETE') return { status: 409, json: { message: '此变更会扩大历史子树权限' } }
-    if (api === '/groups') return { json: [{ id: 'study', name: '读书会', members: [users[1]] }] }
+    if (api === '/groups' && method === 'GET') return { json: groups }
+    if (api === '/groups' && method === 'POST') {
+      const body = request.postDataJSON()
+      assert.deepEqual(body, { name: '摄影' })
+      const created = { id: 'photo', name: body.name, members: [] }
+      groups.push(created)
+      return { json: created }
+    }
+    if (api === '/groups/photo' && method === 'PATCH') {
+      const body = request.postDataJSON()
+      assert.deepEqual(body, { name: '影像' })
+      groups[1].name = body.name
+      return { json: groups[1] }
+    }
+    if (api === '/groups/photo/members' && method === 'POST') {
+      assert.deepEqual(request.postDataJSON(), { userId: 'b' })
+      groups[1].members.push(users[1])
+      return { json: groups[1] }
+    }
+    if (api === '/groups/photo/members/b' && method === 'DELETE') {
+      assert.equal(request.postData(), null)
+      groups[1].members = groups[1].members.filter(m => m.id !== 'b')
+      return { json: groups[1] }
+    }
     if (api === hookPath) {
       const config = { enabled: true, minLevel: 'INFO', url: 'https://m6b.invalid/notify', hasSecret: true, allowPrivateAddresses: false }
       if (method === 'PUT') {
@@ -206,11 +236,11 @@ await run(async ({ page, width, setMock, open, calls }) => {
   assert.equal(state.maintenance.length, 1)
 }, widths)
 
-async function leave(page) {
-  await page.evaluate(() => {
-    history.pushState({}, '', '/login')
+async function leave(page, path = '/login') {
+  await page.evaluate(target => {
+    history.pushState({}, '', target)
     dispatchEvent(new PopStateEvent('popstate'))
-  })
+  }, path)
   await page.locator('.security').waitFor({ state: 'detached' })
 }
 await run(async ({ page, setMock, open, calls }) => {
@@ -261,15 +291,27 @@ await run(async ({ page, setMock, open }) => {
   state.queued = true
   await open('/security')
   const preview = button(page, '试算到期数量'), purge = button(page, '清除到期项')
+  async function reloadQueued(id) {
+    const reload = button(page, '重载策略')
+    const response = page.waitForResponse(r => r.url().endsWith(policyPath))
+    await reload.click()
+    await (await response).finished()
+    await page.getByRole('button', { name: '重载策略', disabled: false }).waitFor()
+    assert(await preview.isDisabled() && await purge.isDisabled(), `重载策略不能解除 ${id} 的防重`)
+    assert.equal(await page.getByRole('link', { name: `任务中心 · ${id}` }).count(), 1)
+  }
   await preview.click()
   await page.getByText(/等待结果/).waitFor()
   assert(await preview.isDisabled() && await purge.isDisabled(), '排队时不能再次提交同类任务')
+  await reloadQueued('task-0')
   state.queued = false
   await button(page, '刷新任务').click()
   await page.getByText(/预览完成/).waitFor()
+  state.queued = true
   await purge.click()
   await button(dialog(page), '确认实删').dblclick()
   await page.getByRole('link', { name: /task-1/ }).waitFor()
+  await reloadQueued('task-1')
   assert.deepEqual(state.maintenance, [{ type: 'TRASH', dryRun: true, retentionDays: 30 }, { type: 'TRASH', dryRun: false }])
   state.failures['/jobs'] = 403
   await button(page, '刷新任务').click()
@@ -315,4 +357,82 @@ await run(async ({ page, setMock, open, calls }) => {
   await page.getByText(/无权/).waitFor()
   assert.equal(await row.count(), 0)
   assert.equal(await page.locator('.security input[type=password]').count(), 0)
+}, [360])
+
+// 离开安全页而不退出：同一代次的成功回执仍需清掉登录；同名重新登录则相反。
+async function delayedRevoke({ page, setMock, open }, force, relogin) {
+  const state = mock(setMock, 'ADMIN')
+  state.revoke = Promise.withResolvers()
+  await open('/security')
+  const target = force ? page.locator('article').filter({ hasText: 'tester' }) : region(page, '本机')
+  const action = force ? '强制下线' : '吊销'
+  const path = force ? '/users/a/revoke-sessions' : '/auth/sessions/local'
+  await button(target, action).click()
+  const requested = page.waitForRequest(r => r.url().endsWith(path))
+  let received
+  try {
+    await button(dialog(page), action).click()
+    await requested
+    await leave(page, relogin ? '/login?redirect=/admin/jobs' : '/admin/jobs')
+    if (relogin) {
+      await page.locator('[autocomplete=username]').fill('tester')
+      await page.locator('[autocomplete=current-password]').evaluate(input => { input.value = crypto.randomUUID() })
+      await button(page, '登录').click()
+    }
+    await page.waitForURL('/admin/jobs')
+    await page.locator('main').waitFor()
+    received = page.waitForResponse(r => r.url().endsWith(path))
+  } finally { state.revoke.resolve() }
+  await (await received).finished()
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  if (relogin) {
+    assert.equal(new URL(page.url()).pathname, '/admin/jobs')
+    assert(await page.locator('main').isVisible())
+  } else {
+    await page.waitForURL('/login')
+    await page.locator('.login-card').waitFor()
+    assert.equal(await page.locator('main').count(), 0)
+  }
+}
+await run(async ctx => {
+  for (const force of [false, true]) {
+    await delayedRevoke(ctx, force, false)
+    await delayedRevoke(ctx, force, true)
+  }
+}, [1440])
+
+await run(async ({ page, setMock, open, calls }) => {
+  mock(setMock, 'ADMIN')
+  await open('/security')
+  const panel = region(page, '用户组')
+  const selected = panel.getByLabel('当前组').locator('option:checked')
+  const choices = panel.getByLabel('待添加账号')
+  const writes = () => calls.filter(c => c.path.includes('/groups') && c.method !== 'GET')
+  await panel.getByLabel('新组名').fill('  摄影  ')
+  await button(panel, '新建组').click()
+  await selected.filter({ hasText: '摄影（0）' }).waitFor({ state: 'attached' })
+  await panel.getByLabel('组名', { exact: true }).fill('影像')
+  await button(panel, '改组名').click()
+  await selected.filter({ hasText: '影像（0）' }).waitFor({ state: 'attached' })
+  await choices.selectOption('b')
+  await button(panel, '添加成员').click()
+  await dialog(page).getByText(/reader.*加入.*影像/).waitFor()
+  assert.equal(writes().length, 2)
+  await button(dialog(page), '添加成员').click()
+  await panel.getByText('reader', { exact: true }).waitFor()
+  assert.equal(await selected.textContent(), '影像（1）')
+  assert.equal(await choices.locator('option[value=b]').count(), 0)
+  await button(panel, '移除成员').click()
+  await dialog(page).getByText(/reader.*移出.*影像/).waitFor()
+  assert.equal(writes().length, 3)
+  await button(dialog(page), '移除成员').click()
+  await panel.getByText('暂无组成员').waitFor()
+  assert.equal(await selected.textContent(), '影像（0）')
+  assert.equal(await choices.locator('option[value=b]').count(), 1)
+  assert.deepEqual(writes(), [
+    { method: 'POST', path: '/api/v1/groups' },
+    { method: 'PATCH', path: '/api/v1/groups/photo' },
+    { method: 'POST', path: '/api/v1/groups/photo/members' },
+    { method: 'DELETE', path: '/api/v1/groups/photo/members/b' },
+  ])
 }, [360])

@@ -284,3 +284,97 @@ test('策略缺少强 ETag 时禁止无条件覆盖', async () => {
   for (const tag of ['', '*', 'W/"v1"']) await assert.rejects(putPolicy(initial, tag), /ETag/)
   assert.equal(writes, 0)
 })
+
+test('重载和保留天数回填不丢失未结束的试算或实删，同类请求在工作流内防重', async () => {
+  const { useStorageAdmin } = await workflows()
+  for (const dryRun of [true, false]) {
+    let state = 'QUEUED'
+    const calls = mock(({ url }) => {
+      if (url.endsWith('policy')) return { ...initial, trashEnabled: true }
+      if (url === '/jobs') return state ? [{ ...trial, state, payload: dryRun ? trial.payload : { dryRun } }] : []
+      return { jobId: trial.id }
+    })
+    const ui = useStorageAdmin(() => true, async () => true)
+    await ui.load()
+    if (dryRun) ui.draft.retentionDays = 7
+    await ui.start('TRASH', dryRun)
+    for (state of ['QUEUED', 'RUNNING', 'FAILED', undefined]) {
+      await ui.refresh()
+      await ui.load()
+      assert.equal(ui.tracks.TRASH?.id, trial.id, `重载丢失任务：${state}`)
+      await ui.start('TRASH')
+      await ui.start('TRASH', false)
+      assert.equal(calls.filter(c => c.method === 'post').length, 1)
+    }
+    state = 'DEAD'
+    await ui.refresh()
+    await ui.start('TRASH')
+    assert.equal(calls.filter(c => c.method === 'post').length, 2)
+  }
+})
+
+for (const change of ['412 后重载', '保存成功', '重载策略变更']) {
+  test(`${change}保留运行中的任务，但旧预览迟到或再次刷新都不能启用实删`, async () => {
+    const { useStorageAdmin } = await workflows()
+    let policy = initial, state = 'RUNNING', posts = 0, puts = 0
+    mock(({ method, url, body }) => {
+      if (url === '/jobs') return [{ ...gc, id: `gc-${posts}`, state }]
+      if (method === 'post') return { jobId: `gc-${++posts}` }
+      if (method === 'put') {
+        puts++
+        if (change === '412 后重载' && puts === 1) throw { response: { status: 412 } }
+        policy = body
+      }
+      return policy
+    })
+    const ui = useStorageAdmin(() => true, async () => true)
+    await ui.load()
+    await ui.start('GC')
+    if (change === '重载策略变更') {
+      policy = { ...initial, retentionDays: 60 }
+      await ui.load()
+    } else {
+      ui.draft.retentionDays = 60
+      await ui.save()
+      if (change === '412 后重载') {
+        assert.equal(ui.saved.value, undefined)
+        await ui.load()
+      }
+    }
+    assert.equal(ui.tracks.GC?.id, 'gc-1')
+    state = 'SUCCESS'
+    await ui.refresh()
+    ui.draft.gcEnabled = true
+    await ui.refresh()
+    assert.match(ui.blocked.value, /物理回收预览/)
+    const before = puts
+    await ui.save()
+    assert.equal(puts, before)
+    await ui.start('GC')
+    assert.equal(ui.blocked.value, '')
+    await ui.save()
+    assert.equal(puts, before + 1)
+  })
+}
+
+test('已成功的预览在保存策略后失效，不能用来再次开启实删', async () => {
+  const { useStorageAdmin } = await workflows()
+  let policy = initial
+  const calls = mock(({ url, body }) => {
+    if (url === '/jobs') return [gc]
+    if (url.endsWith('policy')) {
+      if (body) policy = body
+      return policy
+    }
+    return { jobId: gc.id }
+  })
+  const ui = useStorageAdmin(() => true, async () => true)
+  await ui.load()
+  await ui.start('GC')
+  ui.draft.retentionDays = 45
+  await ui.save()
+  await ui.refresh()
+  ui.draft.gcEnabled = true
+  await ui.save()
+  assert.equal(calls.filter(c => c.method === 'put').length, 1)
+})

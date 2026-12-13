@@ -2,21 +2,16 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { isAxiosError } from 'axios'
 import { http } from '@/api/http'
-import type { MaintenanceType } from '@/api/storage'
 import { maintenance, types, useStorageAdmin, type ConfirmAction } from './adminWorkflows'
 
 const props = defineProps<{ canManage: () => boolean; confirm: ConfirmAction }>()
 const emit = defineEmits<{ denied: [] }>()
 let disposed = false
 const active = () => !disposed && props.canManage()
-const { saved, draft, busy, refreshing, changed, blocked, validDays, error, notice, tracks, load, save, start, refresh } =
+const { saved, draft, busy, refreshing, changed, blocked, validDays, error, notice, tracks, inProgress, load, save, start, refresh } =
   useStorageAdmin(active, props.confirm)
 const results = computed(() => Object.values(tracks))
 const locked = computed(() => busy.value || refreshing.value || !!error.value)
-function inProgress(type: MaintenanceType) {
-  const task = tracks[type]
-  return task && (!task.state || ['QUEUED', 'RUNNING', 'FAILED'].includes(task.state))
-}
 let timer: number | undefined
 // 工作流将请求异常转换为文案。仅在本面板的请求期间识别 403，不依赖后端错误文本。
 const interceptor = http.interceptors.response.use(undefined, e => {
@@ -51,7 +46,7 @@ onBeforeUnmount(() => {
           <h3>回收站保留天数</h3>
           <p class="meta">已保存 {{ saved.retentionDays }} 天 · 按 UTC 整天计算</p>
         </div>
-        <input v-model.number="draft.retentionDays" aria-label="回收站保留天数" type="number" min="1" max="3650" step="1" :disabled="locked || !!inProgress('TRASH')" />
+        <input v-model.number="draft.retentionDays" aria-label="回收站保留天数" type="number" min="1" max="3650" step="1" :disabled="locked || inProgress('TRASH')" />
       </article>
       <article v-for="type in types" :key="type" class="bar">
         <div class="grow">
@@ -79,11 +74,11 @@ onBeforeUnmount(() => {
     <div class="card">
       <article class="bar">
         <div class="grow"><h3>回收站元数据</h3><p class="meta">按输入的保留天数试算到期子树，不保存策略、不删除数据。</p></div>
-        <button :disabled="locked || !!inProgress('TRASH') || !validDays" @click="start('TRASH')">试算到期数量</button>
+        <button :disabled="locked || inProgress('TRASH') || !validDays" @click="start('TRASH')">试算到期数量</button>
       </article>
       <article class="bar">
         <div class="grow"><h3>物理回收</h3><p class="meta">预览和实删前均需运维离线核验并登记源卷身份，否则任务会失败。无引用对象至少保护 24 小时，下一轮复查后才可能删除。</p></div>
-        <button :disabled="locked || !!inProgress('GC')" @click="start('GC')">预览物理回收</button>
+        <button :disabled="locked || inProgress('GC')" @click="start('GC')">预览物理回收</button>
       </article>
     </div>
   </section>
@@ -92,6 +87,7 @@ onBeforeUnmount(() => {
     <div class="card">
       <article v-for="track in results" :key="track.id">
         <router-link :to="{ name: 'jobs', query: { id: track.id } }">任务中心 · {{ track.id }}</router-link>
+        <p v-if="track.stale" class="meta">旧预览仅供核对，不能用于保存新策略。</p>
         <p :class="{ issue: track.failed }">{{ track.ready ? '预览完成：' : track.state === 'RUNNING' ? '执行中：' : '' }}{{ track.message }}</p>
       </article>
     </div>
@@ -105,7 +101,7 @@ onBeforeUnmount(() => {
           <h3>{{ maintenance[type].title }}</h3>
           <p class="meta">{{ maintenance[type].risk }}</p>
         </div>
-        <button class="danger" :disabled="locked || !!inProgress(type) || changed || !saved[maintenance[type].flag]" @click="start(type, false)">
+        <button class="danger" :disabled="locked || inProgress(type) || changed || !saved[maintenance[type].flag]" @click="start(type, false)">
           {{ type === 'TRASH' ? '清除到期项' : '执行物理回收' }}
         </button>
       </article>
