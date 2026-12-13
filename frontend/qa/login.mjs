@@ -21,6 +21,18 @@ await run(async ({ page, width, open, setMock, calls, fit }) => {
     }
   }
 
+  // 首次路由分块加载失败后，重新请求页面以绕过失败的模块缓存。
+  if (width === 1440) {
+    const chunk = /\/assets\/LoginView-[^/]+\.js$/
+    await page.route(chunk, route => route.abort())
+    await open('/login')
+    const retry = page.getByRole('alert').getByRole('button', { name: '重新加载' })
+    await retry.waitFor()
+    await page.unroute(chunk)
+    await retry.click()
+    await password.waitFor()
+  }
+
   // 在应用模块执行前捕获首帧外观。
   await page.emulateMedia({ colorScheme: 'light' })
   const seed = await page.addInitScript(() => {
@@ -144,3 +156,15 @@ await run(async ({ page, width, open, setMock, calls, fit }) => {
   await enter()
   await page.waitForURL('/media')
 }, [1440, 1024, 820, 390, 360])
+
+// 用例结束时仍在处理的未匹配请求也必须让 QA 失败。
+await assert.rejects(run(async ({ page, setMock, open }) => {
+  await open('/login')
+  const started = Promise.withResolvers()
+  setMock(async () => {
+    started.resolve()
+    await new Promise(resolve => setTimeout(resolve, 120))
+  })
+  await page.evaluate(() => { void fetch('/api/v1/unmatched').catch(() => {}) })
+  await started.promise
+}, [390]), error => error.errors?.some(e => e.message.includes('未匹配 API')))

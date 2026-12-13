@@ -85,6 +85,18 @@ async function checkViewport(ctx, width, files, check) {
   try {
     await check({ page, ctx, width, open, setMock, calls, fit })
     await fit()
+    // 在关闭上下文前收齐已开始的异步处理，避免漏报迟到的桩错误。
+    let timer
+    try {
+      await Promise.race([
+        ctx.unrouteAll({ behavior: 'wait' }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('等待请求处理结束超时')), 5000)
+        }),
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
   } catch (error) {
     errors.push(error)
   }

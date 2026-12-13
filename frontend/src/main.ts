@@ -1,4 +1,4 @@
-import { createApp } from 'vue'
+import { createApp, h, render } from 'vue'
 import { createPinia } from 'pinia'
 import ElementPlus from 'element-plus'
 import 'element-plus/dist/index.css'
@@ -10,4 +10,14 @@ import './style.css'
 
 const app = createApp(App).use(createPinia()).use(router).use(ElementPlus)
 app.onUnmount(disposeAppearance)
-void router.isReady().then(() => app.mount('#app'))
+const container = document.getElementById('app')!
+void router.isReady().then(
+  () => app.mount(container),
+  () => {
+    // 首次导航失败时不能依赖尚未下载的页面组件。
+    render(h('main', { role: 'alert', class: 'startup-error' }, [
+      h('p', '页面加载失败，请检查网络后重试。'),
+      h('button', { onClick: () => window.location.reload() }, '重新加载'),
+    ]), container)
+  },
+)
