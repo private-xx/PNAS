@@ -109,14 +109,22 @@ function batchLost(results: BatchResult[]) {
 const router = useRouter()
 type Departure = RouteLocationNormalized | 'logout'
 const leaving = shallowRef<Departure>()
+// 目标页面加载期间，已发出的提交仍可能结算。仅在导航未成功时补做一次目录复核。
+let deferredRefresh: 'reload' | 'lost' | undefined
+function onReceipt(parentId: string, result: 'reload' | 'lost') {
+  if (!active() || parentId !== currentParentId.value) return
+  if (leaving.value) {
+    if (deferredRefresh !== 'lost') deferredRefresh = result
+    return
+  }
+  if (result === 'lost') void backToEntry()
+  else void reload()
+}
 function createUploader() {
-  const canRefresh = (parentId: string) => active() && !leaving.value && parentId === currentParentId.value
   return useUploader(
     () => uploadParentId.value,
-    parentId => { if (canRefresh(parentId)) void reload() },
-    (parentId, reason) => {
-      if (canRefresh(parentId) && isAccessLost(reason)) void backToEntry()
-    },
+    parentId => onReceipt(parentId, 'reload'),
+    (parentId, reason) => { if (isAccessLost(reason)) onReceipt(parentId, 'lost') },
     crumbs,
   )
 }
@@ -158,6 +166,9 @@ function restore(to: RouteLocationNormalized, cancelled = false) {
   if (!active() || !leaving.value || (leaving.value !== to && leaving.value !== to.redirectedFrom)) return
   leaving.value = undefined
   uploader.value = createUploader()
+  if (deferredRefresh === 'lost') void backToEntry()
+  else if (deferredRefresh === 'reload') void reload()
+  deferredRefresh = undefined
   leaveDialog.value?.close()
   if (cancelled) ElMessage.warning('导航已取消，上传已中断，请重新选择文件')
 }

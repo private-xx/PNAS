@@ -97,3 +97,53 @@ for (const scenario of ['route', 'cancel', 'logout', 'login']) await run(async (
     logout.resolve({ status: 204 })
   }
 })
+
+// 已发出的完成请求先结算、目标分块随后失败：原页要消费回执，不能保留失权目录。
+for (const denied of [true, false]) await run(async ({ page, open, setMock, calls }) => {
+  const complete = Promise.withResolvers(), failNavigation = Promise.withResolvers()
+  const media = /\/assets\/MediaTimelineView-[^/]+\.js$/
+  const shared = { id: 'share', name: '共享项目', kind: 'DIR', capabilities: ['READ', 'UPLOAD'] }
+  const file = name => ({ id: name, name, kind: 'FILE', sizeBytes: 8, capabilities: ['READ'] })
+  const grid = page.locator('.file-grid')
+  let settled = false
+  setMock(({ path }) => {
+    switch (path) {
+      case '/api/v1/auth/session': return { json: { username: 'tester', role: 'USER' } }
+      case '/api/v1/notifications/unread-count': return { json: { unreadCount: 0 } }
+      case '/api/v1/nodes/home': return { json: { id: 'home' } }
+      case '/api/v1/nodes/shared-with-me': return { json: settled && denied ? [] : [shared] }
+      case '/api/v1/nodes': return { json: settled ? [file('新增.txt')] : [file('旧条目.txt')] }
+      case '/api/v1/uploads': return { json: { uploadId: 'receipt' } }
+      case '/api/v1/uploads/receipt/chunks/0': return { json: {} }
+      case '/api/v1/uploads/receipt/complete': return complete.promise
+    }
+  })
+  await page.route(media, async route => { await failNavigation.promise; await route.abort() })
+  try {
+    await open('/')
+    const nav = page.getByRole('navigation', { name: '主导航' })
+    await nav.getByText('共享给我').click()
+    await grid.getByText(shared.name).click()
+    await grid.getByText('旧条目.txt').waitFor()
+    const sent = page.waitForRequest('**/receipt/complete')
+    const reply = page.waitForResponse('**/receipt/complete')
+    await page.locator('input[type=file]').setInputFiles({ name: '新增.txt', mimeType: 'text/plain', buffer: Buffer.from('12345678') })
+    await sent
+    const blocked = page.waitForRequest(media)
+    await nav.getByText('照片', { exact: true }).click()
+    await page.getByRole('button', { name: '中断并离开' }).click()
+    await blocked
+    settled = true
+    complete.resolve(denied ? { status: 403, json: {} } : { json: {} })
+    await (await reply).finished()
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    failNavigation.resolve()
+    await page.getByText(/页面加载失败/).waitFor()
+    await page.locator('main').getByText(denied ? '暂无共享目录' : '新增.txt', { exact: true }).waitFor()
+    assert.equal(await grid.getByText('旧条目.txt').count(), 0)
+    assert.equal(calls.filter(c => c.path.endsWith('/complete')).length, 1)
+  } finally {
+    complete.resolve({ json: {} })
+    failNavigation.resolve()
+  }
+}, [1440])
