@@ -1,11 +1,21 @@
+<script lang="ts">
+// 同一会话离页后立即重进，也要等同节点上次关闭的写入结束再读进度。
+const pendingSaves = new Map<string, Promise<void>>()
+</script>
+
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import type Hls from 'hls.js'
+import { useSessionStore } from '@/stores/session'
+import { isAccessLost } from '@/components/useFileLocation'
+import { useNavigation } from '@/ui/navigation'
+import Icon from '@/ui/Icon.vue'
 import { contentUrl } from '@/api/nodes'
 import {
   getPlaybackProgress,
   getStreamStatus,
   issueStreamTicket,
+  libraryPosterUrl,
   savePlaybackProgress,
   triggerTranscode,
   type LibraryItemDto,
@@ -17,13 +27,14 @@ import { durationText } from '@/utils/format'
 
 const props = defineProps<{ item: LibraryItemDto | null; modelValue: boolean; photoLibrary?: boolean }>()
 const emit = defineEmits<{
+  lost: []
   'update:modelValue': [open: boolean]
   'progress-update': [nodeId: string, progress: PlaybackProgressDto]
   'status-update': [nodeId: string, status: TranscodeStatus | null]
 }>()
 
 type Phase = 'loading' | 'waiting' | 'playing' | 'failed' | 'photo'
-type PlayerSource = { kind: 'hls' | 'direct'; url: string; autoplay: boolean }
+type PlayerSource = { kind: 'hls' | 'direct'; url: string }
 
 const video = ref<HTMLVideoElement | null>(null)
 const source = ref<PlayerSource | null>(null)
@@ -38,18 +49,35 @@ const quality = ref(-1)
 const levels = ref<{ index: number; label: string }[]>([])
 const canTryDirect = computed(() => !!ticket.value?.directUrl && !source.value)
 const photoUrl = computed(() => props.item ? contentUrl(props.item.nodeId) : '')
-const visible = computed({
-  get: () => props.modelValue,
-  set: (open: boolean) => {
-    if (!open) endSession()
-    emit('update:modelValue', open)
-  },
+const poster = computed(() => {
+  const item = props.item
+  return item?.posterSha ? libraryPosterUrl(item.libraryId, item.id, item.posterSha) : undefined
 })
+const panel = ref<HTMLDialogElement>()
+const session = useSessionStore()
+const generation = session.generation
+const { immersive } = useNavigation()
+let mounted = true
+let lost = false
+const sameUser = () => session.generation === generation && !lost
+const queueKey = (target: string) => `${generation}:${target}`
+
+function close() {
+  endSession()
+  panel.value?.close()
+  immersive.value = false
+  emit('update:modelValue', false)
+}
+
+function loseAccess() {
+  lost = true
+  close()
+  emit('lost')
+}
 
 const POLL_MS = 3000
 const SAVE_MS = 10000
 const HLS_MIME = 'application/vnd.apple.mpegurl'
-const pendingSaves = new Map<string, Promise<void>>()
 let nodeId: string | null = null
 let requestId = 0
 let controller: AbortController | null = null
@@ -62,7 +90,7 @@ let completed = false
 let lastSaveAt = 0
 
 function active(id: number) {
-  return id === requestId && controller !== null
+  return mounted && sameUser() && id === requestId && controller !== null
 }
 
 function updateStatus(status: TranscodeStatus | null) {
@@ -73,7 +101,7 @@ function updateStatus(status: TranscodeStatus | null) {
 function saveProgress(force = false) {
   const element = video.value
   const target = nodeId
-  if (!target || !source.value || !element || !metadataReady || !hasPlayed) return
+  if (!sameUser() || !target || !source.value || !element || !metadataReady || !hasPlayed) return
   if (!force && (element.paused || Date.now() - lastSaveAt < SAVE_MS)) return
   if (!Number.isFinite(element.currentTime) || element.currentTime < 0) return
 
@@ -82,22 +110,29 @@ function saveProgress(force = false) {
     durationSec: Number.isFinite(element.duration) ? element.duration : null,
     completed,
   }
+  if (resume?.positionSec === snapshot.positionSec && resume.completed === completed
+    && resume.durationSec === snapshot.durationSec) return
   resume = snapshot
   lastSaveAt = Date.now()
 
   // 暂停、结束和关闭可能紧接触发，按节点串行写入，防止旧进度覆盖结束标记。
-  const write = (pendingSaves.get(target) ?? Promise.resolve())
+  const key = queueKey(target)
+  const write = (pendingSaves.get(key) ?? Promise.resolve())
     .then(async () => {
+      // 等待上一次 PUT 期间可能已注销，不能用新会话发送旧快照。
+      if (!sameUser()) return
       const saved = await savePlaybackProgress(target, snapshot)
-      emit('progress-update', target, saved)
+      if (mounted && sameUser()) emit('progress-update', target, saved)
     })
-    .catch(() => {
-      // 保留本地进度供切换播放源使用，下次播放事件会再次保存。
+    .catch(cause => {
+      if (!mounted || !sameUser() || target !== nodeId) return
+      if (isAccessLost(cause)) return loseAccess()
+      notice.value = '进度暂未同步，继续播放后将再次保存。'
     })
     .finally(() => {
-      if (pendingSaves.get(target) === write) pendingSaves.delete(target)
+      if (pendingSaves.get(key) === write) pendingSaves.delete(key)
     })
-  pendingSaves.set(target, write)
+  pendingSaves.set(key, write)
 }
 
 function stopMedia() {
@@ -112,10 +147,9 @@ function stopMedia() {
   const element = video.value
   if (element) {
     element.pause()
-    if (element.hasAttribute('src')) {
-      element.removeAttribute('src')
-      element.load()
-    }
+    element.removeAttribute('poster')
+    element.removeAttribute('src')
+    element.load()
   }
 }
 
@@ -127,19 +161,21 @@ function endSession() {
   pollTimer = undefined
   stopMedia()
   nodeId = null
+  ticket.value = null
+  resume = null
 }
 
-function setSource(kind: PlayerSource['kind'], url: string, autoplay: boolean) {
+function setSource(kind: PlayerSource['kind'], url: string) {
   stopMedia()
   resumeNotice.value = ''
-  source.value = { kind, url, autoplay }
+  source.value = { kind, url }
 }
 
 function useDirectFallback(message: string) {
   const url = ticket.value?.directUrl
   if (url) {
-    notice.value = message + '正在尝试直接播放原文件。'
-    setSource('direct', url, true)
+    notice.value = message + '已切换到原文件，请手动播放。'
+    setSource('direct', url)
   } else {
     stopMedia()
     phase.value = 'failed'
@@ -148,17 +184,25 @@ function useDirectFallback(message: string) {
 }
 
 watch([video, source], async ([element, current]) => {
-  if (!element || !current) return
+  if (!element || !current || !sameUser()) return
   if (current.kind === 'direct') {
     element.src = current.url
     return
   }
 
   const library = await import('hls.js').catch(() => null)
-  if (source.value !== current || video.value !== element) return
+  if (!sameUser() || source.value !== current || video.value !== element) return
   const HlsPlayer = library?.default
   if (HlsPlayer?.isSupported()) {
-    const instance = new HlsPlayer()
+    const base = `/api/v1/stream/${nodeId}/`
+    const instance = new HlsPlayer({
+      xhrSetup(_, url) {
+        const resource = new URL(url, location.href)
+        if (resource.origin !== location.origin || !resource.pathname.startsWith(base)) {
+          throw new Error('媒体资源地址无效')
+        }
+      },
+    })
     hls = instance
     instance.on(HlsPlayer.Events.MANIFEST_PARSED, () => {
       if (hls !== instance) return
@@ -180,8 +224,8 @@ watch([video, source], async ([element, current]) => {
   }
 }, { flush: 'post' })
 
-function changeQuality(level: number) {
-  if (hls) hls.nextLevel = level
+function changeQuality() {
+  if (hls) hls.nextLevel = quality.value
 }
 
 function onLoadedMetadata() {
@@ -193,25 +237,38 @@ function onLoadedMetadata() {
     && resume.positionSec >= duration - Math.min(10, duration * 0.05)
   if (resume && !resume.completed && resume.positionSec > 1 && !nearEnd) {
     element.currentTime = resume.positionSec
-    resumeNotice.value = `已续播至 ${durationText(resume.positionSec * 1000)}`
+    resumeNotice.value = `已定位至 ${durationText(resume.positionSec * 1000)}`
   }
   metadataReady = true
-  if (source.value.autoplay) void element.play().catch(() => {})
 }
 
-function onPlay() {
-  hasPlayed = true
-  completed = false
-  lastSaveAt = Date.now()
+// 已移除元素仍可能派发 pause、ended 等事件，不能修改下一次打开的状态。
+function onVideoEvent(event: Event) {
+  if (event.currentTarget !== video.value || !source.value || !sameUser()) return
+  switch (event.type) {
+    case 'loadedmetadata':
+      onLoadedMetadata()
+      break
+    case 'play':
+      hasPlayed = true
+      completed = false
+      lastSaveAt = Date.now()
+      break
+    case 'pause':
+    case 'timeupdate':
+      saveProgress(event.type === 'pause')
+      break
+    case 'ended':
+      completed = true
+      saveProgress(true)
+      break
+    case 'error':
+      if (video.value?.error?.code !== 1) onMediaError()
+  }
 }
 
-function onEnded() {
-  completed = true
-  saveProgress(true)
-}
-
-function onMediaError(event?: Event) {
-  if (!source.value || (event && video.value?.error?.code === 1)) return
+function onMediaError() {
+  if (!source.value) return
   if (source.value.kind === 'hls') {
     useDirectFallback('HLS 播放失败。')
   } else {
@@ -253,8 +310,9 @@ function schedulePoll(id: number, target: string, signal: AbortSignal) {
       }
     } catch (cause) {
       if (!active(id)) return
+      if (isAccessLost(cause)) return loseAccess()
       const httpStatus = (cause as { response?: { status?: number } }).response?.status
-      if (httpStatus && [400, 401, 403, 404].includes(httpStatus)) {
+      if (httpStatus && [400, 401].includes(httpStatus)) {
         phase.value = 'failed'
         error.value = '无法读取转码状态，请检查文件是否仍可访问。'
         return
@@ -264,28 +322,41 @@ function schedulePoll(id: number, target: string, signal: AbortSignal) {
   }, POLL_MS)
 }
 
+// 只接受当前节点的同源票据地址。绝不将响应里的任意 URL 写到媒体元素。
+function mediaUrl(url: string | null, target: string, file: 'direct' | 'master.m3u8') {
+  if (!url) return null
+  const parsed = new URL(url, location.href)
+  if (parsed.origin !== location.origin || parsed.pathname !== `/api/v1/stream/${target}/${file}`) return null
+  return parsed.pathname + parsed.search
+}
+
 async function loadTicket(id: number, target: string, signal: AbortSignal, previous?: PlaybackProgressDto) {
   try {
     const progress = previous
-      ? (pendingSaves.get(target) ?? Promise.resolve())
-        .then(() => signal.aborted ? previous : getPlaybackProgress(target, signal))
-        .catch(() => previous)
+      ? (pendingSaves.get(queueKey(target)) ?? Promise.resolve())
+        .then(() => active(id) ? getPlaybackProgress(target, signal) : previous)
+        .catch(cause => {
+          if (isAccessLost(cause)) throw cause
+          return previous
+        })
       : Promise.resolve(null)
     const [issued, stored] = await Promise.all([issueStreamTicket(target, false, signal), progress])
     if (!active(id)) return
     if (stored) resume = stored
-    ticket.value = issued
+    const directUrl = mediaUrl(issued.directUrl, target, 'direct')
+    const hlsUrl = mediaUrl(issued.hlsUrl, target, 'master.m3u8')
+    if (!directUrl || (issued.mode === 'HLS' && !hlsUrl)) throw new Error('媒体地址无效')
+    ticket.value = { ...issued, directUrl, hlsUrl }
     updateStatus(issued.transcodeStatus)
     error.value = ''
     notice.value = ''
 
-    const autoplay = !source.value || (!!video.value && !video.value.paused)
-    if (issued.mode === 'HLS' && issued.hlsUrl) {
+    if (issued.mode === 'HLS' && hlsUrl) {
       phase.value = 'playing'
-      setSource('hls', issued.hlsUrl, autoplay)
-    } else if (issued.mode === 'DIRECT' && issued.directUrl) {
+      setSource('hls', hlsUrl)
+    } else if (issued.mode === 'DIRECT') {
       phase.value = 'playing'
-      setSource('direct', issued.directUrl, autoplay)
+      setSource('direct', directUrl)
     } else if (issued.transcodeStatus === 'FAILED') {
       phase.value = 'failed'
       error.value = '视频转码失败，请重试。'
@@ -293,15 +364,18 @@ async function loadTicket(id: number, target: string, signal: AbortSignal, previ
       phase.value = 'waiting'
       schedulePoll(id, target, signal)
     }
-  } catch {
+  } catch (cause) {
     if (!active(id)) return
+    if (isAccessLost(cause)) return loseAccess()
+    ticket.value = null
     phase.value = 'failed'
     error.value = '无法获取播放票据，请重试。'
   }
 }
 
 function loadCurrentVideo() {
-  if (!nodeId || !controller || !props.item) return
+  if (!nodeId || !controller || !props.item || !sameUser()) return
+  error.value = ''
   phase.value = 'loading'
   void loadTicket(requestId, nodeId, controller.signal, props.item.progress)
 }
@@ -310,11 +384,11 @@ function tryDirect() {
   const url = ticket.value?.directUrl
   if (!url) return
   notice.value = ''
-  setSource('direct', url, true)
+  setSource('direct', url)
 }
 
 async function startTranscode() {
-  if (!nodeId || !controller || submitting.value) return
+  if (!nodeId || !controller || submitting.value || !sameUser()) return
   const id = requestId
   const target = nodeId
   const signal = controller.signal
@@ -329,8 +403,10 @@ async function startTranscode() {
     phase.value = 'waiting'
     updateStatus('PENDING')
     schedulePoll(id, target, signal)
-  } catch {
-    if (active(id)) error.value = '无法提交转码任务，请重试。'
+  } catch (cause) {
+    if (!active(id)) return
+    if (isAccessLost(cause)) return loseAccess()
+    error.value = '无法提交转码任务，请重试。'
   } finally {
     if (active(id)) submitting.value = false
   }
@@ -339,7 +415,7 @@ async function startTranscode() {
 watch([() => props.modelValue, () => props.item?.nodeId], ([open, target]) => {
   endSession()
   const item = props.item
-  if (!open || !target || !item) return
+  if (!open || !target || !item || !sameUser()) return
   controller = new AbortController()
   nodeId = target
   ticket.value = null
@@ -357,80 +433,92 @@ watch([() => props.modelValue, () => props.item?.nodeId], ([open, target]) => {
   }
 }, { immediate: true })
 
-onBeforeUnmount(endSession)
+watch([panel, () => props.modelValue, () => props.item?.nodeId], ([el, open, target]) => {
+  if (!el) return
+  immersive.value = !!(open && target && sameUser())
+  if (!immersive.value) el.close()
+  else if (!el.open) el.showModal()
+}, { flush: 'post' })
+
+onBeforeUnmount(() => {
+  mounted = false
+  endSession()
+  panel.value?.close()
+  immersive.value = false
+})
 </script>
 
 <template>
-  <el-dialog v-model="visible" :title="item?.title" width="min(94vw, 960px)" top="5vh" destroy-on-close @close="endSession">
-    <div class="player">
-      <img v-if="phase === 'photo'" :src="photoUrl" :alt="item?.title" class="photo" @error="loadCurrentVideo" />
-      <video
-        v-if="source"
-        ref="video"
-        controls
-        playsinline
-        preload="metadata"
-        @loadedmetadata="onLoadedMetadata"
-        @play="onPlay"
-        @timeupdate="saveProgress()"
-        @pause="saveProgress(true)"
-        @ended="onEnded"
-        @error="onMediaError"
-      />
-
-      <p v-if="phase === 'loading'" role="status">正在读取播放信息…</p>
-      <p v-if="phase === 'waiting'" role="status">
-        {{ transcodeStatus === 'RUNNING' ? '正在转码为 HLS，就绪后自动切换。' : '转码任务排队中，就绪后自动播放。' }}
-      </p>
-      <el-alert v-if="error" type="error" :title="error" :closable="false" show-icon />
-      <p v-if="notice" role="status">{{ notice }}</p>
-      <p v-if="resumeNotice && source" role="status">{{ resumeNotice }}</p>
-
-      <div v-if="levels.length || canTryDirect || phase === 'failed' || source?.kind === 'direct'" class="actions">
-        <el-select v-if="levels.length" v-model="quality" aria-label="清晰度" @change="changeQuality">
-          <el-option label="自动清晰度" :value="-1" />
-          <el-option v-for="level in levels" :key="level.index" :label="level.label" :value="level.index" />
-        </el-select>
-        <el-button v-if="canTryDirect" @click="tryDirect">尝试直放</el-button>
-        <el-button
-          v-if="phase === 'failed' || (phase === 'playing' && ticket?.mode === 'DIRECT' && source?.kind === 'direct')"
-          type="primary"
-          :loading="submitting"
-          @click="startTranscode"
-        >{{ phase === 'failed' ? '重试转码' : '转码为 HLS' }}</el-button>
+  <dialog ref="panel" class="screen" :aria-label="item?.title" @cancel.prevent="close">
+    <template v-if="modelValue && item">
+      <header>
+        <button aria-label="关闭播放器" autofocus @click="close"><Icon name="X" /></button>
+        <h2 :title="item.title">{{ item.title }}</h2>
+        <span v-if="source" class="badge">{{ source.kind === 'direct' ? '直放' : 'HLS' }}</span>
+      </header>
+      <div class="stage">
+        <img v-if="phase === 'photo'" :key="item.nodeId" :src="photoUrl" :alt="item.title" @error="($event.currentTarget as HTMLImageElement).isConnected && loadCurrentVideo()" />
+        <video v-else-if="source" :key="source.url" ref="video" :poster="poster" controls playsinline preload="metadata"
+          @loadedmetadata="onVideoEvent" @play="onVideoEvent" @timeupdate="onVideoEvent"
+          @pause="onVideoEvent" @ended="onVideoEvent" @error="onVideoEvent" />
+        <Icon v-else :name="phase === 'failed' ? 'Info' : 'MonitorPlay'" />
       </div>
-    </div>
-  </el-dialog>
+      <footer>
+        <div class="messages">
+          <p v-if="phase === 'loading'" role="status">正在读取播放信息…</p>
+          <p v-if="phase === 'waiting'" role="status">
+            {{ transcodeStatus === 'RUNNING' ? '正在转码为 HLS，就绪后可播放。' : '转码任务排队中，就绪后可播放。' }}
+          </p>
+          <p v-if="error" role="alert">{{ error }}</p>
+          <p v-if="notice" role="status">{{ notice }}</p>
+          <p v-if="resumeNotice && source" role="status">{{ resumeNotice }}</p>
+        </div>
+        <select v-if="levels.length" v-model="quality" aria-label="清晰度" @change="changeQuality">
+          <option :value="-1">自动清晰度</option>
+          <option v-for="level in levels" :key="level.index" :value="level.index">{{ level.label }}</option>
+        </select>
+        <button v-if="canTryDirect" :disabled="submitting" @click="tryDirect">尝试直放</button>
+        <button v-if="phase === 'failed' && !ticket" @click="loadCurrentVideo">重新加载</button>
+        <button v-else-if="phase === 'failed' || (phase === 'playing' && source?.kind === 'direct')"
+          :disabled="submitting" @click="startTranscode">{{ phase === 'failed' ? '重试转码' : '转码为 HLS' }}</button>
+      </footer>
+    </template>
+  </dialog>
 </template>
 
 <style scoped>
-.player {
-  display: grid;
-  gap: 0.75rem;
+:global(html:has(.screen[open])) { overflow: hidden; }
+.screen {
+  width: min(1040px, 100% - 64px); max-width: none; max-height: calc(100dvh - 48px); padding: 0;
+  color: #f5f5f7; color-scheme: dark; background: #15161a; border: none; border-radius: 20px;
+  box-shadow: 0 12px 72px #0006; overscroll-behavior: contain;
 }
-video,
-.photo {
-  display: block;
-  width: 100%;
-  max-height: 70vh;
-  object-fit: contain;
-  border-radius: 0.5rem;
-  background: #111620;
-}
-.player p {
-  margin: 0;
-  color: var(--el-text-color-secondary);
-}
-.actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem;
-  align-items: center;
-}
-.actions .el-select {
-  width: 12rem;
-}
-.actions .el-button {
-  margin-left: 0;
+.screen::backdrop { background: #090b12bc; }
+header, footer, button { display: flex; align-items: center; gap: 12px; }
+header, footer { padding: 14px 20px; }
+h2 { font-size: 18px; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button, select, .badge { border: 0; color: inherit; font: inherit; background: #303137; padding: 0 14px; border-radius: 11px; }
+button, select { min-height: 36px; cursor: pointer; max-width: 100%; transition: background var(--duration); }
+button:focus-visible, select:focus-visible, video:focus-visible { outline-color: #81c0ff; }
+button:hover, select:hover { background: #43454c; }
+button:disabled { opacity: .6; cursor: wait; }
+header button { flex: none; border-radius: 50%; width: 36px; padding: 0; justify-content: center; }
+.badge { margin-left: auto; padding: 4px 8px; font-size: 12px; color: #d0d2da; white-space: nowrap; }
+.stage { display: grid; place-items: center; background: #050506; aspect-ratio: 16/9; max-height: calc(100dvh - 212px); min-height: 144px; width: 100%; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
+.stage svg { width: 56px; height: 56px; color: #81858e; stroke-width: 1.3; }
+video, img { display: block; object-fit: contain; width: 100%; height: 100%; min-height: 0; }
+footer { flex-wrap: wrap; justify-content: center; }
+.messages { flex: 1; color: #c9cbd2; }
+p { margin: 0; line-height: 1.6; }
+[role=alert] { color: #ffb0aa; }
+@media (max-width: 740px), (max-height: 500px) {
+  .screen[open] { display: flex; flex-direction: column; width: 100%; height: 100dvh; max-height: none; border-radius: 0; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  header, footer { padding: 10px 14px; gap: 9px; }
+  h2 { font-size: 16px; }
+  button, select { min-height: 44px; }
+  header button { width: 44px; }
+  .stage { flex: 1; max-height: none; aspect-ratio: auto; }
+  .messages { flex-basis: 100%; text-align: center; font-size: 13px; }
+  .messages:empty { display: none; }
 }
 </style>

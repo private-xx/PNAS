@@ -1,39 +1,44 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import { ElMessage } from 'element-plus'
 import { errorMessage } from '@/api/http'
 import * as nodesApi from '@/api/nodes'
 import * as streamApi from '@/api/stream'
 import type {
   LibraryDto, LibraryItemDto, LibraryType, PlaybackProgressDto, TranscodeStatus, UpdateLibraryItemInput,
 } from '@/api/stream'
-import VideoPlayerDialog from '@/components/VideoPlayerDialog.vue'
+import { isAccessLost } from '@/components/useFileLocation'
+import Icon from '@/ui/Icon.vue'
+import PageTools from '@/ui/PageTools.vue'
 import { useSessionStore } from '@/stores/session'
 import { durationText } from '@/utils/format'
 
 const session = useSessionStore()
 const libraryLabels: Record<LibraryType, string> = { MOVIE: '电影', TV: '剧集', PHOTO: '照片' }
-const statusLabels = {
-  PENDING: { text: '排队中', type: 'warning' },
-  RUNNING: { text: '转码中', type: 'warning' },
-  READY: { text: 'HLS 就绪', type: 'success' },
-  DIRECT: { text: '可直放', type: 'info' },
-  FAILED: { text: '转码失败', type: 'danger' },
-} as const
-
+const VideoPlayerDialog = defineAsyncComponent(() => import('@/components/VideoPlayerDialog.vue'))
+const statusLabels: Record<TranscodeStatus, string> = {
+  PENDING: '排队中', RUNNING: '转码中', READY: 'HLS 就绪', DIRECT: '可直放', FAILED: '转码失败',
+}
+const generation = session.generation
+let mounted = true
+const active = () => mounted && session.generation === generation
+const admin = () => active() && session.isAdmin
 const libraries = ref<LibraryDto[]>([])
 const libraryId = ref('')
 const library = computed(() => libraries.value.find((entry) => entry.id === libraryId.value))
 const librariesLoading = ref(false)
-const librariesError = ref(false)
+const failure = ref('')
 const itemsLoading = ref(false)
-const itemsError = ref(false)
 const items = ref<LibraryItemDto[]>([])
 const searchText = ref('')
 const activeSearch = ref('')
 const brokenPosters = reactive(new Set<string>())
 const scanIds = reactive(new Set<string>())
-const deleting = ref(false)
+const panel = ref<HTMLDialogElement>()
+const action = ref<'create' | 'edit' | 'delete'>('create')
+const panelError = ref('')
+const panelOpen = ref(false)
+const saving = ref(false)
 let librariesRequest = 0
 let itemsRequest = 0
 
@@ -41,81 +46,103 @@ const playerOpen = ref(false)
 const playingItem = shallowRef<LibraryItemDto | null>(null)
 const playingPhotoLibrary = ref(false)
 
-const creating = ref(false)
-const createOpen = ref(false)
 const dirsLoading = ref(false)
 const rootDirs = ref<nodesApi.NodeDto[]>([])
 const libraryForm = reactive({ name: '', type: 'MOVIE' as LibraryType, rootNodeId: '' })
 
-const editOpen = ref(false)
 const editLoading = ref(false)
-const editSaving = ref(false)
 const editItem = shallowRef<LibraryItemDto | null>(null)
 const posterFile = shallowRef<File | null>(null)
 const editForm = reactive({
   title: '',
-  releaseYear: null as number | null | undefined,
-  seasonNo: null as number | null | undefined,
-  episodeNo: null as number | null | undefined,
+  releaseYear: null as number | null | '',
+  seasonNo: null as number | null | '',
+  episodeNo: null as number | null | '',
   overview: '',
 })
-let editRequest = 0
+let panelRequest = 0
+
+function loseAccess() {
+  if (!active()) return
+  librariesRequest++
+  itemsRequest++
+  librariesLoading.value = itemsLoading.value = false
+  closePanel()
+  playerOpen.value = false
+  playingItem.value = null
+  libraries.value = []
+  libraryId.value = ''
+  failure.value = '媒体已移除或访问权限已变更'
+}
 
 async function loadLibraries(preferredId?: string) {
   const id = ++librariesRequest
   librariesLoading.value = true
-  librariesError.value = false
+  failure.value = ''
   try {
     const result = await streamApi.listLibraries()
-    if (id !== librariesRequest) return
+    if (!active() || id !== librariesRequest) return
     libraries.value = result
-    const selected = result.find((entry) => entry.id === preferredId)
-      ?? result.find((entry) => entry.id === libraryId.value)
-    libraryId.value = selected?.id ?? result[0]?.id ?? ''
+    const selected = result.find(entry => entry.id === preferredId)
+      ?? result.find(entry => entry.id === libraryId.value)
+    const next = selected?.id ?? result[0]?.id ?? ''
+    if (next !== libraryId.value) libraryId.value = next
+    else if (next) void loadItems()
   } catch (cause) {
-    if (id !== librariesRequest) return
-    librariesError.value = true
-    ElMessage.error(errorMessage(cause, '无法加载媒体库'))
+    if (!active() || id !== librariesRequest) return
+    if (isAccessLost(cause)) return loseAccess()
+    failure.value = '媒体库加载失败'
   } finally {
-    if (id === librariesRequest) librariesLoading.value = false
+    if (active() && id === librariesRequest) librariesLoading.value = false
   }
 }
 
+// 请求期间播放器可能已写回进度或状态。只合并该次请求发出后的更新，正常刷新仍以服务端为准。
+let playbackChanges = new Map<string, Partial<LibraryItemDto>>()
 async function loadItems() {
   const id = ++itemsRequest
   const target = libraryId.value
-  itemsError.value = false
+  playbackChanges = new Map()
+  failure.value = ''
   itemsLoading.value = !!target
   if (!target) return
   try {
     const result = await streamApi.listLibraryItems(target, activeSearch.value || undefined)
-    if (id !== itemsRequest) return
-    items.value = result
+    if (!active() || id !== itemsRequest) return
+    items.value = result.map(item => ({ ...item, ...playbackChanges.get(item.nodeId) }))
     brokenPosters.clear()
   } catch (cause) {
-    if (id !== itemsRequest) return
-    itemsError.value = true
-    ElMessage.error(errorMessage(cause, '无法加载媒体条目'))
+    if (!active() || id !== itemsRequest) return
+    if (isAccessLost(cause)) return loseAccess()
+    failure.value = '条目加载失败'
   } finally {
-    if (id === itemsRequest) itemsLoading.value = false
+    if (active() && id === itemsRequest) itemsLoading.value = false
   }
 }
 
 watch(libraryId, () => {
+  playerOpen.value = false
+  searchText.value = activeSearch.value = ''
   items.value = []
+  brokenPosters.clear()
   void loadItems()
 }, { flush: 'sync' })
 
-function search() {
-  activeSearch.value = searchText.value.trim()
-  void loadItems()
+function switchLibrary(event: Event) {
+  // 用户主动切库优先于先前的刷新，即使旧库列表最后才返回。
+  librariesRequest++
+  librariesLoading.value = false
+  libraryId.value = (event.target as HTMLSelectElement).value
 }
 
-async function refresh() {
-  const previous = libraryId.value
-  await loadLibraries()
-  if (libraryId.value === previous) await loadItems()
+function search() {
+  const term = searchText.value.trim()
+  if (!library.value || term === activeSearch.value) return
+  activeSearch.value = term
+  items.value = []
+  void loadItems()
 }
+watch(searchText, value => { if (!value) search() })
 
 function posterUrl(item: LibraryItemDto) {
   return item.posterSha ? streamApi.libraryPosterUrl(item.libraryId, item.id, item.posterSha) : ''
@@ -156,13 +183,23 @@ function progressLabel(item: LibraryItemDto) {
   return percent == null ? `看到 ${durationText(item.progress.positionSec * 1000)}` : `已观看 ${percent}%`
 }
 
-function openPlayer(item: LibraryItemDto) {
+function isPhoto(item: LibraryItemDto) {
+  return library.value?.type === 'PHOTO' && item.durationMs == null && item.transcodeStatus == null
+}
+
+function openPlayer(item: LibraryItemDto, event: MouseEvent) {
+  // Safari 点击按钮不一定聚焦；让模态框关闭时能原位归还焦点。
+  if (playerOpen.value) return
+  const button = event.currentTarget as HTMLElement
+  button.focus({ preventScroll: true })
   playingItem.value = item
   playingPhotoLibrary.value = library.value?.type === 'PHOTO'
   playerOpen.value = true
 }
 
 function updateNode(nodeId: string, change: Partial<LibraryItemDto>) {
+  if (!active()) return
+  if (itemsLoading.value) playbackChanges.set(nodeId, { ...playbackChanges.get(nodeId), ...change })
   items.value = items.value.map((item) => item.nodeId === nodeId ? { ...item, ...change } : item)
   const current = playingItem.value
   if (current?.nodeId === nodeId) playingItem.value = { ...current, ...change }
@@ -176,63 +213,78 @@ function onStatus(nodeId: string, transcodeStatus: TranscodeStatus | null) {
   updateNode(nodeId, { transcodeStatus })
 }
 
-async function openCreate() {
-  Object.assign(libraryForm, { name: '', type: 'MOVIE', rootNodeId: '' })
-  createOpen.value = true
-  if (dirsLoading.value) return
-  dirsLoading.value = true
-  try {
-    rootDirs.value = (await nodesApi.listNodes(null)).filter((dir) => dir.kind === 'DIR')
-  } catch {
-    rootDirs.value = []
-    if (createOpen.value) ElMessage.warning('无法读取根目录列表，仍可输入目录 UUID。')
-  } finally {
-    dirsLoading.value = false
-  }
+function closePanel() {
+  panelRequest++
+  panel.value?.close()
+  panelOpen.value = false
+  posterFile.value = editItem.value = null
+  saving.value = false
 }
 
-function chooseDirectory(id: string) {
-  libraryForm.rootNodeId = id
+function showPanel(kind: typeof action.value) {
+  action.value = kind
+  panelError.value = ''
+  panelOpen.value = true
+  const id = ++panelRequest
+  void nextTick(() => { if (admin() && id === panelRequest) panel.value?.showModal() })
+  return id
+}
+
+async function openCreate() {
+  if (!admin()) return
+  Object.assign(libraryForm, { name: '', type: 'MOVIE', rootNodeId: '' })
+  rootDirs.value = []
+  dirsLoading.value = true
+  const id = showPanel('create')
+  try {
+    const dirs = await nodesApi.listNodes(null)
+    if (admin() && id === panelRequest) rootDirs.value = dirs.filter(dir => dir.kind === 'DIR')
+  } catch {
+    if (admin() && id === panelRequest) panelError.value = '无法读取根目录列表，仍可输入目录 UUID。'
+  } finally {
+    if (admin() && id === panelRequest) dirsLoading.value = false
+  }
 }
 
 async function createLibrary() {
-  if (creating.value) return
+  if (!admin() || saving.value) return
   const name = libraryForm.name.trim()
   const rootNodeId = libraryForm.rootNodeId.trim()
   if (!name) {
-    ElMessage.warning('请输入媒体库名称。')
+    panelError.value = '请输入媒体库名称。'
     return
   }
   if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(rootNodeId)) {
-    ElMessage.warning('请选择目录或输入有效的目录 UUID。')
+    panelError.value = '请选择目录或输入有效的目录 UUID。'
     return
   }
-
-  creating.value = true
+  saving.value = true
+  const id = panelRequest
   try {
     const created = await streamApi.createLibrary({ name, type: libraryForm.type, rootNodeId })
-    createOpen.value = false
-    searchText.value = ''
-    activeSearch.value = ''
-    await loadLibraries(created.id)
+    if (!admin() || id !== panelRequest) return
+    closePanel()
     ElMessage.success('媒体库已创建。')
+    void loadLibraries(created.id)
   } catch (cause) {
-    ElMessage.error(errorMessage(cause, '创建媒体库失败'))
+    if (admin() && id === panelRequest) panelError.value = errorMessage(cause, '创建媒体库失败')
   } finally {
-    creating.value = false
+    if (admin() && id === panelRequest) saving.value = false
   }
 }
 
 async function scanLibrary() {
   const target = library.value
-  if (!target || scanIds.has(target.id)) return
+  if (!admin() || !target || scanIds.has(target.id)) return
   scanIds.add(target.id)
   try {
     await streamApi.scanLibrary(target.id)
-    ElMessage.success('扫描任务已提交，完成后可刷新列表。')
+    if (admin()) ElMessage.success(`「${target.name}」扫描任务已提交，完成后可刷新列表。`)
   } catch (cause) {
+    if (!admin()) return
+    if (isAccessLost(cause) && libraryId.value === target.id) return loseAccess()
     const status = (cause as { response?: { status?: number } }).response?.status
-    if (status === 409) ElMessage.info('此媒体库已有扫描任务正在排队或运行。')
+    if (status === 409) ElMessage.info(`「${target.name}」已有扫描任务正在排队或运行。`)
     else ElMessage.error(errorMessage(cause, '提交扫描任务失败'))
   } finally {
     scanIds.delete(target.id)
@@ -241,39 +293,32 @@ async function scanLibrary() {
 
 async function deleteLibrary() {
   const target = library.value
-  if (!target || deleting.value) return
-  try {
-    await ElMessageBox.confirm(
-      `删除媒体库「${target.name}」？目录中的原文件会保留。`,
-      '删除媒体库',
-      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
-    )
-  } catch {
-    return
-  }
-  deleting.value = true
+  if (!admin() || !target || saving.value) return
+  saving.value = true
+  const id = panelRequest
   try {
     await streamApi.deleteLibrary(target.id)
-    libraries.value = libraries.value.filter((entry) => entry.id !== target.id)
-    if (libraryId.value === target.id) libraryId.value = libraries.value[0]?.id ?? ''
+    if (!admin() || id !== panelRequest) return
+    closePanel()
+    libraries.value = libraries.value.filter(entry => entry.id !== target.id)
+    libraryId.value = libraries.value[0]?.id ?? ''
     ElMessage.success('媒体库已删除。')
-    await loadLibraries()
   } catch (cause) {
-    ElMessage.error(errorMessage(cause, '删除媒体库失败'))
+    if (!admin() || id !== panelRequest) return
+    if (isAccessLost(cause)) return loseAccess()
+    panelError.value = errorMessage(cause, '删除媒体库失败')
   } finally {
-    deleting.value = false
+    if (admin() && id === panelRequest) saving.value = false
   }
 }
 
 async function openEdit(item: LibraryItemDto) {
-  const id = ++editRequest
-  editItem.value = null
-  posterFile.value = null
+  if (!admin()) return
   editLoading.value = true
-  editOpen.value = true
+  const id = showPanel('edit')
   try {
     const current = await streamApi.getLibraryItem(item.libraryId, item.id)
-    if (id !== editRequest || !editOpen.value) return
+    if (!admin() || id !== panelRequest) return
     editItem.value = current
     Object.assign(editForm, {
       title: current.title,
@@ -283,9 +328,11 @@ async function openEdit(item: LibraryItemDto) {
       overview: current.overview,
     })
   } catch (cause) {
-    if (id === editRequest && editOpen.value) ElMessage.error(errorMessage(cause, '加载条目失败'))
+    if (!admin() || id !== panelRequest) return
+    if (isAccessLost(cause)) return loseAccess()
+    panelError.value = errorMessage(cause, '加载条目失败')
   } finally {
-    if (id === editRequest) editLoading.value = false
+    if (admin() && id === panelRequest) editLoading.value = false
   }
 }
 
@@ -297,9 +344,10 @@ function choosePoster(event: Event) {
   const validType = file.type ? ['image/jpeg', 'image/png'].includes(file.type) : /\.(?:jpe?g|png)$/i.test(file.name)
   if (!validType || file.size === 0 || file.size > 5 * 1024 * 1024) {
     input.value = ''
-    ElMessage.warning('请选择不超过 5 MiB 的 JPEG 或 PNG 图片。')
+    panelError.value = '请选择不超过 5 MiB 的 JPEG 或 PNG 图片。'
     return
   }
+  panelError.value = ''
   posterFile.value = file
 }
 
@@ -312,400 +360,249 @@ function replaceItem(item: LibraryItemDto) {
 
 async function saveEdit() {
   let current = editItem.value
-  if (!current || editSaving.value) return
+  if (!admin() || !current || saving.value) return
+  const id = panelRequest
   const title = editForm.title.trim()
   if (!title) {
-    ElMessage.warning('请输入标题。')
+    panelError.value = '请输入标题。'
     return
   }
   const patch: UpdateLibraryItemInput = {}
   if (title !== current.title) patch.title = title
-  if ((editForm.releaseYear ?? null) !== current.releaseYear) patch.releaseYear = editForm.releaseYear ?? null
-  if ((editForm.seasonNo ?? null) !== current.seasonNo) patch.seasonNo = editForm.seasonNo ?? null
-  if ((editForm.episodeNo ?? null) !== current.episodeNo) patch.episodeNo = editForm.episodeNo ?? null
+  for (const field of ['releaseYear', 'seasonNo', 'episodeNo'] as const) {
+    const value = editForm[field] === '' ? null : editForm[field]
+    if (value !== current[field]) patch[field] = value
+  }
   if (editForm.overview !== current.overview) patch.overview = editForm.overview
 
-  editSaving.value = true
+  saving.value = true
   let metadataSaved = false
   try {
     if (Object.keys(patch).length) {
       current = await streamApi.updateLibraryItem(current.libraryId, current.id, patch)
+      if (!admin() || id !== panelRequest) return
       editItem.value = current
       replaceItem(current)
       metadataSaved = true
     }
     if (posterFile.value) {
       current = await streamApi.uploadLibraryPoster(current.libraryId, current.id, posterFile.value)
+      if (!admin() || id !== panelRequest) return
       brokenPosters.delete(posterUrl(current))
       replaceItem(current)
     }
-    editOpen.value = false
-    if (metadataSaved || posterFile.value) {
-      ElMessage.success('媒体条目已更新。')
-      void loadItems()
-    }
+    if (metadataSaved || posterFile.value) ElMessage.success('媒体条目已更新。')
+    closePanel()
   } catch (cause) {
+    if (!admin() || id !== panelRequest) return
+    if (isAccessLost(cause)) return loseAccess()
     const message = errorMessage(cause, '保存条目失败')
-    ElMessage.error(metadataSaved ? `元数据已保存，海报上传失败。 ${message}` : message)
+    panelError.value = metadataSaved ? `元数据已保存，海报上传失败。 ${message}` : message
   } finally {
-    editSaving.value = false
+    if (admin() && id === panelRequest) saving.value = false
   }
 }
 
 onMounted(() => void loadLibraries())
 onBeforeUnmount(() => {
-  librariesRequest++
-  itemsRequest++
-  editRequest++
+  mounted = false
+  closePanel()
 })
 </script>
 
 <template>
+  <PageTools>
+    <template #search>
+      <input v-model="searchText" type="search" enterkeyhint="search" aria-label="搜索当前媒体库" placeholder="搜片名"
+        :disabled="!library || librariesLoading" @keydown.enter="!$event.isComposing && search()" />
+    </template>
+  </PageTools>
   <section class="cinema">
-    <h1>影音</h1>
-    <div class="toolbar">
-      <el-select v-model="libraryId" aria-label="媒体库" placeholder="选择媒体库" :loading="librariesLoading">
-        <el-option
-          v-for="entry in libraries"
-          :key="entry.id"
-          :label="`${entry.name} · ${libraryLabels[entry.type]} · ${entry.itemCount} 项`"
-          :value="entry.id"
-        />
-      </el-select>
-      <form class="search" @submit.prevent="search">
-        <el-input v-model="searchText" clearable aria-label="按标题搜索" placeholder="按标题搜索" :disabled="!library" @clear="search" />
-        <el-button native-type="submit" :disabled="!library">搜索</el-button>
+    <header>
+      <h1>影音</h1>
+      <button class="tool" aria-label="刷新" title="刷新" :disabled="librariesLoading || itemsLoading" @click="loadLibraries()">
+        <Icon name="RotateCcw" />
+      </button>
+      <button v-if="session.isAdmin" class="primary" :disabled="librariesLoading" @click="openCreate"><Icon name="Plus" />新建媒体库</button>
+    </header>
+    <div v-if="library" class="toolbar">
+      <label class="library">
+        <Icon name="LibraryBig" />
+        <select aria-label="媒体库" :value="libraryId" @change="switchLibrary">
+          <option v-for="entry in libraries" :key="entry.id" :value="entry.id">{{ entry.name }} · {{ libraryLabels[entry.type] }} · {{ entry.itemCount }} 项</option>
+        </select>
+        <Icon name="ChevronDown" />
+      </label>
+      <template v-if="session.isAdmin">
+        <button class="tool" aria-label="扫描当前库" title="扫描当前库" :disabled="scanIds.has(libraryId) || librariesLoading" @click="scanLibrary">
+          <Icon name="Search" />{{ scanIds.has(libraryId) ? '提交中…' : '扫描' }}
+        </button>
+        <button class="tool danger" aria-label="删除当前库" title="删除当前库" :disabled="librariesLoading || itemsLoading" @click="showPanel('delete')">
+          <Icon name="Trash2" />
+        </button>
+      </template>
+    </div>
+    <div v-if="failure" class="state" role="alert">
+      {{ failure }}{{ items.length || library ? '，当前内容可能已过期' : '' }}
+      <button @click="loadLibraries()">重试</button>
+    </div>
+    <div v-else-if="librariesLoading || itemsLoading" class="state" role="status">正在加载…</div>
+    <div v-else-if="!items.length" class="state empty" role="status">
+      <Icon name="Film" />
+      <span>{{ !library ? '暂无可访问的媒体库' : activeSearch ? '没有匹配的条目' : '媒体库暂无条目' }}</span>
+      <button v-if="activeSearch" @click="searchText = ''">清除搜索</button>
+    </div>
+    <div v-if="items.length" class="poster-grid">
+      <article v-for="item in items" :key="item.id">
+        <button type="button" class="card" :aria-label="`${isPhoto(item) ? '查看' : '播放'} ${item.title}`" @click="openPlayer(item, $event)">
+          <span class="cover">
+            <img v-if="hasPoster(item)" :key="posterUrl(item)" :src="posterUrl(item)" alt="" loading="lazy" @error="onPosterError" />
+            <span v-else class="placeholder"><Icon :name="isPhoto(item) ? 'Image' : 'Film'" /><span>{{ item.title }}</span></span>
+            <span v-if="itemDurationLabel(item)" class="runtime">{{ itemDurationLabel(item) }}</span>
+            <span v-if="item.progress.completed || item.progress.positionSec > 0" class="progress">
+              {{ progressLabel(item) }}
+              <progress v-if="progressPercent(item) != null" :value="progressPercent(item) ?? 0" max="100" :aria-label="progressLabel(item)" />
+            </span>
+            <span class="play"><Icon :name="isPhoto(item) ? 'Maximize2' : 'Play'" /></span>
+          </span>
+          <strong :title="item.title">{{ item.title }}</strong>
+          <span class="meta">
+            <span v-if="item.releaseYear != null">{{ item.releaseYear }}</span>
+            <span v-if="episodeLabel(item)">{{ episodeLabel(item) }}</span>
+            <span v-if="!isPhoto(item)" :class="{ danger: item.transcodeStatus === 'FAILED' }">{{ item.transcodeStatus ? statusLabels[item.transcodeStatus] : '待检测' }}</span>
+          </span>
+        </button>
+        <button v-if="session.isAdmin" class="edit" :aria-label="`编辑 ${item.title}`" title="编辑元数据与海报"
+          :disabled="librariesLoading || itemsLoading" @click="openEdit(item)"><Icon name="Pencil" /></button>
+      </article>
+    </div>
+
+    <VideoPlayerDialog v-if="playingItem" v-model="playerOpen" :item="playingItem" :photo-library="playingPhotoLibrary"
+      @progress-update="onProgress" @status-update="onStatus" @lost="loseAccess" />
+
+    <dialog v-if="session.isAdmin && panelOpen" ref="panel" aria-labelledby="operation" @cancel.prevent="!saving && closePanel()">
+      <h2 id="operation">{{ action === 'delete' ? '删除媒体库' : action === 'create' ? '新建媒体库' : '编辑元数据与海报' }}</h2>
+      <p v-if="action === 'delete'">删除媒体库「{{ library?.name }}」？目录中的原文件会保留。</p>
+      <form v-else-if="action === 'create'" id="library-form" @submit.prevent="createLibrary">
+        <fieldset :disabled="saving">
+          <label>名称<input v-model="libraryForm.name" required autocomplete="off" /></label>
+          <label>类型<select v-model="libraryForm.type">
+            <option v-for="(label, type) in libraryLabels" :key="type" :value="type">{{ label }}</option>
+          </select></label>
+          <label>绑定目录 UUID<input v-model="libraryForm.rootNodeId" required placeholder="输入 UUID 或使用快捷选择" autocomplete="off" /></label>
+          <label v-if="dirsLoading || rootDirs.length">快捷选择
+            <select :disabled="dirsLoading" :value="libraryForm.rootNodeId" @change="libraryForm.rootNodeId = ($event.target as HTMLSelectElement).value">
+              <option disabled value="">{{ dirsLoading ? '正在加载…' : '根目录下的文件夹' }}</option>
+              <option v-for="dir in rootDirs" :key="dir.id" :value="dir.id">{{ dir.name }}</option>
+            </select>
+          </label>
+        </fieldset>
       </form>
-      <el-button :loading="librariesLoading" @click="refresh">刷新</el-button>
-      <div v-if="session.isAdmin" class="admin-actions">
-        <el-button type="primary" @click="openCreate">新建媒体库</el-button>
-        <el-button :disabled="!library" :loading="scanIds.has(libraryId)" @click="scanLibrary">扫描当前库</el-button>
-        <el-button type="danger" plain :disabled="!library" :loading="deleting" @click="deleteLibrary">删除当前库</el-button>
-      </div>
-    </div>
-
-    <div v-loading="itemsLoading || (librariesLoading && !library)" class="wall">
-      <el-empty v-if="librariesError && !library" description="媒体库加载失败，请刷新重试。" />
-      <el-empty v-else-if="itemsError && !items.length" description="条目加载失败，请刷新重试。" />
-      <el-empty v-else-if="!librariesLoading && !library" description="暂无可访问的媒体库" />
-      <el-empty
-        v-else-if="library && !itemsLoading && !items.length"
-        :description="activeSearch ? '没有匹配的条目' : '媒体库暂无条目'"
-      />
-      <div v-else-if="items.length" class="poster-grid">
-        <article v-for="item in items" :key="item.id" class="card">
-          <button type="button" class="card-main" @click="openPlayer(item)">
-            <span class="cover">
-              <img v-if="hasPoster(item)" :key="posterUrl(item)" :src="posterUrl(item)" alt="" loading="lazy" @error="onPosterError" />
-              <span v-else class="placeholder">
-                <span>{{ item.title }}</span>
-                <small v-if="item.releaseYear != null">{{ item.releaseYear }}</small>
-              </span>
-            </span>
-            <span class="card-body">
-              <strong class="card-title" :title="item.title">{{ item.title }}</strong>
-              <span class="card-meta">
-                <span v-if="item.releaseYear != null">{{ item.releaseYear }}</span>
-                <span v-if="episodeLabel(item)">{{ episodeLabel(item) }}</span>
-                <span v-if="itemDurationLabel(item)">{{ itemDurationLabel(item) }}</span>
-              </span>
-              <el-tag v-if="item.transcodeStatus" size="small" :type="statusLabels[item.transcodeStatus].type">
-                {{ statusLabels[item.transcodeStatus].text }}
-              </el-tag>
-              <el-tag v-else-if="library?.type !== 'PHOTO' || item.durationMs != null" size="small" type="info">待检测</el-tag>
-              <span v-if="item.progress.completed || item.progress.positionSec > 0" class="progress">
-                <progress
-                  v-if="progressPercent(item) != null"
-                  :value="progressPercent(item) ?? 0"
-                  max="100"
-                  :aria-label="progressLabel(item)"
-                />
-                <small>{{ progressLabel(item) }}</small>
-              </span>
-            </span>
-          </button>
-          <div v-if="session.isAdmin" class="card-admin">
-            <el-button size="small" link type="primary" :aria-label="`编辑 ${item.title}`" @click="openEdit(item)">编辑</el-button>
+      <p v-else-if="editLoading" role="status">正在加载…</p>
+      <form v-else-if="editItem" id="library-form" @submit.prevent="saveEdit">
+        <fieldset :disabled="saving">
+          <label>标题<input v-model="editForm.title" required /></label>
+          <div class="numbers">
+            <label>年份<input v-model.number="editForm.releaseYear" type="number" min="1" max="9999" /></label>
+            <label>季号<input v-model.number="editForm.seasonNo" type="number" min="0" max="2147483647" /></label>
+            <label>集号<input v-model.number="editForm.episodeNo" type="number" min="0" max="2147483647" /></label>
           </div>
-        </article>
-      </div>
-    </div>
-
-    <VideoPlayerDialog
-      v-model="playerOpen"
-      :item="playingItem"
-      :photo-library="playingPhotoLibrary"
-      @progress-update="onProgress"
-      @status-update="onStatus"
-    />
-
-    <el-dialog
-      v-if="session.isAdmin"
-      v-model="createOpen"
-      title="新建媒体库"
-      width="min(92vw, 480px)"
-      :close-on-click-modal="!creating"
-      :close-on-press-escape="!creating"
-      :show-close="!creating"
-      destroy-on-close
-    >
-      <el-form id="library-create" label-position="top" :disabled="creating" @submit.prevent="createLibrary">
-        <el-form-item label="名称" required>
-          <el-input v-model="libraryForm.name" autocomplete="off" />
-        </el-form-item>
-        <el-form-item label="类型" required>
-          <el-select v-model="libraryForm.type">
-            <el-option v-for="(label, type) in libraryLabels" :key="type" :label="label" :value="type" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="绑定目录 UUID" required>
-          <el-input v-model="libraryForm.rootNodeId" placeholder="输入 UUID 或使用快捷选择" autocomplete="off" />
-        </el-form-item>
-        <el-form-item v-if="dirsLoading || rootDirs.length" label="快捷选择">
-          <el-select
-            :model-value="libraryForm.rootNodeId"
-            filterable
-            placeholder="根目录下的文件夹"
-            :loading="dirsLoading"
-            @change="chooseDirectory"
-          >
-            <el-option v-for="dir in rootDirs" :key="dir.id" :label="dir.name" :value="dir.id" />
-          </el-select>
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button :disabled="creating" @click="createOpen = false">取消</el-button>
-        <el-button type="primary" native-type="submit" form="library-create" :loading="creating">创建</el-button>
-      </template>
-    </el-dialog>
-
-    <el-dialog
-      v-if="session.isAdmin"
-      v-model="editOpen"
-      title="编辑元数据与海报"
-      width="min(92vw, 560px)"
-      :close-on-click-modal="!editSaving"
-      :close-on-press-escape="!editSaving"
-      :show-close="!editSaving"
-      destroy-on-close
-    >
-      <el-skeleton v-if="editLoading" :rows="4" animated />
-      <el-empty v-else-if="!editItem" description="无法加载此条目" />
-      <el-form v-else id="library-item-edit" label-position="top" :disabled="editSaving" @submit.prevent="saveEdit">
-        <el-form-item label="标题" required>
-          <el-input v-model="editForm.title" />
-        </el-form-item>
-        <div class="edit-numbers">
-          <el-form-item label="年份">
-            <el-input-number v-model="editForm.releaseYear" :controls="false" :precision="0" :min="1" :max="9999" />
-          </el-form-item>
-          <el-form-item label="季号">
-            <el-input-number v-model="editForm.seasonNo" :controls="false" :precision="0" :min="0" :max="2147483647" />
-          </el-form-item>
-          <el-form-item label="集号">
-            <el-input-number v-model="editForm.episodeNo" :controls="false" :precision="0" :min="0" :max="2147483647" />
-          </el-form-item>
-        </div>
-        <el-form-item label="简介">
-          <el-input v-model="editForm.overview" type="textarea" :rows="4" />
-        </el-form-item>
-        <el-form-item label="海报（JPEG 或 PNG，最多 5 MiB）">
-          <div class="poster-editor">
-            <img
-              v-if="hasPoster(editItem)"
-              :key="posterUrl(editItem)"
-              :src="posterUrl(editItem)"
-              alt="当前海报"
-              @error="onPosterError"
-            />
-            <input aria-label="选择海报" type="file" accept="image/jpeg,image/png,.jpg,.jpeg,.png" :disabled="editSaving" @change="choosePoster" />
-          </div>
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button :disabled="editSaving" @click="editOpen = false">取消</el-button>
-        <el-button
-          type="primary"
-          native-type="submit"
-          form="library-item-edit"
-          :disabled="!editItem || editLoading"
-          :loading="editSaving"
-        >保存</el-button>
-      </template>
-    </el-dialog>
+          <label>简介<textarea v-model="editForm.overview" rows="3" /></label>
+          <label>海报（JPEG 或 PNG，最多 5 MiB）
+            <img v-if="hasPoster(editItem)" :key="posterUrl(editItem)" :src="posterUrl(editItem)" alt="当前海报" @error="onPosterError" />
+            <input aria-label="选择海报" type="file" accept="image/jpeg,image/png,.jpg,.jpeg,.png" @change="choosePoster" />
+          </label>
+        </fieldset>
+      </form>
+      <p v-if="panelError" role="alert" class="danger">{{ panelError }}</p>
+      <footer>
+        <button :disabled="saving" @click="closePanel">取消</button>
+        <button v-if="action === 'delete'" class="remove" :disabled="saving" @click="deleteLibrary">删除</button>
+        <button v-else class="primary" type="submit" form="library-form" :disabled="saving || (action === 'edit' && !editItem)">
+          {{ action === 'create' ? '创建' : '保存' }}
+        </button>
+      </footer>
+    </dialog>
   </section>
 </template>
 
 <style scoped>
-.cinema {
-  width: min(100%, 1500px);
-  margin-inline: auto;
-  padding: clamp(1rem, 3vw, 2.5rem);
-  color: var(--el-text-color-primary);
+.cinema { --hit: 36px; }
+header, .toolbar, footer, button, .state, .library { display: flex; align-items: center; gap: 10px; }
+h1, h2 { margin: 0; letter-spacing: -.035em; }
+h1 { margin-right: auto; font-size: 30px; line-height: 1.28; font-weight: 680; }
+h2 { font-size: 20px; margin-bottom: 20px; }
+button, select, input, textarea { color: inherit; border: none; font: inherit; border-radius: 11px; }
+button, select { cursor: pointer; }
+button { justify-content: center; min-height: var(--hit); padding: 0 15px; background: var(--soft); font-weight: 500; transition: background var(--duration); }
+button:disabled { opacity: .5; cursor: default; }
+button:enabled:hover { background: var(--chip); }
+.primary { background: var(--accent); color: white; gap: 5px; }
+.primary:enabled:hover { background: #006ddd; }
+button svg, .library svg { width: 18px; height: 18px; flex: none; }
+.tool { min-width: var(--hit); padding: 0 9px; gap: 6px; color: var(--deep); }
+.toolbar { margin: 22px 0 24px; }
+.library { position: relative; min-width: 0; width: min(310px, 100%); margin-right: auto; }
+.library select { width: 100%; min-width: 0; height: var(--hit); appearance: none; padding: 0 37px; background: var(--soft); text-overflow: ellipsis; font-weight: 500; }
+.library svg { position: absolute; pointer-events: none; color: var(--sub); }
+.library svg:first-child { left: 11px; color: var(--active-text); }
+.library svg:last-child { right: 10px; width: 16px; }
+.state { justify-content: center; margin: 22px 0; color: var(--sub); flex-wrap: wrap; }
+.state button { color: var(--active-text); }
+.empty { flex-direction: column; margin-top: 15vh; }
+.empty svg { color: var(--faint); width: 42px; height: 42px; }
+.poster-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(164px, 1fr)); gap: 26px 20px; }
+article { position: relative; min-width: 0; }
+.card, .card:enabled:hover { display: block; padding: 0; width: 100%; background: transparent; text-align: left; scroll-margin-block: calc(var(--top-height) + 12px) 108px; }
+.cover { display: block; position: relative; width: 100%; aspect-ratio: 2/3; overflow: hidden; background: var(--soft); border-radius: 16px; box-shadow: var(--shadow); color: white; }
+.cover img, .placeholder { display: block; width: 100%; height: 100%; object-fit: cover; }
+.placeholder { display: flex; flex-direction: column; justify-content: center; padding: 14%; gap: 14px; background: linear-gradient(145deg, #476988, #18263e); }
+article:nth-child(3n + 2) .placeholder { background: linear-gradient(150deg, #676582, #292639); }
+article:nth-child(3n) .placeholder { background: linear-gradient(145deg, #447276, #163039); }
+.placeholder svg { width: 24px; height: 24px; opacity: .65; }
+.placeholder span { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; font-size: 19px; font-weight: 600; }
+.runtime, .progress { position: absolute; font-size: 12px; font-variant-numeric: tabular-nums; }
+.runtime { top: 11px; left: 11px; padding: 3px 7px; background: #10131c99; border-radius: 7px; }
+.progress { inset: auto 0 0; padding: 34px 13px 12px; background: linear-gradient(transparent, #070916c9); }
+progress { display: block; appearance: none; width: 100%; height: 4px; border: 0; margin-top: 6px; border-radius: 4px; background: #ffffff52; overflow: hidden; }
+progress::-webkit-progress-bar { background: transparent; }
+progress::-webkit-progress-value { background: #399cff; }
+progress::-moz-progress-bar { background: #399cff; }
+.play { position: absolute; inset: 0; display: grid; place-items: center; opacity: 0; transition: opacity var(--duration); background: #0b13232a; }
+.play svg { width: 48px; height: 48px; padding: 13px; border-radius: 50%; background: #10131cad; }
+@media (hover: hover) { .card:hover .play { opacity: 1; } }
+.card:focus-visible .play { opacity: 1; }
+strong { display: block; margin: 11px 1px 4px; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; font-size: 15px; }
+.meta { color: var(--sub); font-weight: 400; font-size: 12px; display: flex; flex-wrap: wrap; gap: 3px 8px; margin-left: 1px; }
+.edit, .edit:enabled:hover { position: absolute; top: 4px; right: 4px; width: var(--hit); padding: 0; background: radial-gradient(circle closest-side, #10131ca8 80%, transparent 84%); color: white; }
+.edit svg { width: 15px; }
+.danger { color: var(--el-color-danger); }
+.remove, .remove:enabled:hover { color: white; background: #cc3038; }
+:global(html:has(.cinema dialog[open])) { overflow: hidden; }
+dialog { width: min(480px, 100% - 24px); max-width: none; max-height: calc(100dvh - 32px - env(safe-area-inset-bottom)); padding: 24px; border: 0; border-radius: 18px; color: var(--ink); background: var(--bg); box-shadow: 0 16px 64px #0003; overflow-wrap: anywhere; overscroll-behavior: contain; }
+dialog::backdrop { background: #10162266; }
+fieldset, fieldset label { display: grid; gap: 14px; min-width: 0; padding: 0; margin: 0; border: 0; }
+fieldset label { gap: 7px; color: var(--deep); font-size: 13px; }
+fieldset img { max-width: 70px; max-height: 88px; border-radius: 8px; }
+fieldset :is(input, select, textarea) { min-height: var(--hit); width: 100%; min-width: 0; color: var(--ink); background: var(--soft); font-size: 14px; padding: 8px 10px; resize: vertical; }
+.numbers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+footer { margin-top: 22px; justify-content: flex-end; }
+@media (max-width: 740px) {
+  .cinema { --hit: 44px; }
+  h1 { font-size: 24px; }
+  header, .toolbar { gap: 6px; }
+  .toolbar { margin: 14px 0 18px; }
+  .library { flex: 1; }
+  .tool[aria-label="扫描当前库"] svg { display: none; }
+  .poster-grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 20px 14px; }
+  strong { margin-top: 8px; font-size: 14px; }
+  .cover { border-radius: 13px; }
+  dialog { padding: 18px; }
+  fieldset :is(input, select, textarea) { font-size: 16px; }
+  .numbers { gap: 6px; }
+  .numbers input { padding-inline: 7px; }
+  input[type=file] { padding: 0; font-size: 13px; }
+  input::file-selector-button { min-height: 44px; }
 }
-h1 {
-  margin: 0 0 1rem;
-  font-size: 1.6rem;
-}
-.toolbar,
-.search,
-.admin-actions {
-  display: flex;
-  gap: 0.5rem;
-  align-items: center;
-}
-.toolbar,
-.admin-actions {
-  flex-wrap: wrap;
-}
-.toolbar > .el-select {
-  width: min(100%, 17rem);
-}
-.toolbar .el-button {
-  margin-left: 0;
-}
-.search {
-  flex: 0 1 17rem;
-  min-width: 0;
-}
-.wall {
-  margin-top: 1.25rem;
-  min-height: 10rem;
-}
-.poster-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 10rem), 1fr));
-  gap: clamp(0.65rem, 2vw, 1.2rem);
-}
-.card {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 0.8rem;
-  background: var(--el-bg-color);
-}
-.card-main {
-  flex: 1;
-  min-width: 0;
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  text-align: left;
-  font: inherit;
-  cursor: pointer;
-}
-.card-main:focus-visible {
-  outline: 2px solid var(--el-color-primary);
-  outline-offset: -3px;
-}
-.card-main:hover .card-title {
-  color: var(--el-color-primary);
-}
-.cover {
-  width: 100%;
-  aspect-ratio: 2 / 3;
-  overflow: hidden;
-  background: linear-gradient(155deg, #314356, #161c2a 72%);
-}
-.cover img,
-.placeholder {
-  width: 100%;
-  height: 100%;
-}
-.cover img {
-  display: block;
-  object-fit: cover;
-}
-.placeholder {
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
-  gap: 0.4rem;
-  overflow: hidden;
-  padding: 0.8rem;
-  color: #f3f5f8;
-  font-size: clamp(1rem, 2vw, 1.2rem);
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-.placeholder small {
-  color: #c3cedd;
-}
-.placeholder > span {
-  display: -webkit-box;
-  overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 4;
-}
-.card-body {
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 0.4rem;
-  padding: 0.65rem 0.75rem;
-}
-.card-title {
-  width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.card-meta,
-.progress {
-  color: var(--el-text-color-secondary);
-  font-size: 0.8rem;
-}
-.card-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.2rem 0.5rem;
-}
-.card-meta:empty {
-  display: none;
-}
-.progress {
-  display: grid;
-  gap: 0.2rem;
-  width: 100%;
-}
-.progress progress {
-  width: 100%;
-  height: 0.5rem;
-  accent-color: var(--el-color-primary);
-}
-.card-admin {
-  padding: 0 0.75rem 0.55rem;
-}
-.edit-numbers {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 0.65rem;
-}
-.edit-numbers .el-input-number,
-.poster-editor,
-.poster-editor input {
-  width: 100%;
-}
-.poster-editor img {
-  display: block;
-  max-width: 5rem;
-  max-height: 7.5rem;
-  margin-bottom: 0.5rem;
-  border-radius: 0.3rem;
-}
-@media (max-width: 520px) {
-  .poster-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .search {
-    flex-basis: 100%;
-  }
-}
+@media (max-width: 490px) { .poster-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 </style>
