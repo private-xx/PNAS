@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { after, before, beforeEach, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createPinia, setActivePinia } from 'pinia'
+import { watch } from 'vue'
 import { createServer } from 'vite'
 
 let vite, http, useUploader, session
@@ -877,3 +878,110 @@ test('并发中断分别收尾创建、分块和完成，不把迟到的创建�
   assert.deepEqual(resumes(), [{ uploadId: 'put', next: 1 }])
   assert.equal(upload.hasPending.value, false)
 })
+
+async function interruptDuringCommit() {
+  const calls = [], reached = Promise.withResolvers(), reply = Promise.withResolvers()
+  let starts = 0
+  http.defaults.adapter = async ({ url }) => {
+    calls.push(url)
+    if (url === '/uploads') return { data: { uploadId: `id${++starts}` } }
+    if (url === '/uploads/id1/complete' && calls.length === 3) {
+      reached.resolve()
+      return reply.promise
+    }
+    return { data: {} }
+  }
+  const old = useUploader(() => 'dir', () => {})
+  const first = old.enqueue([sample()])
+  await reached.promise
+  return { calls, reply, stopped: Promise.all([first, old.interrupt()]) }
+}
+
+for (const order of ['回执先到', '指纹先完成', '指纹先完成且回执失败']) {
+  test(`跨实例重选与在途提交重叠：${order}，不重复提交且允许后续主动上传`, async () => {
+    const { calls, reply, stopped } = await interruptDuringCommit()
+    const current = useUploader(() => 'dir', () => {})
+    const file = sample(), read = pauseRead(file, 1)
+    const selected = current.enqueue([file])
+    await read.reached
+    const [task] = current.tasks.value
+    const failed = order.endsWith('失败')
+    if (order !== '回执先到') {
+      const identified = Promise.withResolvers()
+      watch(() => task.fingerprint, identified.resolve, { once: true })
+      read.release()
+      await identified.promise
+    }
+    if (failed) reply.reject(failure(409, '冲突'))
+    else reply.resolve({ data: {} })
+    await stopped
+    if (order === '回执先到') {
+      assert.deepEqual(resumes(), [])
+      read.release()
+    }
+    await selected
+    assert.deepEqual(calls, ['/uploads', '/uploads/id1/chunks/0', '/uploads/id1/complete'])
+    assert.equal(task.status, failed ? 'error' : 'done')
+    if (failed) {
+      assert.deepEqual(resumes(), [{ uploadId: 'id1', next: 1 }])
+      await current.retryTask(task.id)
+      assert.deepEqual(calls.slice(3), ['/uploads/id1/complete'])
+      assert.equal(task.status, 'done')
+    }
+    assert.deepEqual(resumes(), [])
+    current.clearFinished()
+    await current.enqueue([sample()])
+    assert.deepEqual(calls.slice(-3), ['/uploads', '/uploads/id2/chunks/0', '/uploads/id2/complete'])
+  })
+}
+
+test('199/200 块在首传和续传均显示 99%，最后一块回执后才显示 100%', async () => {
+  // 虚拟文件只模拟分块数量，避免分配 800 MiB。
+  const file = sample()
+  Object.defineProperty(file, 'size', { value: 200 * 4 * 1024 * 1024 })
+  const progress = []
+  let upload, fail = true
+  http.defaults.adapter = async ({ url }) => {
+    if (url === '/uploads') return { data: { uploadId: 'large' } }
+    if (url.endsWith('/chunks/199') || url.endsWith('/complete')) {
+      progress.push(upload.tasks.value[0].progress)
+      if (fail) throw failure(409)
+    }
+    return { data: {} }
+  }
+  upload = useUploader(() => 'dir', () => {})
+  await upload.enqueue([file])
+  assert.deepEqual(resumes(), [{ uploadId: 'large', next: 199 }])
+  fail = false
+  upload = useUploader(() => 'dir', () => {})
+  await upload.enqueue([file])
+  assert.deepEqual(progress, [99, 99, 100])
+})
+
+test('putChunk 可复用预计算摘要，旧调用仍自行计算', async () => {
+  const { putChunk, sha256Hex } = await vite.ssrLoadModule('/src/api/uploads.ts')
+  const blob = new Blob(['测试']), digest = await sha256Hex(blob), headers = []
+  http.defaults.adapter = async config => {
+    headers.push([config.method, config.url, config.headers['X-Sha256'], config.headers['Content-Type']])
+    return { data: {} }
+  }
+  await putChunk('test', 0, blob)
+  blob.arrayBuffer = () => assert.fail('不应重复读取已计算摘要的分块')
+  await putChunk('test', 1, blob, digest)
+  assert.deepEqual(headers, [0, 1].map(n => ['put', `/uploads/test/chunks/${n}`, digest, 'application/octet-stream']))
+})
+
+for (const change of ['同名重登', '同名不同内容', '不同目录']) {
+  test(`跨实例在途回执不混用：${change}`, async () => {
+    const { calls, reply, stopped } = await interruptDuringCommit()
+    if (change === '同名重登') session.generation++
+    const current = useUploader(() => change === '不同目录' ? 'other' : 'dir', () => {})
+    const file = change === '同名不同内容' ? new File(['不同'], '资料.txt', { lastModified: 10 }) : sample()
+    await current.enqueue([file])
+    reply.reject(failure(409))
+    await stopped
+    assert.equal(current.tasks.value[0].status, 'done')
+    assert.deepEqual(calls.slice(3), change === '同名重登' ? ['/uploads/id1/complete']
+      : ['/uploads', '/uploads/id2/chunks/0', '/uploads/id2/complete'])
+  })
+}

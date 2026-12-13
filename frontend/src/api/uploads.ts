@@ -30,8 +30,8 @@ export async function startUpload(destParentId: string, file: File): Promise<str
   return response.data.uploadId
 }
 
-export async function putChunk(uploadId: string, seq: number, blob: Blob): Promise<void> {
-  const sha = await sha256Hex(blob)
+export async function putChunk(uploadId: string, seq: number, blob: Blob, digest?: string): Promise<void> {
+  const sha = digest ?? await sha256Hex(blob)
   await http.put(`/uploads/${uploadId}/chunks/${seq}`, blob, {
     headers: { 'X-Sha256': sha, 'Content-Type': 'application/octet-stream' },
   })

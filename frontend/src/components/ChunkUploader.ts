@@ -1,6 +1,6 @@
 import { computed, ref, watch, type Ref, type WatchSource } from 'vue'
 import * as uploadsApi from '@/api/uploads'
-import { errorMessage, http } from '@/api/http'
+import { errorMessage } from '@/api/http'
 import { uuid } from '@/api/sha256'
 import { useSessionStore } from '@/stores/session'
 
@@ -27,9 +27,22 @@ const RESUME_KEY = 'pnas-upload-resume'
 const CONCURRENCY = 3
 const CHUNK_RETRIES = 3
 
+// 仅同一登录代次的重叠选择可共享提交。表中只保留在途请求，不能把成功历史当作永久去重依据。
+interface Submission {
+  generation: number
+  uploadId: string
+  receipt: ReturnType<typeof uploadsApi.completeUpload>
+}
+const submitting = new Map<string, Submission>()
+
 interface ResumeEntry {
   uploadId: string
   next: number
+}
+
+function chunkProgress(sent: number, total: number): number {
+  if (!total) return 0
+  return sent === total ? 100 : Math.min(99, Math.round(sent / total * 100))
 }
 
 function chunk(file: File, seq: number): Blob {
@@ -90,15 +103,13 @@ async function cancelSession(uploadId: string) {
 }
 
 async function putChunkWithRetry(uploadId: string, seq: number, blob: Blob, canSend: () => boolean) {
-  // putChunk 内部在摘要与 PUT 之间没有检查点。复用同一摘要和 HTTP 客户端，在发送当下检查队列。
+  // 先算摘要，发送前再检查中断、取消及登录代次；重试复用同一摘要。
   const sha = await uploadsApi.sha256Hex(blob)
   let lastError: unknown
   for (let attempt = 1; attempt <= CHUNK_RETRIES; attempt++) {
     if (!canSend()) return false
     try {
-      await http.put(`/uploads/${uploadId}/chunks/${seq}`, blob, {
-        headers: { 'X-Sha256': sha, 'Content-Type': 'application/octet-stream' },
-      })
+      await uploadsApi.putChunk(uploadId, seq, blob, sha)
       return true
     } catch (error) {
       if (!canSend()) return false
@@ -135,14 +146,16 @@ export function useUploader(
   // 指纹在 worker 中异步计算。按完成时的入队序号界定重叠，即使用户清空已完成项也不能重复发布。
   let queueNo = 0
   const completedThrough = new Map<string, number>()
+  // 每批入队共享一份在途快照，处理指纹晚于旧回执、甚至尚未领取的情况。
+  const overlaps = new WeakMap<UploadTask, ReadonlyMap<string, Submission>>()
   let viewGeneration = 0
   if (view) watch(view, () => { viewGeneration++ }, { flush: 'sync' })
 
   function finishTask(task: UploadTask, fp: string): void {
     completedThrough.set(fp, queueNo)
-    dropResume(task)
     task.progress = 100
     task.status = 'done'
+    if (task.viewGeneration === viewGeneration) onCompleted(task.parentId)
   }
 
   function failTask(task: UploadTask, error: unknown) {
@@ -160,6 +173,8 @@ export function useUploader(
     }
     task.status = 'uploading'
 
+    const snapshot = overlaps.get(task)
+    overlaps.delete(task)
     const total = Math.ceil(task.file.size / uploadsApi.CHUNK_SIZE)
     const fp = task.fingerprint ?? await fingerprint(task, total, canSend)
     if (!fp || !canSend()) return
@@ -170,6 +185,15 @@ export function useUploader(
       return
     }
     task.fingerprint = fp
+    const shared = snapshot?.get(fp) ?? submitting.get(fp)
+    if (shared?.generation === generation && allowSessionReset) {
+      // 按完整指纹复用真实回执，不重发 complete；只有原提交者负责清除续传记录。
+      task.uploadId = shared.uploadId
+      task.progress = 100
+      await shared.receipt
+      if (canSend()) finishTask(task, fp)
+      return
+    }
     const record = loadResume()[fp]
     const resume = typeof record?.uploadId === 'string' && record.uploadId &&
       Number.isInteger(record.next) && record.next >= 0 && record.next <= total ? record : undefined
@@ -188,7 +212,7 @@ export function useUploader(
     }
     task.uploadId = uploadId
     const next = resume?.uploadId === uploadId ? resume.next : 0
-    task.progress = total ? Math.round(next / total * 100) : 0
+    task.progress = chunkProgress(next, total)
     try {
       for (let seq = next; seq < total; seq++) {
         if (!canSend()) return
@@ -200,7 +224,7 @@ export function useUploader(
           current[fp].next = seq + 1
           saveResume(current)
         }
-        task.progress = Math.round(((seq + 1) / total) * 100)
+        task.progress = chunkProgress(seq + 1, total)
       }
     } catch (error) {
       if (!canSend()) return
@@ -209,19 +233,23 @@ export function useUploader(
     }
 
     if (!canSend()) return
+    const submission = { generation, uploadId, receipt: uploadsApi.completeUpload(uploadId) }
+    submitting.set(fp, submission)
     try {
-      await uploadsApi.completeUpload(uploadId)
+      await submission.receipt
     } catch (error) {
       if (!sameSession() || isCancelled(task)) return
       if (interrupted.value || !allowSessionReset || !invalidSession(error)) return failTask(task, error)
       dropResume(task)
       task.uploadId = undefined
       return uploadOne(task, false)
+    } finally {
+      if (submitting.get(fp) === submission) submitting.delete(fp)
     }
     // 中断不能撤销已发送的提交；仅手动取消或旧登录代次丢弃回执。
     if (!sameSession() || isCancelled(task)) return
+    dropResume(task)
     finishTask(task, fp)
-    if (task.viewGeneration === viewGeneration) onCompleted(parentId)
   }
 
   // 所有入队和重试共享并发上限；领取时同步置为 uploading，不重复消费队列快照。
@@ -232,7 +260,10 @@ export function useUploader(
   async function interrupt(): Promise<void> {
     interrupted.value = true
     for (const task of tasks.value) {
-      if (task.status === 'pending') task.status = 'interrupted'
+      if (task.status === 'pending') {
+        overlaps.delete(task)
+        task.status = 'interrupted'
+      }
     }
     await Promise.all(workers)
   }
@@ -267,6 +298,7 @@ export function useUploader(
     if (!parentId || !username) {
       return
     }
+    const snapshot = submitting.size ? new Map(submitting) : undefined
     for (const file of Array.from(files)) {
       const active = tasks.value.some(
         (t) =>
@@ -286,6 +318,7 @@ export function useUploader(
         viewGeneration,
         username,
       })
+      if (snapshot) overlaps.set(tasks.value[tasks.value.length - 1], snapshot)
     }
     await drain()
   }
@@ -309,6 +342,10 @@ export function useUploader(
     }
     task.status = 'cancelled'
     task.message = '已取消'
+    overlaps.delete(task)
+    if (task.fingerprint && task.uploadId && submitting.get(task.fingerprint)?.uploadId === task.uploadId) {
+      submitting.delete(task.fingerprint)
+    }
     dropResume(task)
     if (task.uploadId) await cancelSession(task.uploadId)
   }
