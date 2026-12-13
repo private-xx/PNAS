@@ -119,29 +119,33 @@ async function checkViewport(ctx, width, files, check) {
   const [page] = ctx.pages()
   const open = path => page.goto(path)
   const fit = async () => {
+    if (errors.length) throw errors[0]
     const overflow = await page.evaluate(() => {
       const root = document.documentElement
       return root.scrollWidth - root.clientWidth
     })
+    if (errors.length) throw errors[0]
     assert(overflow <= 0, `${width}px 页面横向溢出 ${overflow}px`)
   }
   try {
     await check({ page, ctx, width, open, setMock, calls, fit })
     await fit()
-    // 在关闭上下文前收齐已开始的异步处理，避免漏报迟到的桩错误。
-    let timer
-    try {
-      await Promise.race([
-        ctx.unrouteAll({ behavior: 'wait' }),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error('等待请求处理结束超时')), 5000)
-        }),
-      ])
-    } finally {
-      clearTimeout(timer)
-    }
+  } catch (error) {
+    if (!errors.includes(error)) errors.push(error)
+  }
+  // 即使当前格已失败，也要在关闭上下文前收齐已开始的异步处理。
+  let timer
+  try {
+    await Promise.race([
+      ctx.unrouteAll({ behavior: 'wait' }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('等待请求处理结束超时')), 5000)
+      }),
+    ])
   } catch (error) {
     errors.push(error)
+  } finally {
+    clearTimeout(timer)
   }
   if (errors.length) throw new AggregateError(errors, `${width}px QA 失败`)
 }

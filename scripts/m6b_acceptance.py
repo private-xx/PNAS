@@ -45,11 +45,12 @@ def acceptance(new_drill):
     verify(drill, api)
 
     # 仅用本轮私有临时目录和本地滤镜；不读用户媒体。
-    generate = ['ffmpeg', '-nostdin', '-n', '-loglevel', 'error', '-f', 'lavfi', '-i',
-                'testsrc2=size=320x180:rate=24']
+    generate = ['ffmpeg', '-nostdin', '-n', '-loglevel', 'error', '-f', 'lavfi', '-i']
     run = drill.resources
-    run.command(generate + ['-frames:v', '1', str(run.root / 'sample.jpg')], stderr=subprocess.PIPE)
-    run.command(generate + ['-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
+    # 原图必须大于灯箱的 512px 海报，避免把缩略图当成原件。
+    run.command(generate + ['testsrc2=size=960x540', '-frames:v', '1', str(run.root / 'sample.jpg')],
+                stderr=subprocess.PIPE)
+    run.command(generate + ['testsrc2=size=320x180:rate=24', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
         '-t', '16', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads', '2', '-c:a', 'aac',
         '-movflags', '+faststart', str(run.root / 'sample.mp4')], stderr=subprocess.PIPE)
     verify(drill, api)
@@ -87,5 +88,5 @@ def acceptance(new_drill):
         static_count, static_bytes, api_count, api_bytes, thumbs = line.split()
         print(f'{label} 5Mbps dist {static_count} 次 {static_bytes} B；回环 API {api_count} 次 {api_bytes} B（含缩略图 {thumbs} 次）')
     print('PASS M6b 成员与管理员、导航、目录、上传与续传、最近修改、过滤、双视图、版本回滚、恢复、共享撤权')
-    print('PASS M6b 照片分页与原图、日期相册、影音直放解码与续播、设备、会话、存储试算、任务定位、审计')
+    print('PASS M6b 照片分页与当前原件（200、逐字节一致、960×540）、日期相册、影音直放解码与续播、设备、会话、存储试算、任务定位、审计')
     return 0

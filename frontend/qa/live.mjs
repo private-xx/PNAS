@@ -51,7 +51,7 @@ stage = '启动'
 const options = { baseURL: origin, viewport: { width: 1440, height: 900 },
   offline: true, serviceWorkers: 'block', colorScheme: 'light', reducedMotion: 'reduce' }
 const results = []
-let gate, deniedListing, cinema = false, budget = 0
+let gate, deniedListing, allowedOriginal, cinema = false, budget = 0
 
 // 共享响应体预算（十进制 5 Mbps）。API 先真实回环读取，再限速交付；不以拦截耗时推算网速。
 async function pace(bytes) {
@@ -86,6 +86,13 @@ async function guarded(ctx, scenario, next) {
       const api = path.startsWith('/api/v1/')
       let bytes, assets
       if (api) {
+        // 全程在转发前拦截原件，包括冷启快照之后、翻页和滚动期间。
+        if (/\/content\/?$/.test(path)) {
+          assert(stage === '灯箱' && method === 'GET' && path === allowedOriginal && !url.search)
+          allowedOriginal = undefined
+          assert(await ctx.pages()[0].locator('dialog.viewer[open] strong[title="封面.jpg"]').isVisible())
+        }
+        if (path.endsWith('/direct')) assert(cinema)
         // 即使 UI 回归也不能外发、永久删除、修改策略或执行物理回收。
         if (method !== 'GET') {
           if (path === '/api/v1/admin/storage/maintenance') {
@@ -407,9 +414,9 @@ async function cold(page, delivered, path, ready) {
   stage = path === '/' ? '首页缩略图' : '照片缩略图'
   const { assets } = calls.find(r => r.path.endsWith('/timeline'))
   assert.equal(assets.length, 60)
-  // 离线 Chrome 可把整页纳入原生 lazy 预取窗口；不可跨过首个游标或请求任何原件。
+  // 照片只应向视口附近的图片提供地址，不能把整页交给原生 lazy 预取。
   const thumbs = calls.filter(r => r.path.endsWith('/thumb'))
-  assert(thumbs.length > 0 && thumbs.length <= (path === '/' ? 2 : assets.length))
+  assert(thumbs.length > 0 && (path === '/' ? thumbs.length <= 2 : thumbs.length < assets.length))
   assert(thumbs.every(r => assets.includes(r.path.split('/').at(-2))))
   if (path === '/media') assert(await page.locator('.tile img').evaluateAll(imgs => imgs.every(img => img.loading === 'lazy')))
   stage = '首屏白名单'
@@ -438,9 +445,11 @@ async function media(page, delivered) {
   await input(page).setInputFiles(photo('封面.jpg'))
   await grid(page).getByText('封面.jpg').waitFor()
   stage = '媒体索引'
+  let coverId
   await eventually(async () => {
     const rows = await api(page, '/media/timeline?limit=60')
-    return rows.length === 60 && rows.some(r => r.name === '封面.jpg') && rows.every(r => r.kind !== 'IMAGE' || r.thumbStatus === 'READY')
+    coverId = rows.find(r => r.kind === 'IMAGE' && r.name === '封面.jpg')?.assetId
+    return rows.length === 60 && coverId && rows.every(r => r.kind !== 'IMAGE' || r.thumbStatus === 'READY')
   })
   stage = '封面'
   await pending(path => path.endsWith('/media/timeline'), () => button(page, '刷新目录').click(), async () => {
@@ -450,17 +459,30 @@ async function media(page, delivered) {
   stage = '首页冷启'
   await cold(page, delivered, '/', () => page.locator('.recent-card img').first().waitFor())
   stage = '照片冷启'
-  await cold(page, delivered, '/media', () => page.locator('.tile img').first().waitFor())
+  await cold(page, delivered, '/media', () => page.locator('.tile img[src]').first().waitFor())
   stage = '分页'
   const tiles = page.locator('button.tile')
   assert.equal(await tiles.count(), 60)
   await button(page, '加载更多').click()
   await tiles.nth(61).waitFor()
+  const cover = button(page, '封面.jpg')
+  await cover.scrollIntoViewIfNeeded()
   stage = '灯箱'
-  await button(page, '封面.jpg').click()
-  const full = page.locator('img.full-layer')
-  await full.waitFor()
-  assert(await full.evaluate(img => img.complete && img.naturalWidth === 320))
+  const original = `/api/v1/media/assets/${coverId}/content`
+  allowedOriginal = original
+  try {
+    const [response] = await Promise.all([
+      page.waitForResponse(r => r.request().method() === 'GET' && r.url() === origin + original),
+      cover.click(),
+    ])
+    assert.equal(response.status(), 200)
+    assert((await response.body()).equals(sample))
+    const full = page.locator('dialog.viewer[open] img.full-layer[alt="封面.jpg"]')
+    await full.waitFor()
+    assert(await full.evaluate(img => img.complete && img.naturalWidth === 960 && img.naturalHeight === 540))
+  } finally {
+    allowedOriginal = undefined
+  }
   await button(page, '关闭预览').click()
   stage = '日期相册'
   await page.goto('/media/albums')
