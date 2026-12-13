@@ -15,8 +15,16 @@ export function readCookie(name: string): string {
   return hit ? decodeURIComponent(hit.slice(name.length + 1)) : ''
 }
 
+// 在调用当下（而非下一个微任务）记录代次，不向服务器发送内部标识。
+const generations = new WeakMap<object, number>()
+function expired(config?: object) {
+  const generation = config && generations.get(config)
+  return generation !== undefined && generation !== useSessionStore().generation
+}
+
 http.interceptors.request.use((config) => {
   const store = useSessionStore()
+  generations.set(config, store.generation)
   const method = (config.method ?? 'get').toLowerCase()
   const csrf = store.csrf || readCookie('PNAS_CSRF')
   if (!SAFE_METHODS.includes(method) && csrf) {
@@ -27,11 +35,15 @@ http.interceptors.request.use((config) => {
     }
   }
   return config
-})
+}, error => { throw error }, { synchronous: true })
 
 http.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    if (expired(response.config)) throw new axios.CanceledError('会话已切换')
+    return response
+  },
   (error) => {
+    if (expired(error?.config ?? error?.response?.config)) throw new axios.CanceledError('会话已切换')
     if (error?.response?.status === 401) {
       const store = useSessionStore()
       store.clear()
