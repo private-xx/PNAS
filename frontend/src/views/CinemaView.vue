@@ -42,6 +42,8 @@ const saving = ref(false)
 let librariesRequest = 0
 let itemsRequest = 0
 
+// 首次播放才加载；单个节点失权时保留空控制器，继续接收其他节点的在途回执。
+const playerLoaded = ref(false)
 const playerOpen = ref(false)
 const playingItem = shallowRef<LibraryItemDto | null>(null)
 const playingPhotoLibrary = ref(false)
@@ -70,6 +72,7 @@ function loseAccess() {
   closePanel()
   playerOpen.value = false
   playingItem.value = null
+  playerLoaded.value = false
   libraries.value = []
   libraryId.value = ''
   failure.value = '媒体已移除或访问权限已变更'
@@ -214,6 +217,7 @@ function openPlayer(item: LibraryItemDto, event: MouseEvent) {
   if (playerOpen.value) return
   const button = event.currentTarget as HTMLElement
   button.focus({ preventScroll: true })
+  playerLoaded.value = true
   playingItem.value = item
   playingPhotoLibrary.value = library.value?.type === 'PHOTO'
   playerOpen.value = true
@@ -502,7 +506,7 @@ onBeforeUnmount(() => {
       </article>
     </div>
 
-    <VideoPlayerDialog v-if="playingItem" v-model="playerOpen" :item="playingItem" :photo-library="playingPhotoLibrary"
+    <VideoPlayerDialog v-if="playerLoaded" v-model="playerOpen" :item="playingItem" :photo-library="playingPhotoLibrary"
       @progress-update="onProgress" @status-update="onStatus" @lost="onPlaybackLost" />
 
     <dialog v-if="session.isAdmin && panelOpen" ref="panel" aria-labelledby="operation" @cancel.prevent="!saving && closePanel()">

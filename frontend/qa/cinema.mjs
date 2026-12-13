@@ -116,8 +116,8 @@ await run(async ({ page, width, open, setMock, calls, fit }) => {
     window.playCalls = 0
     HTMLMediaElement.prototype.play = async function () { window.playCalls++ }
   })
-  const prepare = async () => {
-    await page.waitForSelector('video[src*="/stream/n0/direct"]')
+  const prepare = async (id = 'n0') => {
+    await page.waitForSelector(`video[src*="/stream/${id}/direct"]`)
     await video.evaluate(el => {
       window.lastVideo = el
       Object.defineProperties(el, { duration: { value: 100 }, currentTime: { value: 0, writable: true } })
@@ -302,6 +302,23 @@ await run(async ({ page, width, open, setMock, calls, fit }) => {
     await close()
     assert.equal(await play.count(), 0)
     assert.equal(writes.length, 2, '失权后不能发送已排队的旧节点进度')
+    await button('刷新').click()
+    // 两次关闭，后一部的失权先到，不能连同监听者一起卸载而漏掉第一部。
+    await delayFinalWrite()
+    const firstWrite = blockWrite
+    const second = button('播放 夜行列车')
+    await second.click()
+    await prepare('n1')
+    blockWrite = Promise.withResolvers()
+    const sentSecond = page.waitForRequest(r => r.method() === 'PUT' && r.url().endsWith('/progress/n1'))
+    await event('play', 35)
+    await close()
+    await sentSecond
+    blockWrite.resolve(403)
+    await second.waitFor({ state: 'detached' })
+    blockWrite = firstWrite
+    await denyWrite()
+    assert.equal(await play.count(), 0, '两次关闭后的失权回执乱序到达，两个节点都须移除')
     await button('刷新').click()
     await delayFinalWrite()
     detailGate = Promise.withResolvers()
