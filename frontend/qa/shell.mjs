@@ -77,6 +77,21 @@ if (!process.argv.includes('--review')) await run(async ({ page, width, open, se
       }
     }
   })
+  // 直接访问二级路由，确保品牌图标不依赖当前路径，且桌面和抽屉入口都能回到首页。
+  await open('/media/albums')
+  await page.getByText('暂无相册', { exact: true }).waitFor()
+  await showNav()
+  const brand = button('云泊')
+  assert.equal(await brand.count(), 1, '侧栏应有唯一的云泊按钮')
+  const mark = brand.locator('img[alt=""]')
+  await mark.evaluate(img => img.decode())
+  assert.equal(await mark.getAttribute('src'), '/brand/yunbo.svg')
+  assert.equal((await mark.boundingBox()).width, 36)
+  await brand.click()
+  await page.waitForURL('/')
+  await page.getByText('这里什么都没有', { exact: true }).waitFor()
+  if (!desktop) await nav.waitFor({ state: 'hidden' })
+
   if (width === 1440) await page.clock.install()
   await open('/admin/jobs')
   await page.waitForURL('/media')

@@ -27,7 +27,7 @@ for (const name of suites) {
 }
 
 const routes = new Map([
-  ['/login', '登录 PNAS'], ['/', '这里什么都没有'], ['/media', '还没有照片或视频'],
+  ['/login', '让时光，有处停泊。'], ['/', '这里什么都没有'], ['/media', '还没有照片或视频'],
   ['/media/albums', '暂无相册'], ['/cinema', '暂无可访问的媒体库'], ['/backup', '暂无备份设备'],
   ['/security', '暂无其他设备'], ['/admin/jobs', '暂无任务'], ['/admin/audit', '暂无审计日志'],
 ])

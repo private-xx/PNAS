@@ -55,11 +55,11 @@ async function submit(event: SubmitEvent) {
 <template>
   <div class="login">
     <LoginWaves class="waves" />
-    <span class="wordmark" aria-hidden="true">PNAS</span>
+    <span class="wordmark" aria-hidden="true">云泊</span>
     <form class="login-card" aria-labelledby="login-title" :aria-busy="loading" @submit.prevent="submit">
       <BrandMark class="logo" />
-      <h1 id="login-title">登录 PNAS</h1>
-      <p>访问你的个人云空间</p>
+      <h1 id="login-title">云泊</h1>
+      <p>让时光，有处停泊。</p>
       <div class="fields">
         <div class="field">
           <Icon name="UserRound" />
@@ -131,7 +131,7 @@ html[data-theme='dark'] .login {
   left: max(34px, env(safe-area-inset-left));
   font-size: 20px;
   font-weight: 700;
-  letter-spacing: -.045em;
+  letter-spacing: .04em;
 }
 .login-card, .appearance {
   background: var(--card);
@@ -168,7 +168,7 @@ h1 {
   font-size: 26px;
   font-weight: 680;
   line-height: 1.28;
-  letter-spacing: -.03em;
+  letter-spacing: .04em;
 }
 p {
   color: var(--hint);

@@ -2,7 +2,7 @@
 
 2026-12-14，用户选定「云泊」（Yunbo），接受 A「云舟」为正式图标，C「月湾」仅供未来插画参考。标语：**让时光，有处停泊。**
 
-![云舟](../../brand/yunbo/yunbo-32.png) [矢量母版](../../brand/yunbo/yunbo.svg) · [1024 像素原图](../../brand/yunbo/yunbo-1024.png) · [16 像素](../../brand/yunbo/yunbo-16.png) · [主屏幕图标](../../brand/yunbo/apple-touch-icon.png)
+![云舟](../../../frontend/public/brand/yunbo-32.png) [矢量母版](../../../frontend/public/brand/yunbo.svg) · [1024 像素原图](../../brand/yunbo/yunbo-1024.png) · [16 像素](../../../frontend/public/brand/yunbo-16.png) · [主屏幕图标](../../../frontend/public/brand/apple-touch-icon.png)
 
 ## 方案取舍
 

@@ -184,7 +184,7 @@ onBeforeUnmount(() => {
     <component :is="desktop ? 'aside' : 'dialog'" v-show="!desktop || !collapsed" ref="side" class="side"
       aria-label="侧栏" @click="dismiss" @close="options = false">
       <div class="side-head">
-        <button class="brand" @click="navigate(tabs[0])"><BrandMark />PNAS</button>
+        <button class="brand" @click="navigate(tabs[0])"><BrandMark />云泊</button>
         <button ref="collapse" class="tool" :aria-label="desktop ? '收起侧栏' : '关闭侧栏'" @click="hideSide">
           <Icon :name="desktop ? 'PanelLeft' : 'X'" />
         </button>
@@ -287,8 +287,8 @@ dialog::backdrop { background: #0e1e3340; backdrop-filter: blur(4px); }
 :global(html:has(.shell dialog[open])) { overflow: hidden; }
 .side-head { display: flex; align-items: center; flex: none; height: 92px; padding: 0 8px 0 11px; }
 .side-head .tool, .end { margin-left: auto; }
-.brand { gap: 10px; font-size: 22px; font-weight: 700; letter-spacing: -.045em; }
-.brand svg { width: 36px; height: 36px; filter: drop-shadow(0 2px 4px #0077ff20); }
+.brand { gap: 10px; font-size: 22px; font-weight: 700; letter-spacing: .04em; }
+.brand img { width: 36px; height: 36px; filter: drop-shadow(0 2px 4px #0077ff20); }
 section { display: grid; gap: 3px; margin: 3px 0 23px; }
 h2 { margin: 0; padding: 0 13px 7px; font-size: 12px; font-weight: 500; color: var(--sub); }
 .entry {

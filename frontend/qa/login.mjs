@@ -50,6 +50,29 @@ await run(async ({ page, width, open, setMock, calls, fit }) => {
   assert.deepEqual(await page.evaluate(() => window.initialTheme), ['dark', 'dark'], '应用加载前应命中深色偏好')
   await password.waitFor()
   assert.equal(await password.getAttribute('type'), 'password')
+  assert.equal(await page.title(), '云泊 · 个人云空间')
+  await page.getByRole('heading', { level: 1, name: '云泊', exact: true }).waitFor()
+  await page.getByText('让时光，有处停泊。', { exact: true }).waitFor()
+  const logo = page.locator('form img[alt=""]')
+  await logo.evaluate(img => img.decode())
+  assert.equal(await logo.getAttribute('src'), '/brand/yunbo.svg')
+  assert.equal((await logo.boundingBox()).width, 75)
+  if (width === 1440) {
+    assert.equal(await page.locator('meta[name="apple-mobile-web-app-title"]').getAttribute('content'), '云泊')
+    for (const [rel, size, file] of [
+      ['icon', 16, 'yunbo-16.png'], ['icon', 32, 'yunbo-32.png'],
+      ['apple-touch-icon', 180, 'apple-touch-icon.png'],
+    ]) {
+      const link = page.locator(`link[rel="${rel}"][sizes="${size}x${size}"]`)
+      assert.equal(await link.getAttribute('href'), `/brand/${file}`)
+      assert.deepEqual(await link.evaluate(async el => {
+        const img = new Image()
+        img.src = el.href
+        await img.decode()
+        return [img.naturalWidth, img.naturalHeight]
+      }), [size, size])
+    }
+  }
   assert.equal(await username.inputValue(), '')
   assert.equal(await password.inputValue(), '')
   await shot('dark')
