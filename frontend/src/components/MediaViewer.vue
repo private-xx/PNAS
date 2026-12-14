@@ -29,7 +29,16 @@ const rotation = ref(0)
 const assetId = ref<string>()
 watch(index, i => { assetId.value = props.items[i]?.assetId }, { immediate: true })
 const position = computed(() => assetId.value == null ? -1 : props.items.findIndex(item => item.assetId === assetId.value))
-watch(position, i => { if (i !== index.value) index.value = i })
+watch(position, i => {
+  if (i !== index.value) index.value = i
+  // 禁用首尾翻页按钮前接住焦点，否则方向键会发给 body，无法反向翻页。
+  const el = panel.value
+  if (!el?.open || i < 0) return
+  if ((i === 0 && el.querySelector('.prev:focus')) ||
+      (i === props.items.length - 1 && el.querySelector('.next:focus'))) {
+    el.focus({ preventScroll: true })
+  }
+})
 const current = computed(() => session.generation === generation ? props.items[position.value] : undefined)
 const poster = computed(() => current.value?.thumbStatus === 'READY' ? thumbUrl(current.value.assetId, 512) : undefined)
 const metaText = computed(() => {

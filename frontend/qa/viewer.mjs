@@ -56,6 +56,16 @@ await run(async ({ page, ctx, width, open, setMock, calls, fit }) => {
     await strip.locator('[aria-current=true]').waitFor()
     assert((await strip.locator('[aria-current=true]').getAttribute('aria-label')).includes(rows[i].name))
   }
+  const checkBoundary = async (name, i) => {
+    await button(name).click()
+    await current(i)
+    assert(await button(name).isDisabled())
+    // 等待浏览器处理禁用按钮引发的失焦，避免方向键恰好赶在失焦之前。
+    assert(await viewer.evaluate(async el => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      return el.contains(document.activeElement)
+    }), `${name}禁用后焦点应留在灯箱内`)
+  }
   const close = async () => {
     await page.keyboard.press('Escape')
     await viewer.waitFor({ state: 'hidden' })
@@ -94,8 +104,7 @@ await run(async ({ page, ctx, width, open, setMock, calls, fit }) => {
   assert(await button('上一张').isDisabled())
   await button('下一张').click()
   await current(3)
-  await button('上一张').click()
-  await current(1)
+  await checkBoundary('上一张', 1)
   await page.keyboard.press('ArrowRight')
   await current(3)
   stale = Promise.withResolvers()
@@ -131,6 +140,11 @@ await run(async ({ page, ctx, width, open, setMock, calls, fit }) => {
   await page.mouse.wheel(0, -700)
   await swipe()
   await current(41)
+  await page.keyboard.press('ArrowLeft')
+  await current(39)
+  await checkBoundary('下一张', 41)
+  await page.keyboard.press('ArrowLeft')
+  await current(39)
   await close()
   assert.equal(await page.evaluate(() => window.scrollY), y)
   assert(await tile(39).evaluate(el => document.activeElement === el))
